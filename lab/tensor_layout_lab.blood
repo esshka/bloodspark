@@ -1,0 +1,477 @@
+namespace bloodspark.lab.tensor_layout
+
+// ---------------------------------------------------------------------------
+// S1.0.1: Strided Tensor Internals Primer & Layout Lab
+//
+// Demonstrates Blood-native stack-inline N-D Layout (MAX_RANK = 8):
+//   - Zero heap allocations for transpose, slice, broadcast_to, view
+//   - Typed `fails` errors instead of runtime exceptions
+//   - Exact PyTorch contiguity & edge-case semantics (0-D, empty, singletons,
+//     offset-preserving views, stride-0 broadcasting)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RankOverflow {
+    pub got: u64
+    pub max: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct AxisOutOfBounds {
+    pub axis: u64
+    pub rank: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct IndexOutOfBounds {
+    pub axis: u64
+    pub index: u64
+    pub dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliceOutOfBounds {
+    pub axis: u64
+    pub start: u64
+    pub len: u64
+    pub step: u64
+    pub dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BroadcastIncompatible {
+    pub src_rank: u64
+    pub dst_rank: u64
+    pub axis: u64
+    pub src_dim: u64
+    pub dst_dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct NonContiguousView {
+    pub numel: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapeMismatch {
+    pub expected_numel: u64
+    pub got_numel: u64
+}
+
+@derive(Eq, Show)
+pub struct Layout {
+    pub rank: u64
+    pub offset: u64
+    pub numel: u64
+    pub shape: [u64; 8]
+    pub strides: [u64; 8]
+    pub contiguous: bool
+}
+
+priv fn compute_numel(rank: u64, shape: [u64; 8]) -> u64 {
+    let acc: u64 = 1
+    let i: u64 = 0
+    while i < rank {
+        acc = acc * shape[i]
+        i += 1
+    }
+    acc
+}
+
+// PyTorch / NumPy contiguity rule:
+// - numel <= 1 (0-D scalar, empty tensor, or all-singleton) is ALWAYS contiguous.
+// - Walk right-to-left: skip axes with shape[k] == 1 (singleton stride is irrelevant);
+//   every axis with shape[k] > 1 must match the running expected row-major stride.
+priv fn compute_contiguous(rank: u64, numel: u64, shape: [u64; 8], strides: [u64; 8]) -> bool {
+    if numel <= 1 {
+        return true
+    }
+    let expected: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        let dim = shape[idx]
+        if dim != 1 {
+            if strides[idx] != expected {
+                return false
+            }
+            expected = expected * dim
+        }
+        k -= 1
+    }
+    true
+}
+
+pub fn layout_contiguous(dims: [u64]) -> Layout fails { RankOverflow } {
+    if dims.len() > 8 {
+        fail RankOverflow { got: dims.len(), max: 8 }
+    }
+    let rank = dims.len()
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < rank {
+        shape[i] = dims[i]
+        i += 1
+    }
+    let numel = compute_numel(rank, shape)
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    Layout {
+        rank,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+pub fn layout_flat_index(l: Layout, coords: [u64]) -> u64 fails { RankOverflow, IndexOutOfBounds } {
+    if coords.len() != l.rank {
+        fail RankOverflow { got: coords.len(), max: l.rank }
+    }
+    let acc = l.offset
+    let i: u64 = 0
+    while i < l.rank {
+        if coords[i] >= l.shape[i] {
+            fail IndexOutOfBounds { axis: i, index: coords[i], dim: l.shape[i] }
+        }
+        acc += coords[i] * l.strides[i]
+        i += 1
+    }
+    acc
+}
+
+pub fn layout_transpose(l: Layout, d0: u64, d1: u64) -> Layout fails { AxisOutOfBounds } {
+    if d0 >= l.rank {
+        fail AxisOutOfBounds { axis: d0, rank: l.rank }
+    }
+    if d1 >= l.rank {
+        fail AxisOutOfBounds { axis: d1, rank: l.rank }
+    }
+    if d0 == d1 {
+        return Layout {
+            rank: l.rank,
+            offset: l.offset,
+            numel: l.numel,
+            shape: l.shape,
+            strides: l.strides,
+            contiguous: l.contiguous,
+        }
+    }
+    let shape = l.shape
+    let strides = l.strides
+    let tmp_dim = shape[d0]
+    shape[d0] = shape[d1]
+    shape[d1] = tmp_dim
+    let tmp_stride = strides[d0]
+    strides[d0] = strides[d1]
+    strides[d1] = tmp_stride
+
+    let contiguous = compute_contiguous(l.rank, l.numel, shape, strides)
+    Layout {
+        rank: l.rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+pub fn layout_slice(
+    l: Layout,
+    axis: u64,
+    start: u64,
+    len: u64,
+    step: u64,
+) -> Layout fails { AxisOutOfBounds, SliceOutOfBounds } {
+    if axis >= l.rank {
+        fail AxisOutOfBounds { axis, rank: l.rank }
+    }
+    let dim = l.shape[axis]
+    if step == 0 {
+        fail SliceOutOfBounds { axis, start, len, step, dim }
+    }
+    if len == 0 {
+        if start > dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+    } else {
+        if start >= dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+        let span = (len - 1) * step
+        if start + span >= dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+    }
+
+    let shape = l.shape
+    let strides = l.strides
+    let new_offset = l.offset + start * strides[axis]
+    shape[axis] = len
+    strides[axis] = strides[axis] * step
+
+    let numel = compute_numel(l.rank, shape)
+    let contiguous = compute_contiguous(l.rank, numel, shape, strides)
+    Layout {
+        rank: l.rank,
+        offset: new_offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+pub fn layout_broadcast_to(
+    l: Layout,
+    target: [u64],
+) -> Layout fails { RankOverflow, BroadcastIncompatible } {
+    if target.len() > 8 {
+        fail RankOverflow { got: target.len(), max: 8 }
+    }
+    let dst_rank = target.len()
+    if dst_rank < l.rank {
+        fail BroadcastIncompatible {
+            src_rank: l.rank,
+            dst_rank,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 0,
+        }
+    }
+    let pad = dst_rank - l.rank
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+
+    let i: u64 = 0
+    while i < dst_rank {
+        let td = target[i]
+        if i < pad {
+            shape[i] = td
+            strides[i] = 0
+        } else {
+            let src_i = i - pad
+            let sd = l.shape[src_i]
+            if sd == td {
+                shape[i] = td
+                strides[i] = l.strides[src_i]
+            } else if sd == 1 {
+                shape[i] = td
+                strides[i] = 0
+            } else {
+                fail BroadcastIncompatible {
+                    src_rank: l.rank,
+                    dst_rank,
+                    axis: i,
+                    src_dim: sd,
+                    dst_dim: td,
+                }
+            }
+        }
+        i += 1
+    }
+
+    let numel = compute_numel(dst_rank, shape)
+    let contiguous = compute_contiguous(dst_rank, numel, shape, strides)
+    Layout {
+        rank: dst_rank,
+        offset: l.offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Strict zero-copy view (PyTorch `.view()`):
+// Requires contiguity and preserves `l.offset` (critical for views of contiguous slices!).
+pub fn layout_view(
+    l: Layout,
+    new_dims: [u64],
+) -> Layout fails { RankOverflow, ShapeMismatch, NonContiguousView } {
+    if new_dims.len() > 8 {
+        fail RankOverflow { got: new_dims.len(), max: 8 }
+    }
+    let rank = new_dims.len()
+    let shape: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < rank {
+        shape[i] = new_dims[i]
+        i += 1
+    }
+    let new_numel = compute_numel(rank, shape)
+    if new_numel != l.numel {
+        fail ShapeMismatch { expected_numel: l.numel, got_numel: new_numel }
+    }
+    if !l.contiguous {
+        fail NonContiguousView { numel: l.numel }
+    }
+
+    let strides: [u64; 8] = [0; 8]
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    Layout {
+        rank,
+        offset: l.offset,
+        numel: new_numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+// Compile-time + runtime proof: zero-copy layout chain (contiguous -> transpose -> slice -> broadcast -> view)
+// does 0 heap allocs & 0 buffer copies.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_layout_chain() -> (u64, u64) fails {
+    RankOverflow,
+    AxisOutOfBounds,
+    SliceOutOfBounds,
+    BroadcastIncompatible,
+    ShapeMismatch,
+    NonContiguousView,
+    IndexOutOfBounds,
+} {
+    let base = layout_contiguous([2, 3, 4])?
+    let t = layout_transpose(base, 0, 2)?
+    let s = layout_slice(t, 0, 1, 2, 1)?
+    let idx = layout_flat_index(s, [1, 2, 1])?
+    let row = layout_contiguous([4])?
+    let b = layout_broadcast_to(row, [3, 4])?
+    let b_idx = layout_flat_index(b, [2, 3])?
+    let v = layout_view(base, [6, 4])?
+    let v_idx = layout_flat_index(v, [5, 3])?
+    (idx, b_idx + v_idx)
+}
+
+test "S1.0.1: 3D strided layout trace (transpose, slice, offset-preserving view, 0 heap allocs)" {
+    // Flat storage for a [2, 3, 4] tensor: buf[i] = i as f32 (0.0 .. 23.0)
+    let buf: Vec<f32> = Vec.with_capacity<f32>(24)
+    let i: u64 = 0
+    while i < 24 {
+        buf.push(i.to_f32())
+        i += 1
+    }
+
+    let base = layout_contiguous([2, 3, 4])?
+    // base[1, 2, 3] = 1*12 + 2*4 + 3*1 = 23
+    let base_idx = layout_flat_index(base, [1, 2, 3])?
+
+    // Transpose axes 0 and 2 -> shape [4, 3, 2], strides [1, 4, 12], contiguous=false
+    let trans = layout_transpose(base, 0, 2)?
+    // trans[3, 2, 1] must point to the exact same element as base[1, 2, 3] (flat idx 23)
+    let trans_idx = layout_flat_index(trans, [3, 2, 1])?
+
+    // Slice trans along axis 0: start=1, len=2, step=1 -> offset=1, shape=[2, 3, 2], strides=[1, 4, 12]
+    let sliced = layout_slice(trans, 0, 1, 2, 1)?
+    // sliced[1, 2, 1] -> offset(1) + 1*1 + 2*4 + 1*12 = 22
+    let sliced_idx = layout_flat_index(sliced, [1, 2, 1])?
+
+    // Contiguous outer slice: base[1:2, :, :] -> offset=12, shape=[1, 3, 4], contiguous=true
+    // Then `.view([3, 4])` MUST preserve offset=12!
+    let row1 = layout_slice(base, 0, 1, 1, 1)?
+    let row1_2d = layout_view(row1, [3, 4])?
+    // row1_2d[0, 0] -> flat idx 12, row1_2d[2, 3] -> flat idx 23
+    let r00 = layout_flat_index(row1_2d, [0, 0])?
+    let r23 = layout_flat_index(row1_2d, [2, 3])?
+
+    // Prove 0 heap allocations & 0 buffer copies for layout ops
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+    let chain = zero_alloc_layout_chain()?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let copies_delta = std.perf.buffer_copies() - copies_before
+
+    dbg("base   shape=[${base.shape[0]},${base.shape[1]},${base.shape[2]}] strides=[${base.strides[0]},${base.strides[1]},${base.strides[2]}] off=${base.offset} contig=${base.contiguous} [1,2,3]->idx=$base_idx val=${buf[base_idx]}")
+    dbg("trans  shape=[${trans.shape[0]},${trans.shape[1]},${trans.shape[2]}] strides=[${trans.strides[0]},${trans.strides[1]},${trans.strides[2]}] off=${trans.offset} contig=${trans.contiguous} [3,2,1]->idx=$trans_idx val=${buf[trans_idx]}")
+    dbg("sliced shape=[${sliced.shape[0]},${sliced.shape[1]},${sliced.shape[2]}] strides=[${sliced.strides[0]},${sliced.strides[1]},${sliced.strides[2]}] off=${sliced.offset} contig=${sliced.contiguous} [1,2,1]->idx=$sliced_idx val=${buf[sliced_idx]}")
+    dbg("view   shape=[${row1_2d.shape[0]},${row1_2d.shape[1]}] strides=[${row1_2d.strides[0]},${row1_2d.strides[1]}] off=${row1_2d.offset} contig=${row1_2d.contiguous} [0,0]->idx=$r00(${buf[r00]}) [2,3]->idx=$r23(${buf[r23]})")
+    dbg("budget chain_idx=${chain.0} bcast_plus_view_idx=${chain.1} heap_allocs=$allocs_delta buffer_copies=$copies_delta")
+
+    assert base.contiguous == true
+    assert base_idx == 23 && buf[base_idx] == 23.0
+    assert trans.contiguous == false
+    assert trans_idx == 23 && buf[trans_idx] == 23.0
+    assert sliced.offset == 1 && sliced.contiguous == false
+    assert sliced_idx == 22 && buf[sliced_idx] == 22.0
+    assert row1.contiguous == true
+    assert row1_2d.offset == 12 && row1_2d.contiguous == true
+    assert r00 == 12 && r23 == 23
+    assert chain.0 == 22 && chain.1 == 26
+    assert allocs_delta == 0 && copies_delta == 0
+}
+
+test "S1.0.1: edge cases (0-D scalar, empty, singleton contiguity, stride-0 broadcast, typed fails)" {
+    // 1. 0-D scalar
+    let scalar = layout_contiguous([])?
+    let scalar_idx = layout_flat_index(scalar, [])?
+    assert scalar.rank == 0 && scalar.numel == 1 && scalar.contiguous == true && scalar_idx == 0
+
+    // 2. Empty tensor [0, 3]
+    let empty = layout_contiguous([0, 3])?
+    assert empty.rank == 2 && empty.numel == 0 && empty.contiguous == true
+
+    // 3. Singleton dimension contiguity trap:
+    //    [1, 3, 1] transposed(0, 2) -> shape [1, 3, 1], strides [1, 1, 3]
+    //    Non-standard strides on size-1 axes, yet still contiguous!
+    let single = layout_contiguous([1, 3, 1])?
+    let single_t = layout_transpose(single, 0, 2)?
+    assert single_t.strides[0] == 1 && single_t.strides[1] == 1 && single_t.strides[2] == 3
+    assert single_t.contiguous == true
+
+    // 4. Stride-0 broadcast: [3] -> [2, 3]
+    let bias: Vec<f32> = [10.0, 20.0, 30.0]
+    let b_layout = layout_contiguous([3])?
+    let b_exp = layout_broadcast_to(b_layout, [2, 3])?
+    let b01 = layout_flat_index(b_exp, [0, 1])?
+    let b11 = layout_flat_index(b_exp, [1, 1])?
+    assert b_exp.strides[0] == 0 && b_exp.strides[1] == 1
+    assert b_exp.contiguous == false
+    assert b01 == 1 && b11 == 1 && bias[b01] == 20.0 && bias[b11] == 20.0
+
+    // 5. Typed `fails { NonContiguousView }` on transposed tensor
+    let mat = layout_contiguous([2, 3])?
+    let mat_t = layout_transpose(mat, 0, 1)?
+    let rejected_view: u64 = try {
+        let _ = layout_view(mat_t, [6])?
+        0
+    } catch {
+        NonContiguousView { numel } => numel
+        RankOverflow { .. } => 999
+        ShapeMismatch { .. } => 998
+    }
+    assert rejected_view == 6
+
+    // 6. Typed `fails { BroadcastIncompatible }` on [2, 3] -> [2, 4]
+    let rejected_bcast: u64 = try {
+        let _ = layout_broadcast_to(mat, [2, 4])?
+        0
+    } catch {
+        BroadcastIncompatible { axis, .. } => axis
+        RankOverflow { .. } => 999
+    }
+    assert rejected_bcast == 1
+
+    let _ = dbg("edges: scalar_idx=$scalar_idx empty_contig=${empty.contiguous} single_t_strides=[${single_t.strides[0]},${single_t.strides[1]},${single_t.strides[2]}] single_t_contig=${single_t.contiguous}")
+    let _ = dbg("bcast: [3]->[2,3] strides=[${b_exp.strides[0]},${b_exp.strides[1]}] [0,1]->idx=$b01(${bias[b01]}) [1,1]->idx=$b11(${bias[b11]}) rejected_view_numel=$rejected_view rejected_bcast_axis=$rejected_bcast")
+}

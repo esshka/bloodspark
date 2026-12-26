@@ -65,3 +65,12 @@
 ## AGENTS.md & Golden Benchmark Baseline Refinements (Dec 26, 2026)
 - **`AGENTS.md` cleanup requested:** Remove `jkindrix/blood` mention and "Thesis & angle" fluff; keep only `anomalyco/blood` and crisp operational rules; scope architecture seams explicitly under a `## v0.1` heading so future versions (`v0.1.5`, `v0.2`) add their own sections cleanly.
 - **Golden benchmark baseline:** Standardize on single max-opt flags per language (`BLOOD_CPU=native blood build --opt 3`, `clang -O3 -march=native` without `-ffast-math`, `rustc -C opt-level=3 -C target-cpu=native`, full-speed `NumPy` + `PyTorch CPU`)—never sandbagging rivals (e.g. never C `-O1` vs Blood `--opt 3`).
+
+## PyTorch-Under-the-Hood → Blood-Native Design Protocol (Locked, Dec 26, 2026)
+- **Locked in `AGENTS.md`:** Before implementing any PyTorch-equivalent primitive or op, explicitly walk through: (1) what PyTorch's version does (semantics + edge cases), (2) how PyTorch implements it under the hood (Python/ATen/c10 internals, `TensorImpl`/`StorageImpl` refcounting, dispatch, BLAS/SIMD), and (3) Blood-native design—how we replicate it *or beat it* by leaning into Blood's strengths (`Arena`, ownership, refinement types, `needs`/`fails`, `std.simd`) and designing around Blood quirks.
+- **Scope phasing confirmed:** Keep `v0.1` disciplined and CPU-first through the Mirage MLP milestone; after hitting that milestone, expand aggressively across Arc 4 to beat PyTorch across the board (SIMD/MT/GPU, fusion, dtypes, full DL stack).
+- **`G1.0` sliced:** `S1.0.1` (`[Learn]` Strided Tensor Internals Primer & Layout Lab) → `S1.0.2` (`[Bench]` Arc 1 Micro-Op Yardstick) → `S1.0.3` (`[Test]` Seam + Regression T1–T4).
+
+## Gate 1.0 Execution (Dec 26, 2026)
+- **`S1.0.1` LOCKED (`lab/tensor_layout_lab.blood`):** Verified stack-inline `Layout` (`MAX_RANK = 8`, non-`Copy` so Blood borrows by default instead of copying 160 B per call—caught by `blood lint`'s `large_copy_struct`), 6 zero-copy ops (`contiguous`, `flat_index`, `transpose`, `slice`, `broadcast_to`, `view`), PyTorch edge cases (0-D, empty, singleton contiguity, stride-0 broadcast, offset-preserving view), and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+- **Learning preference noted:** Abstract multi-function primer labs feel harder to internalize; learning clicks best function-by-function on real implementations in `G1.1`/`G1.2` (focusing on how to maximize Blood-native idioms per real op). Moving to `S1.0.2` (Arc 1 4-way micro-op yardstick).
