@@ -51,3 +51,7 @@
 - **Locked in `AGENTS.md`:** Dedicated `benchmarks/` suite (`blood/`, `c/`, `rust/`, `python/`, `results.jsonl`, `run.py`) with a **self-contained `benchmarks/.venv`** (NumPy + PyTorch CPU, zero cross-repo venv coupling), running **max optimization on every language** (`Blood --opt 2`/`--opt 3`, `clang -O3 -march=native`, `rustc -C opt-level=3 -C target-cpu=native`, full-speed `NumPy`/`PyTorch CPU`).
 - **Subagent delegation:** Spawn fast worker subagents (Helium) to port C/Rust/Python equivalents and run `benchmarks/run.py` sequentially to update `BENCHMARKS.md`, keeping main Blood development unblocked.
 - **Footer rule:** Always link `BENCHMARKS.md` in the `FILES` footer alongside `BLUEPRINT.md` and `SCRATCHPAD.md`.
+
+## AGENTS.md & Golden Benchmark Baseline Refinements (Dec 26, 2026)
+- **`AGENTS.md` cleanup requested:** Remove `jkindrix/blood` mention and "Thesis & angle" fluff; keep only `anomalyco/blood` and crisp operational rules; scope architecture seams explicitly under a `## v0.1` heading so future versions (`v0.1.5`, `v0.2`) add their own sections cleanly.
+- **Golden benchmark baseline:** Standardize on single max-opt flags per language (`BLOOD_CPU=native blood build --opt 3`, `clang -O3 -march=native` without `-ffast-math`, `rustc -C opt-level=3 -C target-cpu=native`, full-speed `NumPy` + `PyTorch CPU`)—never sandbagging rivals (e.g. never C `-O1` vs Blood `--opt 3`).
