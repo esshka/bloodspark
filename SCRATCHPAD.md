@@ -49,6 +49,14 @@
 - **`S0.2.3` LOCKED (`lab/pillars_verify_tests.blood` + `benchmarks/`):** Verified `type Dim = u64 where self >= 1` (compile-time `contract_violation_static` on `0`), `requires`/`ensures`, `pkg/verify` 200-trial commutativity + 250-trial `f64` differential grad-check (`max_err=2.44e-7`, buggy mutant caught). Stood up self-contained `benchmarks/.venv` (`numpy 2.5.5`, `torch 2.16.0+cpu`), compact `BENCHMARKS.md` with clickable `Source` column, and 1-to-1 Blood-max flags (`--opt 3 --lto full` / `-flto=full -ffp-contract=off` / `-C lto=fat`): Blood `0.72×–0.87×` of C/Rust, `4.8×–19.0×` faster than PyTorch CPU (`1T`).
 - **`S0.2.4` & `G0.2` LOCKED (`lab/pillars_seam_tests.blood`):** Wired all 3 pillars end-to-end (`Dim` + `needs Random` + `Arena` 0-alloc train + `needs Fs` round-trip + 50-trial `pkg/verify` determinism/loss-drop). Full finish gate (`blood check && blood lint && blood test --release`): 11/11 passed, 0 lint findings. Entering **`G0.3` (`[Bench] MatMul Feasibility Go/No-Go`)**.
 
+## Gate 0.3 Feasibility Findings (Dec 26, 2026)
+- **Feasibility GO proved (`S0.3.1`):** 32×32 tiled `ikj` `f32` GEMM in Blood (`--opt 3 --lto full`) beat safe Rust on all 3 sizes (`64×64`: `335 µs` vs `340 µs`; `256×256`: `13.31 ms` vs `16.03 ms`; `512×512`: `107.05 ms` vs `128.18 ms` — `1.20×` faster than Rust!), with exact `0.0e+00` parity vs C/Rust. Verified Blood `0.0.23` ships `std.simd.f32x8.{load_slice,store_slice,splat,fma}` (`@intrinsic("simd_fma")`) for our real Arc 1 `Backend` micro-kernel.
+- **User call:** Removed throwaway `G0.3` MatMul rows/files from `BENCHMARKS.md` & `benchmarks/` so the MatMul benchmark rows wait for our real `bloodspark` implementation in Arc 1 (`G1.2`).
+- **Status:** **`G0.3` & Arc 0 LOCKED.** Entering **Arc 1 → `G1.0`** (Tensor Internals Primer & Micro-Op Yardstick).
+
+## Outreach Discussion (Dec 26, 2026)
+- User asked whether it's worth reaching out to someone on the Anomaly / Blood / OpenCode team now vs. later.
+
 ## Continuous 4-Way Benchmarking (Locked Rule, Dec 26, 2026)
 - **Locked in `AGENTS.md`:** Dedicated `benchmarks/` suite (`blood/`, `c/`, `rust/`, `python/`, `results.jsonl`, `run.py`) with a **self-contained `benchmarks/.venv`** (NumPy + PyTorch CPU, zero cross-repo venv coupling), running **max optimization on every language** (`Blood --opt 2`/`--opt 3`, `clang -O3 -march=native`, `rustc -C opt-level=3 -C target-cpu=native`, full-speed `NumPy`/`PyTorch CPU`).
 - **Subagent delegation:** Spawn fast worker subagents (Helium) to port C/Rust/Python equivalents and run `benchmarks/run.py` sequentially to update `BENCHMARKS.md`, keeping main Blood development unblocked.
