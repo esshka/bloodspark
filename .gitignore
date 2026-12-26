@@ -6,3 +6,5 @@
 *.exp
 *.o
 *.obj
+benchmarks/.venv/
+benchmarks/bin/
