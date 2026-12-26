@@ -71,6 +71,5 @@
 - **Scope phasing confirmed:** Keep `v0.1` disciplined and CPU-first through the Mirage MLP milestone; after hitting that milestone, expand aggressively across Arc 4 to beat PyTorch across the board (SIMD/MT/GPU, fusion, dtypes, full DL stack).
 - **`G1.0` sliced:** `S1.0.1` (`[Learn]` Strided Tensor Internals Primer & Layout Lab) → `S1.0.2` (`[Bench]` Arc 1 Micro-Op Yardstick) → `S1.0.3` (`[Test]` Seam + Regression T1–T4).
 
-## Gate 1.0 Execution (Dec 26, 2026)
-- **`S1.0.1` LOCKED (`lab/tensor_layout_lab.blood`):** Verified stack-inline `Layout` (`MAX_RANK = 8`, non-`Copy` so Blood borrows by default instead of copying 160 B per call—caught by `blood lint`'s `large_copy_struct`), 6 zero-copy ops (`contiguous`, `flat_index`, `transpose`, `slice`, `broadcast_to`, `view`), PyTorch edge cases (0-D, empty, singleton contiguity, stride-0 broadcast, offset-preserving view), and `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
-- **Learning preference noted:** Abstract multi-function primer labs feel harder to internalize; learning clicks best function-by-function on real implementations in `G1.1`/`G1.2` (focusing on how to maximize Blood-native idioms per real op). Moving to `S1.0.2` (Arc 1 4-way micro-op yardstick).
+## Gate 1.0 Reset (Dec 26, 2026)
+- **User call:** Rolled back `S1.0.1` and `S1.0.2` cleanly to restart `G1.0` from its first slice after a break—slowing down so every concept and Blood-native choice is crystal clear before moving forward.
