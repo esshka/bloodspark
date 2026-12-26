@@ -45,3 +45,9 @@
 
 ## Gate 0.2 Execution (Dec 26, 2026)
 - **`S0.2.1` LOCKED (`lab/pillars_ownership_tests.blood`):** Verified read/mut borrows, `move`, lifetime-free `[f32]` views (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), 50-step `provide { std.mem.Arena }` scratch-buffer loop (`heap_allocs=0, heap_bytes=0, buffer_copies=0`), and 3 negative compile-time checks (`live_view`, `view_escapes`, `region_escape_return`). Also noted `std.arena.Arena<Id, T>` as a candidate for Arc 2 Wengert tape storage.
+- **`S0.2.2` LOCKED (`lab/pillars_effects_tests.blood`):** Verified `fails { ShapeMismatch }`, scoped `SeededRandom(seed)` via `needs { std.sys.Random }` (bit-identical runs), `needs { std.sys.Fs }` binary `f32` checkpoint round-trip, and negative compile checks (`service_wiring`, `unhandled_failure`).
+
+## Continuous 4-Way Benchmarking (Locked Rule, Dec 26, 2026)
+- **Locked in `AGENTS.md`:** Dedicated `benchmarks/` suite (`blood/`, `c/`, `rust/`, `python/`, `results.jsonl`, `run.py`) with a **self-contained `benchmarks/.venv`** (NumPy + PyTorch CPU, zero cross-repo venv coupling), running **max optimization on every language** (`Blood --opt 2`/`--opt 3`, `clang -O3 -march=native`, `rustc -C opt-level=3 -C target-cpu=native`, full-speed `NumPy`/`PyTorch CPU`).
+- **Subagent delegation:** Spawn fast worker subagents (Helium) to port C/Rust/Python equivalents and run `benchmarks/run.py` sequentially to update `BENCHMARKS.md`, keeping main Blood development unblocked.
+- **Footer rule:** Always link `BENCHMARKS.md` in the `FILES` footer alongside `BLUEPRINT.md` and `SCRATCHPAD.md`.

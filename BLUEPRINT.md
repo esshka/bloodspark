@@ -61,9 +61,9 @@ flowchart LR
   A4 -.-> G4_5["G4.5: [?] Graph, Compiler & Ecosystem (Lazy graph/fusion, static refinement shapes, DataLoader, safetensors/GGUF/ONNX)"]
 
   %% ===== Status Classes =====
-  class G0_1,S0_1_1,S0_1_2,S0_1_3,S0_2_1 locked;
+  class G0_1,S0_1_1,S0_1_2,S0_1_3,S0_2_1,S0_2_2 locked;
   class A0,G0_2 active;
-  class S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2 pending;
+  class S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2 pending;
   class A1,G1_0,G1_1,G1_2,G1_3 pending;
   class A2,G2_0,G2_1,G2_2,G2_3 pending;
   class A3,G3_1,G3_2,G3_3 pending;
