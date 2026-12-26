@@ -1,0 +1,40 @@
+# BloodSpark — Scratchpad
+
+## Mission & Identity
+- **Name:** `bloodspark` — a standalone, general-purpose pure-Blood (`anomalyco/blood`) **Tensor + Arena-Scoped Reverse-Mode Autograd & Deep Learning library** (in the `Torch` → `PyTorch` → `Burn` → `Candle` → `bloodspark` lineage).
+- **Why now:** Wide-open ecosystem white space on `hashgraph-online/awesome-blood` (zero tensor, ndarray, or autograd libraries as of Dec 2026) + genuine Blood-native PL advantages:
+  - **Arena-scoped reverse-mode autograd tape:** $O(1)$ drop per training step, zero GC/refcount overhead.
+  - **Refinement-typed invariants + `pkg/verify` differential grad-checks:** Automatic property/fuzz verification of analytic backward passes against finite differences.
+  - **Explicit typed effects (`needs Rng`, `needs Fs`, `fails`):** Compiler-enforced pure tensor math, deterministic seeded training, zero-mock checkpoint tests.
+  - **Honest reproducible benchmarks:** Blood vs. NumPy, PyTorch, and Rust (`candle`), disclosing both wins and losses.
+- **Not a Mirage sub-project:** This repo and chat are 100% about building `bloodspark` as a real, general-purpose ML library that goes far beyond small MLPs. Mirage is only a single milestone marker on the blueprint indicating the point where `bloodspark` is capable enough to test an external MLP workload if/when desired.
+
+## Scoping & Design Philosophy (Dec 26, 2026)
+- **Tight `v0.1` first, "infinite scope" mapped on `BLUEPRINT.md`:** Lock a real, end-to-end `v0.1` CPU-first library with clean seams (`Storage`/`DType`, `Backend`), while parking post-`v0.1` expansions as `?` / `Upgrade` tracks on `BLUEPRINT.md` so the natural next step is always visible.
+- **First time building an ML library at this scale:** Discuss tradeoffs from first principles before locking decisions, and bake explicit **`[Learn]` Primer Slices** into `BLUEPRINT.md` before building each major subsystem.
+- **Proposed `v0.1` architecture (under discussion):**
+  - **Dtypes:** Extensible `Storage`/`DType` seam (`f32` default + `f64` for high-precision finite-difference grad-checks in `v0.1`; `f16`/`bf16`/`i32`/`int4` parked as `?` upgrades).
+  - **Rank generality:** Unified N-D strided `Tensor` (`data + shape + strides + offset`) with 2D refinement/helper ergonomics on top rather than a separate duplicate `Matrix2D` class.
+  - **Arc 0 mandatory first:** Install `anomalyco/blood`, run hands-on Pillars Lab, and run a MatMul Go/No-Go feasibility benchmark (`--opt=2` vs. NumPy) before building the library.
+
+## Testing Strategy (4-Layer Pyramid, Dec 26, 2026)
+1. **Compile-time & Blood PL guarantees:** Ownership/`Arena` discipline, explicit `needs Rng` / `needs Fs` / `fails` effects (pure math enforced by compiler), and refinement-type shape/rank invariants.
+2. **Deterministic golden oracle tests:** Fixed-seed NumPy/PyTorch reference vectors (forward outputs + backward gradients) checked to tight tolerance (`1e-5` `f32`, `1e-12` `f64`), plus 100% deterministic seeded runs via `needs Rng`.
+3. **Self-proving `pkg/verify` property & differential grad-checking:** Finite-difference gradient checks in `f64` against analytic VJPs + algebraic/layout invariants (`transpose(transpose(x)) == x`, non-contiguous views, stride-0 broadcasts, scalar edge cases).
+4. **Gate seam & end-to-end regression tests:** Real wired modules (no mocks) — forward → `Arena` tape → backward → optimizer step → `needs Fs` checkpoint save/reload, plus full repo regression before locking any Gate.
+
+## Blueprint & Repo Rule Preferences (Dec 26, 2026)
+- **Post-`v0.1` horizon on `BLUEPRINT.md`:** Group everything intentionally deferred beyond `v0.1` into one clean parked `Arc 4: [?] Post-v0.1 Expansion Horizon` (purple dashed nodes, 5 expansion buckets) to unpack into full Arcs after `v0.1` locks—keeps `v0.1` Arcs 0–3 uncluttered.
+- **`T1–T4` Testing Pyramid in `AGENTS.md`:** Codify the 4-layer testing pyramid (`T1` Compile/PL, `T2` Golden Oracle, `T3` `pkg/verify` Property/Grad-Check, `T4` Seam & Regression) directly in `bloodspark/AGENTS.md` as repo-wide rules; apply `T1–T3` inside each feature Slice (TDD) and run a closing `[Test] Seam + Regression (T1–T4)` Slice at the end of every Gate.
+
+## AGENTS.md Framing Feedback (Dec 26, 2026)
+- **Broad, timeless identity:** Don't describe `bloodspark` in `AGENTS.md` as a narrow `v0.1` "N-D Tensor + Arena-Scoped Autograd" widget—frame it as a **general-purpose pure-Blood Machine Learning & Tensor Computing framework** (the full long-term vision).
+- **Architecture seams in `AGENTS.md`:** Discussing keeping the load-bearing seams (`Storage`, unified N-D `Tensor`, `Backend`) in `AGENTS.md` as timeless anti-footgun guardrails (not `v0.1`-scoped notes), while keeping `v0.1` task scope strictly in `BLUEPRINT.md`.
+
+## Gate 0.1 Execution (Dec 26, 2026)
+- **Prereqs verified:** `x86_64`, `avx2` + `bmi2` (`x86-64-v3`), `glibc 2.44`, `clang 23.1.5`.
+- **Toolchain installed:** `blood 0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`) at `~/.blood/bin/blood`; official skill bundled at `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md`.
+- **Package scaffolded:** `package.blood`, `lib.blood`, `.gitignore`, `.gitattributes`; `AGENTS.md` updated with timeless framing + exact Blood CLI commands.
+- **Global rule updated:** `/home/gl00m/.omp/agent/RULES.md` `FILES` footer now links `BLUEPRINT.md` instead of `BLUEPRINT.html`.
+- **Status:** `G0.1` (`S0.1.1`–`S0.1.3`) **LOCKED** (0 bugs/glitches; `check`, `lint`, `test`, `test --release` all green in `2.66s`).
+- **Next chat entry point:** **`A0 → G0.2 → S0.2.1`** (`[Learn] Ownership without lifetimes + Arena allocation/drop`).

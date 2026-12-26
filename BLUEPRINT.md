@@ -1,0 +1,71 @@
+# BloodSpark — Blueprint (`v0.1` + Post-`v0.1` Horizon)
+
+Interactive pan/zoom view: [BLUEPRINT.html](./BLUEPRINT.html)
+
+> **Legend:** 🟢 `locked` · 🟡 `active` · ⚪ `pending` · 🟣 dashed `-.->` `parked` (post-`v0.1` `?` expansions & milestone signposts)
+> **Test Tags (`AGENTS.md`):** `T1` Compile/PL · `T2` Golden Oracle · `T3` `pkg/verify` Property/Grad-Check · `T4` Seam & Regression
+
+```mermaid
+flowchart LR
+  %% ===== Styles =====
+  classDef locked fill:#1b4332,stroke:#52b788,color:#d8f3dc,stroke-width:2px;
+  classDef active fill:#5c3d00,stroke:#ffb703,color:#fff3b0,stroke-width:2px;
+  classDef pending fill:#2b2d42,stroke:#8d99ae,color:#edf2f4,stroke-width:1.5px;
+  classDef parked fill:#2d1e40,stroke:#b388eb,color:#ede7f6,stroke-width:1.5px,stroke-dasharray: 5 5;
+
+  %% ===== ARC 0: Blood Onboarding, Pillars Lab & Feasibility =====
+  A0["Arc 0: Blood Onboarding, Pillars Lab & Feasibility"]
+
+  A0 --> G0_1["G0.1: Toolchain & Docs"]
+  G0_1 --> S0_1_1["S0.1.1: Verify Linux prereqs (AVX2, glibc, Clang 16+) & install Blood"]
+  G0_1 --> S0_1_2["S0.1.2: Pull blood guide + official SKILL.md & verify hello/test CLI"]
+  G0_1 --> S0_1_3["S0.1.3: [Test] Seam + Regression (T1 toolchain smoke)"]
+
+  A0 --> G0_2["G0.2: [Learn] Blood Pillars Lab"]
+  G0_2 --> S0_2_1["S0.2.1: [Learn] Ownership without lifetimes + Arena allocation/drop"]
+  G0_2 --> S0_2_2["S0.2.2: [Learn] Typed effects (needs Rng, needs Fs, fails)"]
+  G0_2 --> S0_2_3["S0.2.3: [Learn] Refinement types + pkg/verify property checks"]
+  G0_2 --> S0_2_4["S0.2.4: [Test] Seam + Regression (T1/T3 lab verification)"]
+
+  A0 --> G0_3["G0.3: [Bench] MatMul Feasibility Go/No-Go"]
+  G0_3 --> S0_3_1["S0.3.1: [Bench] Tight f32 MatMul (--opt=2) vs. NumPy"]
+  G0_3 --> S0_3_2["S0.3.2: [Test] Seam + Regression (T2 parity + Go/No-Go receipt)"]
+
+  %% ===== ARC 1: Core N-D Tensor Engine =====
+  A1["Arc 1: Core N-D Tensor Engine (v0.1)"]
+  A1 --> G1_0["G1.0: [Learn] + [Bench] Tensor Internals Primer & Micro-Op Yardstick"]
+  A1 --> G1_1["G1.1: Unified N-D Strided Tensor & Storage Seam (f32 + f64, zero-copy views)"]
+  A1 --> G1_2["G1.2: CPU Backend & Core Ops (elemwise, reductions, activations, tiled matmul)"]
+  A1 --> G1_3["G1.3: [Test] NumPy Parity & pkg/verify Stress Suite (T1-T4)"]
+
+  %% ===== ARC 2: Arena Reverse-Mode Autograd, nn, optim & io =====
+  A2["Arc 2: Arena Autograd, nn, optim & io (v0.1)"]
+  A2 --> G2_0["G2.0: [Learn] + [Bench] Reverse-Mode Autograd Primer & Tape Yardstick"]
+  A2 --> G2_1["G2.1: Arena-Scoped Wengert Tape & Backward VJPs (O(1) drop)"]
+  A2 --> G2_2["G2.2: [Test] pkg/verify Differential Grad-Checker (f64 finite-diff, T3)"]
+  A2 --> G2_3["G2.3: Minimal nn, optim & io (Linear, MSE/CE, SGD/AdamW, needs Rng/Fs)"]
+  G2_3 -.-> M_MIRAGE["📍 Milestone: Ready to test external MLP workloads (e.g. Mirage)"]
+
+  %% ===== ARC 3: End-to-End Proofs, Benchmarks & v0.1 Ship =====
+  A3["Arc 3: End-to-End ML Proofs, Benchmarks & v0.1 Ship"]
+  A3 --> G3_1["G3.1: Pure-Blood End-to-End ML Proofs (Regression + MNIST Classifier)"]
+  A3 --> G3_2["G3.2: [Bench] Honest Benchmark Suite (vs. NumPy, PyTorch CPU, Rust candle)"]
+  A3 --> G3_3["G3.3: [Deploy] v0.1 Release (README, MIT, public flip, awesome-blood PR)"]
+
+  %% ===== ARC 4: Post-v0.1 Expansion Horizon (Parked / TBD) =====
+  A4["Arc 4: [?] Post-v0.1 Expansion Horizon (TBD)"]
+  A4 -.-> G4_1["G4.1: [?] Compute & Hardware (SIMD AVX2/NEON, Multi-thread CPU, GPU Vulkan/WebGPU/CUDA)"]
+  A4 -.-> G4_2["G4.2: [?] Dtypes & Quantization (f16, bf16, i32/u8 indexing, int8/int4 quantized ops)"]
+  A4 -.-> G4_3["G4.3: [?] Ops & Autograd Depth (einsum, cat/stack/pad, fancy indexing, linalg/FFT, higher-order grads)"]
+  A4 -.-> G4_4["G4.4: [?] Modern DL Stack (Conv2d/Pool, LayerNorm/RMSNorm, Dropout, Embedding, Attention/Transformers)"]
+  A4 -.-> G4_5["G4.5: [?] Graph, Compiler & Ecosystem (Lazy graph/fusion, static refinement shapes, DataLoader, safetensors/GGUF/ONNX)"]
+
+  %% ===== Status Classes =====
+  class G0_1,S0_1_1,S0_1_2,S0_1_3 locked;
+  class A0 active;
+  class G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2 pending;
+  class A1,G1_0,G1_1,G1_2,G1_3 pending;
+  class A2,G2_0,G2_1,G2_2,G2_3 pending;
+  class A3,G3_1,G3_2,G3_3 pending;
+  class M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
+```
