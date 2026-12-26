@@ -38,3 +38,10 @@
 - **Global rule updated:** `/home/gl00m/.omp/agent/RULES.md` `FILES` footer now links `BLUEPRINT.md` instead of `BLUEPRINT.html`.
 - **Status:** `G0.1` (`S0.1.1`–`S0.1.3`) **LOCKED** (0 bugs/glitches; `check`, `lint`, `test`, `test --release` all green in `2.66s`).
 - **Next chat entry point:** **`A0 → G0.2 → S0.2.1`** (`[Learn] Ownership without lifetimes + Arena allocation/drop`).
+
+## Learning Context (Dec 26, 2026)
+- **Anchor from PyTorch/ML first:** User has solid ML/tensor/PyTorch intuition, and is learning systems-level memory concepts (ownership, read/mut borrows, `move`, `view`, lifetimes/origins, `Arena` allocation) from first principles in `G0.2`. Always ground systems concepts in Python/PyTorch contrasts before writing Blood code.
+- **High-level control & interview-ready clarity:** Never just summarize "tests passed with output X"—explicitly walk through *what* each test/experiment actually does (inputs, logic, what it proves, and why we chose it) so the user keeps full architectural control and can explain every piece cleanly.
+
+## Gate 0.2 Execution (Dec 26, 2026)
+- **`S0.2.1` LOCKED (`lab/pillars_ownership_tests.blood`):** Verified read/mut borrows, `move`, lifetime-free `[f32]` views (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`), 50-step `provide { std.mem.Arena }` scratch-buffer loop (`heap_allocs=0, heap_bytes=0, buffer_copies=0`), and 3 negative compile-time checks (`live_view`, `view_escapes`, `region_escape_return`). Also noted `std.arena.Arena<Id, T>` as a candidate for Arc 2 Wengert tape storage.
