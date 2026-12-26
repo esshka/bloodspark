@@ -8,3 +8,5 @@
 *.obj
 benchmarks/.venv/
 benchmarks/bin/
+__pycache__/
+*.pyc
