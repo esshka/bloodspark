@@ -247,6 +247,22 @@ pub fn tape_const(mut tape: Tape, t: bloodspark.tensor.Tensor) -> Var {
     tape_var(mut tape, t, false)
 }
 
+// O(active_leaves) lookup returning `.Some(node_id)` if `t` was bound on `tape` via `tape_param`.
+pub fn tape_find_leaf(tape: Tape, t: bloodspark.tensor.Tensor) -> Option<u64> {
+    let li: u64 = 0
+    while li < tape.leaf_used {
+        let id = tape.leaf_nodes[li]
+        if tape.nodes[id].out.id == t.id
+            && tape.nodes[id].out.dtype == t.dtype
+            && tape.nodes[id].out.layout == t.layout
+        {
+            return .Some(id)
+        }
+        li += 1
+    }
+    .None
+}
+
 pub fn tape_push_unary_ex(
     mut tape: Tape,
     op: OpKind,

@@ -277,6 +277,116 @@ pub fn checkpoint_get_sgd_state(
 }
 
 // ---------------------------------------------------------------------------
+// S2.5.3: Multi-Parameter Optimizer Checkpoint Helpers (zero wasted slab allocs)
+// ---------------------------------------------------------------------------
+
+pub fn checkpoint_add_adamw(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    opt: bloodspark.optim.AdamW,
+) {
+    let n = opt.states.len()
+    checkpoint_add_meta_u64(mut ckpt, "$prefix.count", n)
+    let i: u64 = 0
+    while i < n {
+        checkpoint_add_adamw_state(mut ckpt, "$prefix.$i", opt.states[i])
+        i += 1
+    }
+}
+
+pub fn checkpoint_restore_adamw_param(
+    ckpt: Checkpoint,
+    prefix: str,
+    mut opt: bloodspark.optim.AdamW,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    MissingTensor,
+    MissingMeta,
+    InvalidOptimizerCheckpoint,
+} {
+    let count = checkpoint_get_meta_u64(ckpt, "$prefix.count")?
+    let idx = opt.states.len()
+    if idx >= count {
+        fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+    let st = checkpoint_get_adamw_state(ckpt, "$prefix.$idx")?
+    try {
+        bloodspark.optim.adamw_bind_param_with_state(mut opt, param, move st)?
+    } catch {
+        _ => fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+}
+
+pub fn checkpoint_restore_adamw_linear(
+    ckpt: Checkpoint,
+    prefix: str,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.Linear,
+) fails {
+    MissingTensor,
+    MissingMeta,
+    InvalidOptimizerCheckpoint,
+} {
+    checkpoint_restore_adamw_param(ckpt, prefix, mut opt, layer.weight)?
+    if layer.has_bias {
+        checkpoint_restore_adamw_param(ckpt, prefix, mut opt, layer.bias)?
+    }
+}
+
+pub fn checkpoint_add_sgd(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    opt: bloodspark.optim.Sgd,
+) {
+    let n = opt.states.len()
+    checkpoint_add_meta_u64(mut ckpt, "$prefix.count", n)
+    let i: u64 = 0
+    while i < n {
+        checkpoint_add_sgd_state(mut ckpt, "$prefix.$i", opt.states[i])
+        i += 1
+    }
+}
+
+pub fn checkpoint_restore_sgd_param(
+    ckpt: Checkpoint,
+    prefix: str,
+    mut opt: bloodspark.optim.Sgd,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    MissingTensor,
+    MissingMeta,
+    InvalidOptimizerCheckpoint,
+} {
+    let count = checkpoint_get_meta_u64(ckpt, "$prefix.count")?
+    let idx = opt.states.len()
+    if idx >= count {
+        fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+    let st = checkpoint_get_sgd_state(ckpt, "$prefix.$idx")?
+    try {
+        bloodspark.optim.sgd_bind_param_with_state(mut opt, param, move st)?
+    } catch {
+        _ => fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+}
+
+pub fn checkpoint_restore_sgd_linear(
+    ckpt: Checkpoint,
+    prefix: str,
+    mut opt: bloodspark.optim.Sgd,
+    layer: bloodspark.nn.Linear,
+) fails {
+    MissingTensor,
+    MissingMeta,
+    InvalidOptimizerCheckpoint,
+} {
+    checkpoint_restore_sgd_param(ckpt, prefix, mut opt, layer.weight)?
+    if layer.has_bias {
+        checkpoint_restore_sgd_param(ckpt, prefix, mut opt, layer.bias)?
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 

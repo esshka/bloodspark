@@ -32,6 +32,14 @@ pub struct SgdConfig {
     pub weight_decay: f64
 }
 
+pub fn sgd_default(lr: f64) -> SgdConfig {
+    SgdConfig {
+        lr,
+        momentum: 0.0,
+        weight_decay: 0.0,
+    }
+}
+
 pub struct SgdParamState {
     pub velocity: bloodspark.tensor.Tensor
     pub has_stepped: bool
@@ -770,6 +778,252 @@ pub fn adamw_step_param(
 }
 
 // ---------------------------------------------------------------------------
+// S2.5.3: Multi-Parameter Optimizers (`Sgd` & `AdamW`)
+//
+// Ergonomic PyTorch-style `opt.step()` over registered model parameters &
+// `Linear` layers while preserving `@budget(max_heap_allocs: 0)` in warmed
+// training loops:
+//   - Register parameters / `Linear` layers ONCE before `pool_mark(pool)`.
+//   - `adamw_add_linear` / `sgd_add_linear` automatically skip bias when
+//     `layer.has_bias == false`.
+//   - `adamw_step_tape` / `sgd_step_tape` resolve each registered parameter's
+//     active leaf node via `tape_find_leaf(tape, param)` in O(active_leaves),
+//     skip unused parameters whose `grad` is absent (matching PyTorch
+//     `if p.grad is None: continue`), update active parameters in-place on
+//     `StoragePool`, and return the number of stepped parameters.
+// ---------------------------------------------------------------------------
+
+pub struct Sgd {
+    pub params: Vec<bloodspark.tensor.Tensor>
+    pub states: Vec<SgdParamState>
+    pub cfg: SgdConfig
+}
+
+pub fn sgd_new(cfg: SgdConfig) -> Sgd {
+    Sgd {
+        params: Vec.new<bloodspark.tensor.Tensor>(),
+        states: Vec.new<SgdParamState>(),
+        cfg,
+    }
+}
+
+pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd {
+    Sgd {
+        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
+        states: Vec.with_capacity<SgdParamState>(cap),
+        cfg,
+    }
+}
+
+pub fn sgd_add_param(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    let st = sgd_param_state_new(mut pool, param)?
+    opt.params.push(bloodspark.autograd.tensor_clone(param))
+    opt.states.push(move st)
+}
+
+pub fn sgd_add_linear(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    layer: bloodspark.nn.Linear,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    sgd_add_param(mut pool, mut opt, layer.weight)?
+    if layer.has_bias {
+        sgd_add_param(mut pool, mut opt, layer.bias)?
+    }
+}
+
+pub fn sgd_bind_param_with_state(
+    mut opt: Sgd,
+    param: bloodspark.tensor.Tensor,
+    move state: SgdParamState,
+) fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    if !state.velocity.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.velocity.layout.numel }
+    }
+    if param.dtype != state.velocity.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: state.velocity.dtype }
+    }
+    if param.layout.numel != state.velocity.layout.numel {
+        fail ParamGradMismatch { param_numel: param.layout.numel, grad_numel: state.velocity.layout.numel }
+    }
+    opt.params.push(bloodspark.autograd.tensor_clone(param))
+    opt.states.push(move state)
+}
+
+pub fn sgd_step_tape(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+) -> u64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    let stepped: u64 = 0
+    let count = opt.params.len()
+    let i: u64 = 0
+    while i < count {
+        let p = bloodspark.autograd.tensor_clone(opt.params[i])
+        if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(node_id) {
+            if node_id < grads.len && grads.present[node_id] {
+                let g = bloodspark.autograd.tensor_clone(grads.grads[node_id])
+                let st = SgdParamState {
+                    velocity: bloodspark.autograd.tensor_clone(opt.states[i].velocity),
+                    has_stepped: opt.states[i].has_stepped,
+                }
+                sgd_step_param(mut pool, p, g, mut st, opt.cfg)?
+                opt.states[i].has_stepped = st.has_stepped
+                stepped += 1
+            }
+        }
+        i += 1
+    }
+    stepped
+}
+
+pub struct AdamW {
+    pub params: Vec<bloodspark.tensor.Tensor>
+    pub states: Vec<AdamWParamState>
+    pub cfg: AdamWConfig
+}
+
+pub fn adamw_new(cfg: AdamWConfig) -> AdamW {
+    AdamW {
+        params: Vec.new<bloodspark.tensor.Tensor>(),
+        states: Vec.new<AdamWParamState>(),
+        cfg,
+    }
+}
+
+pub fn adamw_with_capacity(cfg: AdamWConfig, cap: u64) -> AdamW {
+    AdamW {
+        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
+        states: Vec.with_capacity<AdamWParamState>(cap),
+        cfg,
+    }
+}
+
+pub fn adamw_add_param(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    let st = adamw_param_state_new(mut pool, param)?
+    opt.params.push(bloodspark.autograd.tensor_clone(param))
+    opt.states.push(move st)
+}
+
+pub fn adamw_add_linear(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    layer: bloodspark.nn.Linear,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    adamw_add_param(mut pool, mut opt, layer.weight)?
+    if layer.has_bias {
+        adamw_add_param(mut pool, mut opt, layer.bias)?
+    }
+}
+
+pub fn adamw_bind_param_with_state(
+    mut opt: AdamW,
+    param: bloodspark.tensor.Tensor,
+    move state: AdamWParamState,
+) fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    if !state.m.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.m.layout.numel }
+    }
+    if !state.v.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.v.layout.numel }
+    }
+    if param.dtype != state.m.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: state.m.dtype }
+    }
+    if param.dtype != state.v.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: state.v.dtype }
+    }
+    if param.layout.numel != state.m.layout.numel {
+        fail ParamGradMismatch { param_numel: param.layout.numel, grad_numel: state.m.layout.numel }
+    }
+    if param.layout.numel != state.v.layout.numel {
+        fail ParamGradMismatch { param_numel: param.layout.numel, grad_numel: state.v.layout.numel }
+    }
+    opt.params.push(bloodspark.autograd.tensor_clone(param))
+    opt.states.push(move state)
+}
+
+pub fn adamw_step_tape(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+) -> u64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    let stepped: u64 = 0
+    let count = opt.params.len()
+    let i: u64 = 0
+    while i < count {
+        let p = bloodspark.autograd.tensor_clone(opt.params[i])
+        if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(node_id) {
+            if node_id < grads.len && grads.present[node_id] {
+                let g = bloodspark.autograd.tensor_clone(grads.grads[node_id])
+                let st = AdamWParamState {
+                    m: bloodspark.autograd.tensor_clone(opt.states[i].m),
+                    v: bloodspark.autograd.tensor_clone(opt.states[i].v),
+                    step: opt.states[i].step,
+                }
+                adamw_step_param(mut pool, p, g, mut st, opt.cfg)?
+                opt.states[i].step = st.step
+                stepped += 1
+            }
+        }
+        i += 1
+    }
+    stepped
+}
+
+// ---------------------------------------------------------------------------
 // Tests (T1-T3): PyTorch Golden Oracles, @budget Zero-Alloc, Error Guards,
 //                and pkg/verify SIMD-vs-Scalar Property Checks
 // ---------------------------------------------------------------------------
@@ -1045,4 +1299,105 @@ test "S2.3.3 (T3): pkg/verify SIMD-vs-scalar parity across arbitrary lengths and
         ok
     }
     assert trials_done == 50
+}
+
+test "S2.5.3 (T1/T2): Multi-param Sgd (momentum + weight_decay) + checkpoint round-trip + mismatch guards" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+
+    let (l1, l2) = provide { bloodspark.rng.SeededRandom(123) } {
+        let a = bloodspark.nn.linear_init_no_bias_f64(mut pool, 3, 4)?
+        let b = bloodspark.nn.linear_init_f64(mut pool, 4, 2)?
+        (a, b)
+    }
+
+    let cfg = SgdConfig { lr: 0.05, momentum: 0.9, weight_decay: 0.01 }
+    let sgd = sgd_new(cfg)
+    sgd_add_linear(mut pool, mut sgd, l1)?
+    sgd_add_linear(mut pool, mut sgd, l2)?
+    assert sgd.params.len() == 3 && sgd.states.len() == 3
+
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, -0.5, 0.25, -0.75, 1.5, -1.0])?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Run 3 steps on pool
+    let step: u64 = 0
+    while step < 3 {
+        bloodspark.autograd.tape_reset(mut tape)
+        let lv1 = bloodspark.nn.linear_bind(mut tape, l1)
+        let lv2 = bloodspark.nn.linear_bind(mut tape, l2)
+        let x = bloodspark.autograd.tape_const(mut tape, x_t)
+        let z = bloodspark.nn.linear_forward(mut pool, mut tape, lv1, x)?
+        let h = bloodspark.autograd.reduce_act.var_tanh(mut pool, mut tape, z)?
+        let out = bloodspark.nn.linear_forward(mut pool, mut tape, lv2, h)?
+        let loss = bloodspark.losses.cross_entropy_indices(mut pool, mut tape, out, [1, 0])?
+        bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+        let n_up = sgd_step_tape(mut pool, mut sgd, tape, grads)?
+        assert n_up == 3
+        bloodspark.storage.pool_reset(mut pool, mark)
+        step += 1
+    }
+    assert sgd.states[0].has_stepped && sgd.states[1].has_stepped && sgd.states[2].has_stepped
+
+    // Checkpoint encode -> fresh pool decode -> restore Sgd -> verify bit-exact step 4!
+    let ckpt = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_linear(mut ckpt, "l1", l1)
+    bloodspark.io.checkpoint_add_linear(mut ckpt, "l2", l2)
+    bloodspark.io.checkpoint_add_sgd(mut ckpt, "sgd", sgd)
+    let raw = bloodspark.io.encode_checkpoint(pool, ckpt)?
+
+    // Step 4 on original pool
+    bloodspark.autograd.tape_reset(mut tape)
+    let lv1_4 = bloodspark.nn.linear_bind(mut tape, l1)
+    let lv2_4 = bloodspark.nn.linear_bind(mut tape, l2)
+    let x_4 = bloodspark.autograd.tape_const(mut tape, x_t)
+    let z1_4 = bloodspark.nn.linear_forward(mut pool, mut tape, lv1_4, x_4)?
+    let h1_4 = bloodspark.autograd.reduce_act.var_tanh(mut pool, mut tape, z1_4)?
+    let out_4 = bloodspark.nn.linear_forward(mut pool, mut tape, lv2_4, h1_4)?
+    let loss_4 = bloodspark.losses.cross_entropy_indices(mut pool, mut tape, out_4, [1, 0])?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss_4, mut grads)?
+    let _ = sgd_step_tape(mut pool, mut sgd, tape, grads)?
+    bloodspark.storage.pool_reset(mut pool, mark)
+
+    // Step 4 on reloaded pool2
+    let pool2 = bloodspark.storage.pool_new()
+    let dec = bloodspark.io.decode_checkpoint(mut pool2, raw)?
+    let l1_r = bloodspark.io.checkpoint_get_linear(dec, "l1")?
+    let l2_r = bloodspark.io.checkpoint_get_linear(dec, "l2")?
+    let sgd2 = sgd_new(cfg)
+    bloodspark.io.checkpoint_restore_sgd_linear(dec, "sgd", mut sgd2, l1_r)?
+    bloodspark.io.checkpoint_restore_sgd_linear(dec, "sgd", mut sgd2, l2_r)?
+
+    // Guard: restoring an extra param beyond `sgd.count == 3` must fail InvalidOptimizerCheckpoint!
+    let caught_extra: bool = try {
+        bloodspark.io.checkpoint_restore_sgd_param(dec, "sgd", mut sgd2, l1_r.weight)?
+        false
+    } catch {
+        bloodspark.io.InvalidOptimizerCheckpoint { .. } => true
+        bloodspark.io.MissingTensor { .. } => false
+        bloodspark.io.MissingMeta { .. } => false
+    }
+    assert caught_extra
+
+    let x2_t = bloodspark.tensor.tensor_from_slice_f64(mut pool2, [2, 3], [1.0, -0.5, 0.25, -0.75, 1.5, -1.0])?
+    let tape2 = bloodspark.autograd.tape_new()
+    let grads2 = bloodspark.autograd.grad_store_new()
+    let lv1_r = bloodspark.nn.linear_bind(mut tape2, l1_r)
+    let lv2_r = bloodspark.nn.linear_bind(mut tape2, l2_r)
+    let x_r = bloodspark.autograd.tape_const(mut tape2, x2_t)
+    let z1_r = bloodspark.nn.linear_forward(mut pool2, mut tape2, lv1_r, x_r)?
+    let h1_r = bloodspark.autograd.reduce_act.var_tanh(mut pool2, mut tape2, z1_r)?
+    let out_r = bloodspark.nn.linear_forward(mut pool2, mut tape2, lv2_r, h1_r)?
+    let loss_r = bloodspark.losses.cross_entropy_indices(mut pool2, mut tape2, out_r, [1, 0])?
+    bloodspark.autograd.tape_backward_into(mut pool2, tape2, loss_r, mut grads2)?
+    let _ = sgd_step_tape(mut pool2, mut sgd2, tape2, grads2)?
+
+    let w1_orig = bloodspark.tensor.tensor_data_f64(pool, l1.weight)?
+    let w1_res = bloodspark.tensor.tensor_data_f64(pool2, l1_r.weight)?
+    let k: u64 = 0
+    while k < 12 {
+        assert std.f64.to_bits(w1_orig[k]) == std.f64.to_bits(w1_res[k])
+        k += 1
+    }
 }
