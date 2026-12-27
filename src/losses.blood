@@ -99,8 +99,10 @@ pub fn cross_entropy_loss(
     bloodspark.autograd.var_neg(mut pool, mut tape, m)?
 }
 
-// Integer-target cross-entropy for 2D `logits [B, C]` and class indices `targets [B]`.
-// Matches `torch.nn.functional.cross_entropy(logits, targets, reduction='mean')`.
+// Integer-target cross-entropy for arbitrary N-D `logits [..., C]` (`rank >= 1`:
+// 1D `[C]`, 2D `[B, C]`, 3D `[B, T, C]`, etc.) and flattened class indices
+// `targets` of length `outer_batch = prod(logits.shape[0..rank - 1])` (`1` for 1D).
+// Matches `torch.nn.functional.cross_entropy(logits.reshape(-1, C), targets.reshape(-1), reduction='mean')`.
 // Allocates the one-hot buffer directly in `pool` (0 heap allocs once warmed).
 pub fn cross_entropy_indices(
     mut pool: bloodspark.storage.StoragePool,
@@ -117,11 +119,17 @@ pub fn cross_entropy_indices(
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.ops.reduce.EmptyReduction,
 } {
-    if logits.tensor.layout.rank != 2 {
-        fail InvalidLogitsRank { rank: logits.tensor.layout.rank }
+    let rank = logits.tensor.layout.rank
+    if rank == 0 {
+        fail InvalidLogitsRank { rank: 0 }
     }
-    let batch_size = logits.tensor.layout.shape[0]
-    let num_classes = logits.tensor.layout.shape[1]
+    let num_classes = logits.tensor.layout.shape[rank - 1]
+    let batch_size: u64 = 1
+    let d: u64 = 0
+    while d < rank - 1 {
+        batch_size = batch_size * logits.tensor.layout.shape[d]
+        d += 1
+    }
     if targets.len() != batch_size {
         fail TargetLengthMismatch {
             batch_size,
@@ -175,7 +183,7 @@ pub fn cross_entropy_indices(
             dst.id
         },
     }
-    let out_layout = bloodspark.layout.layout_from_shape_arr(2, logits.tensor.layout.shape)
+    let out_layout = bloodspark.layout.layout_from_shape_arr(rank, logits.tensor.layout.shape)
     let one_hot = bloodspark.tensor.Tensor {
         id: one_hot_id,
         dtype: logits.tensor.dtype,
@@ -426,15 +434,15 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
     }
     assert caught_len == true
 
-    // Negative test 3: InvalidLogitsRank (1D logits to cross_entropy_indices, 0D to cross_entropy_loss)
+    // Negative test 3: InvalidLogitsRank (0-D scalar logits to cross_entropy_indices & cross_entropy_loss)
     bloodspark.autograd.tape_reset(mut tape)
-    let l1d_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [1.0, 2.0, 3.0])?
-    let l1d_v = bloodspark.autograd.tape_param(mut tape, l1d_t)
+    let l0d_idx_t = bloodspark.tensor.tensor_full_f32(mut pool, [], 1.0)?
+    let l0d_idx_v = bloodspark.autograd.tape_param(mut tape, l0d_idx_t)
     let caught_rank_idx: bool = try {
-        let _ = cross_entropy_indices(mut pool, mut tape, l1d_v, [0])?
+        let _ = cross_entropy_indices(mut pool, mut tape, l0d_idx_v, [0])?
         false
     } catch {
-        InvalidLogitsRank { rank } => rank == 1
+        InvalidLogitsRank { rank } => rank == 0
         TargetIndexOutOfBounds { .. } => false
         TargetLengthMismatch { .. } => false
         bloodspark.storage.InvalidStorageId { .. } => false
@@ -512,5 +520,71 @@ test "S2.3.1 (T3): pkg/verify shift-invariance and non-negativity of cross_entro
             && abs_diff_f64(val1, val2) < 1e-11
         bloodspark.storage.pool_reset(mut pool, mark)
         ok
+    }
+}
+
+test "S2.5.2 (T1/T2): 3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_indices PyTorch golden + 0-alloc" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+
+    // 1. 3D [B=2, T=3, C=4] sequence LM logits + flattened targets [B*T = 6]
+    let l3_data: [f64; 24] = [
+        1.2, -0.4, 0.8, -1.1,
+        -0.3, 1.7, 0.2, 0.5,
+        0.1, -0.9, 2.1, 0.4,
+        -1.5, 0.3, 0.6, 1.4,
+        0.9, 0.8, -0.2, -0.7,
+        -0.4, 1.1, 1.3, -0.8,
+    ]
+    let exp_g3: [f64; 24] = [
+        -0.08217047167657485, 0.017059487552296977, 0.05663949331559469, 0.008471490808683165,
+        0.013590666295612088, -0.06624447098654292, 0.022407220604562964, 0.030246584086367823,
+        0.016490556840602594, 0.006066536835126788, -0.04481701706884951, 0.022259923393120114,
+        0.004991519994568369, 0.030196936278707058, 0.04076160039762406, -0.07595005667089949,
+        -0.09834959676442427, 0.06181584113812717, 0.02274077709343688, 0.013792978532860213,
+        0.014335738014376206, 0.06424832037425977, -0.08819359095438753, 0.009609532565751523,
+    ]
+    let l3_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], l3_data)?
+    let l3 = bloodspark.autograd.tape_param(mut tape, l3_t)
+    let ce3 = cross_entropy_indices(mut pool, mut tape, l3, [0, 1, 2, 3, 0, 2])?
+    let ce3_val = bloodspark.tensor.tensor_get_f64(pool, ce3.tensor, [])?
+    assert abs_diff_f64(ce3_val, 0.6254069135897815) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, ce3, mut grads)?
+    let g3_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, l3)?)?
+    assert g3_c.layout.rank == 3 && g3_c.layout.shape[0] == 2 && g3_c.layout.shape[1] == 3 && g3_c.layout.shape[2] == 4
+    let g3 = bloodspark.tensor.tensor_data_f64(pool, g3_c)?
+    let k: u64 = 0
+    while k < 24 {
+        assert abs_diff_f64(g3[k], exp_g3[k]) < 1e-12
+        k += 1
+    }
+
+    // 2. 1D [C=4] unbatched logits + single target [2]
+    bloodspark.autograd.tape_reset(mut tape)
+    let l1_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.7, -1.2, 1.9, 0.1])?
+    let l1 = bloodspark.autograd.tape_param(mut tape, l1_t)
+    let ce1 = cross_entropy_indices(mut pool, mut tape, l1, [2])?
+    let ce1_val = bloodspark.tensor.tensor_get_f64(pool, ce1.tensor, [])?
+    assert abs_diff_f64(ce1_val, 0.4131305219627444) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, ce1, mut grads)?
+    let g1_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, l1)?)?
+    assert g1_c.layout.rank == 1 && g1_c.layout.shape[0] == 4
+    let g1 = bloodspark.tensor.tensor_data_f64(pool, g1_c)?
+    let exp_g1: [f64; 4] = [0.19926283995399655, 0.02980346783430019, -0.3384240729961918, 0.109357765207895]
+    let j: u64 = 0
+    while j < 4 {
+        assert abs_diff_f64(g1[j], exp_g1[j]) < 1e-12
+        j += 1
+    }
+
+    // 3. 3D warmed @budget(max_heap_allocs: 0) verification
+    let l3_32 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3, 4])?
+    let mark = bloodspark.storage.pool_mark(pool)
+    let _ = warmed_ce_bwd_step(mut pool, mut tape, mut grads, mark, l3_32, [0, 1, 2, 3, 0, 2])?
+    let s: u64 = 0
+    while s < 5 {
+        let _ = warmed_ce_bwd_step(mut pool, mut tape, mut grads, mark, l3_32, [0, 1, 2, 3, 0, 2])?
+        s += 1
     }
 }

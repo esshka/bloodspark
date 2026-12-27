@@ -93,9 +93,135 @@ pub fn var_squeeze(
     bloodspark.autograd.tape_push_unary(mut tape, .Squeeze, a, out, axis, 0, false, 0.0)
 }
 
+// Pack an inverse permutation `inv[0..rank]` (values in `0..7`) into a single `u64`
+// (base-256 digits, low byte = `inv[0]`) so `TapeNode` records arbitrary N-D permutes
+// with 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+priv fn pack_inv_perm(order: [u64], rank: u64) -> u64 {
+    let inv: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < rank {
+        inv[order[i]] = i
+        i += 1
+    }
+    let packed: u64 = 0
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        packed = packed * 256 + inv[idx]
+        k -= 1
+    }
+    packed
+}
+
+pub fn var_permute(
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+    order: [u64],
+) -> bloodspark.autograd.Var fails {
+    bloodspark.layout.InvalidPermute,
+} {
+    let out = bloodspark.tensor.tensor_permute(a.tensor, order)?
+    let rank = a.tensor.layout.rank
+    let packed_inv = pack_inv_perm(order, rank)
+    bloodspark.autograd.tape_push_unary(mut tape, .Permute, a, out, packed_inv, rank, false, 0.0)
+}
+
+pub fn var_slice(
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+    axis: u64,
+    start: u64,
+    len: u64,
+    step: u64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+} {
+    let out = bloodspark.tensor.tensor_slice(a.tensor, axis, start, len, step)?
+    bloodspark.autograd.tape_push_unary_ex(mut tape, .Slice, a, out, axis, start, step, false, 0.0)
+}
+
 // ---------------------------------------------------------------------------
 // Public VJP Functions (f32 + f64, 0 heap allocs in hot paths)
 // ---------------------------------------------------------------------------
+
+// Infallible zero-copy helper inserting a size-1 axis at `axis` (precondition: rank < 8, axis <= rank).
+priv fn unsqueeze_view_unchecked(
+    t: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor {
+    let l = t.layout
+    let new_rank = l.rank + 1
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let inserted_stride: u64 = if axis == l.rank {
+        1
+    } else {
+        l.strides[axis] * l.shape[axis]
+    }
+    let i: u64 = 0
+    while i < new_rank {
+        if i < axis {
+            shape[i] = l.shape[i]
+            strides[i] = l.strides[i]
+        } else if i == axis {
+            shape[i] = 1
+            strides[i] = inserted_stride
+        } else {
+            shape[i] = l.shape[i - 1]
+            strides[i] = l.strides[i - 1]
+        }
+        i += 1
+    }
+    let contiguous = bloodspark.layout.compute_contiguous(new_rank, l.numel, shape, strides)
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: new_rank,
+            offset: l.offset,
+            numel: l.numel,
+            shape,
+            strides,
+            contiguous,
+        },
+    }
+}
+
+// Infallible zero-copy helper dropping a unit axis at `axis` (precondition: axis < rank, shape[axis] == 1).
+priv fn squeeze_view_unchecked(
+    t: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor {
+    let l = t.layout
+    let new_rank = l.rank - 1
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < new_rank {
+        if i < axis {
+            shape[i] = l.shape[i]
+            strides[i] = l.strides[i]
+        } else {
+            shape[i] = l.shape[i + 1]
+            strides[i] = l.strides[i + 1]
+        }
+        i += 1
+    }
+    let contiguous = bloodspark.layout.compute_contiguous(new_rank, l.numel, shape, strides)
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: new_rank,
+            offset: l.offset,
+            numel: l.numel,
+            shape,
+            strides,
+            contiguous,
+        },
+    }
+}
 
 pub fn vjp_matmul_a(
     mut pool: bloodspark.storage.StoragePool,
@@ -109,7 +235,7 @@ pub fn vjp_matmul_a(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
-    if b.layout.rank < 2 {
+    if a.layout.rank == 0 || b.layout.rank == 0 {
         fail bloodspark.ops.matmul.MatmulShapeMismatch {
             a_rank: a.layout.rank,
             b_rank: b.layout.rank,
@@ -117,6 +243,35 @@ pub fn vjp_matmul_a(
             b_k: 0,
         }
     }
+    // 1. [K] @ [K] -> [] : dA = dout * b
+    if a.layout.rank == 1 && b.layout.rank == 1 {
+        if a.layout.shape[0] != b.layout.shape[0] {
+            fail bloodspark.ops.matmul.MatmulShapeMismatch {
+                a_rank: 1,
+                b_rank: 1,
+                a_k: a.layout.shape[0],
+                b_k: b.layout.shape[0],
+            }
+        }
+        let dout_b = bloodspark.autograd.broadcast_scalar_to_layout(dout, b.layout)
+        return bloodspark.ops.elemwise.tensor_mul(mut pool, dout_b, b)?
+    }
+    // 2. [..., M, K] @ [K] -> [..., M] : dA = unsqueeze(dout, -1) @ unsqueeze(b, 0)
+    if a.layout.rank >= 2 && b.layout.rank == 1 {
+        let dout_col = unsqueeze_view_unchecked(dout, dout.layout.rank)
+        let b_row = unsqueeze_view_unchecked(b, 0)
+        let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, dout_col, b_row)?
+        return bloodspark.autograd.sum_to_shape(mut pool, raw, a.layout)?
+    }
+    // 3. [K] @ [..., K, N] -> [..., N] : dA = sum_to_shape(squeeze(unsqueeze(dout, -2) @ b^T, -2), [K])
+    if a.layout.rank == 1 && b.layout.rank >= 2 {
+        let dout_row = unsqueeze_view_unchecked(dout, dout.layout.rank - 1)
+        let b_t = bloodspark.tensor.tensor_transpose(b, b.layout.rank - 2, b.layout.rank - 1)?
+        let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, dout_row, b_t)?
+        let sq = squeeze_view_unchecked(raw, raw.layout.rank - 2)
+        return bloodspark.autograd.sum_to_shape(mut pool, sq, a.layout)?
+    }
+    // 4. [..., M, K] @ [..., K, N] -> [..., M, N]
     let b_t = bloodspark.tensor.tensor_transpose(b, b.layout.rank - 2, b.layout.rank - 1)?
     let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, dout, b_t)?
     bloodspark.autograd.sum_to_shape(mut pool, raw, a.layout)?
@@ -134,7 +289,7 @@ pub fn vjp_matmul_b(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
-    if a.layout.rank < 2 {
+    if a.layout.rank == 0 || b.layout.rank == 0 {
         fail bloodspark.ops.matmul.MatmulShapeMismatch {
             a_rank: a.layout.rank,
             b_rank: b.layout.rank,
@@ -142,6 +297,35 @@ pub fn vjp_matmul_b(
             b_k: 0,
         }
     }
+    // 1. [K] @ [K] -> [] : dB = dout * a
+    if a.layout.rank == 1 && b.layout.rank == 1 {
+        if a.layout.shape[0] != b.layout.shape[0] {
+            fail bloodspark.ops.matmul.MatmulShapeMismatch {
+                a_rank: 1,
+                b_rank: 1,
+                a_k: a.layout.shape[0],
+                b_k: b.layout.shape[0],
+            }
+        }
+        let dout_a = bloodspark.autograd.broadcast_scalar_to_layout(dout, a.layout)
+        return bloodspark.ops.elemwise.tensor_mul(mut pool, dout_a, a)?
+    }
+    // 2. [..., M, K] @ [K] -> [..., M] : dB = sum_to_shape(squeeze(a^T @ unsqueeze(dout, -1), -1), [K])
+    if a.layout.rank >= 2 && b.layout.rank == 1 {
+        let a_t = bloodspark.tensor.tensor_transpose(a, a.layout.rank - 2, a.layout.rank - 1)?
+        let dout_col = unsqueeze_view_unchecked(dout, dout.layout.rank)
+        let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, a_t, dout_col)?
+        let sq = squeeze_view_unchecked(raw, raw.layout.rank - 1)
+        return bloodspark.autograd.sum_to_shape(mut pool, sq, b.layout)?
+    }
+    // 3. [K] @ [..., K, N] -> [..., N] : dB = unsqueeze(a, 1) @ unsqueeze(dout, -2)
+    if a.layout.rank == 1 && b.layout.rank >= 2 {
+        let a_col = unsqueeze_view_unchecked(a, 1)
+        let dout_row = unsqueeze_view_unchecked(dout, dout.layout.rank - 1)
+        let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, a_col, dout_row)?
+        return bloodspark.autograd.sum_to_shape(mut pool, raw, b.layout)?
+    }
+    // 4. [..., M, K] @ [..., K, N] -> [..., M, N]
     let a_t = bloodspark.tensor.tensor_transpose(a, a.layout.rank - 2, a.layout.rank - 1)?
     let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, a_t, dout)?
     bloodspark.autograd.sum_to_shape(mut pool, raw, b.layout)?
@@ -211,6 +395,223 @@ pub fn vjp_squeeze(
     bloodspark.layout.AxisOutOfBounds,
 } {
     bloodspark.tensor.tensor_unsqueeze(dout, axis)?
+}
+
+// Fast O(rank) zero-copy inverse-permute VJP from pre-validated base-256 `packed_inv`.
+pub fn vjp_permute_packed(
+    dout: bloodspark.tensor.Tensor,
+    packed_inv: u64,
+    rank: u64,
+) -> bloodspark.tensor.Tensor {
+    let l = dout.layout
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let p = packed_inv
+    let i: u64 = 0
+    while i < rank {
+        let ax = p % 256
+        p = p / 256
+        shape[i] = l.shape[ax]
+        strides[i] = l.strides[ax]
+        i += 1
+    }
+    let contiguous = bloodspark.layout.compute_contiguous(rank, l.numel, shape, strides)
+    bloodspark.tensor.Tensor {
+        id: dout.id,
+        dtype: dout.dtype,
+        layout: bloodspark.layout.Layout {
+            rank,
+            offset: l.offset,
+            numel: l.numel,
+            shape,
+            strides,
+            contiguous,
+        },
+    }
+}
+
+// Public zero-copy inverse-permute VJP (does not touch `StoragePool`).
+pub fn vjp_permute(
+    dout: bloodspark.tensor.Tensor,
+    order: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.InvalidPermute,
+} {
+    let rank = dout.layout.rank
+    if order.len() != rank {
+        fail bloodspark.layout.InvalidPermute {
+            rank,
+            got_len: order.len(),
+            bad_axis: 0,
+        }
+    }
+    let seen: [bool; 8] = [false; 8]
+    let i: u64 = 0
+    while i < rank {
+        let ax = order[i]
+        if ax >= rank || seen[ax] {
+            fail bloodspark.layout.InvalidPermute {
+                rank,
+                got_len: order.len(),
+                bad_axis: ax,
+            }
+        }
+        seen[ax] = true
+        i += 1
+    }
+    let packed_inv = pack_inv_perm(order, rank)
+    vjp_permute_packed(dout, packed_inv, rank)
+}
+
+priv fn slice_copy_chunk_f32(mut slab: [f32], src_pos: u64, dst_pos: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_pos + i)
+        std.simd.f32x8.store_slice(v, mut slab, dst_pos + i)
+        i += 8
+    }
+    while i < n {
+        slab[dst_pos + i] = slab[src_pos + i]
+        i += 1
+    }
+}
+
+priv fn slice_copy_chunk_f64(mut slab: [f64], src_pos: u64, dst_pos: u64, n: u64) {
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f64x4.load_slice(slab, src_pos + i)
+        std.simd.f64x4.store_slice(v, mut slab, dst_pos + i)
+        i += 4
+    }
+    while i < n {
+        slab[dst_pos + i] = slab[src_pos + i]
+        i += 1
+    }
+}
+
+// SIMD zero-padded scatter VJP for `var_slice(x, axis, start, len, step)`:
+//   - Identity slice (`start == 0 && len == orig_dim && step == 1`): zero-copy return!
+//   - `step == 1`: copies `outer` contiguous `(len * inner)` blocks via AVX2 SIMD.
+//   - `step > 1`: scatters `outer * len` contiguous `inner` chunks at stride `step * inner`.
+//   - 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn vjp_slice(
+    mut pool: bloodspark.storage.StoragePool,
+    dout: bloodspark.tensor.Tensor,
+    orig_layout: bloodspark.layout.Layout,
+    axis: u64,
+    start: u64,
+    step: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if axis >= orig_layout.rank {
+        fail bloodspark.layout.AxisOutOfBounds { axis, rank: orig_layout.rank }
+    }
+    let orig_dim = orig_layout.shape[axis]
+    let slice_len = dout.layout.shape[axis]
+    if start == 0 && slice_len == orig_dim && step == 1 {
+        return bloodspark.autograd.tensor_clone(dout)
+    }
+
+    let out_layout = bloodspark.layout.layout_from_shape_arr(orig_layout.rank, orig_layout.shape)
+    if slice_len == 0 || out_layout.numel == 0 {
+        let z_id = match dout.dtype {
+            .F32 => bloodspark.storage.pool_alloc_fill_f32(mut pool, out_layout.numel, 0.0),
+            .F64 => bloodspark.storage.pool_alloc_fill_f64(mut pool, out_layout.numel, 0.0),
+        }
+        return bloodspark.tensor.Tensor { id: z_id, dtype: dout.dtype, layout: out_layout }
+    }
+
+    let outer: u64 = 1
+    let a0: u64 = 0
+    while a0 < axis {
+        outer = outer * orig_layout.shape[a0]
+        a0 += 1
+    }
+    let inner: u64 = 1
+    let a1: u64 = axis + 1
+    while a1 < orig_layout.rank {
+        inner = inner * orig_layout.shape[a1]
+        a1 += 1
+    }
+
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    match dout.dtype {
+        .F32 => {
+            let d_span = bloodspark.storage.pool_resolve_f32(pool, dc.id)?
+            let dst_id = bloodspark.storage.pool_alloc_fill_f32(mut pool, out_layout.numel, 0.0)
+            let dst_span = bloodspark.storage.pool_resolve_f32(pool, dst_id)?
+            let src_base = d_span.base + dc.layout.offset
+            let dst_base = dst_span.base
+            if step == 1 {
+                let block = slice_len * inner
+                let o: u64 = 0
+                while o < outer {
+                    slice_copy_chunk_f32(
+                        mut pool.f32_slab,
+                        src_base + o * block,
+                        dst_base + (o * orig_dim + start) * inner,
+                        block,
+                    )
+                    o += 1
+                }
+            } else {
+                let o: u64 = 0
+                while o < outer {
+                    let k: u64 = 0
+                    while k < slice_len {
+                        slice_copy_chunk_f32(
+                            mut pool.f32_slab,
+                            src_base + (o * slice_len + k) * inner,
+                            dst_base + (o * orig_dim + start + k * step) * inner,
+                            inner,
+                        )
+                        k += 1
+                    }
+                    o += 1
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst_id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let d_span = bloodspark.storage.pool_resolve_f64(pool, dc.id)?
+            let dst_id = bloodspark.storage.pool_alloc_fill_f64(mut pool, out_layout.numel, 0.0)
+            let dst_span = bloodspark.storage.pool_resolve_f64(pool, dst_id)?
+            let src_base = d_span.base + dc.layout.offset
+            let dst_base = dst_span.base
+            if step == 1 {
+                let block = slice_len * inner
+                let o: u64 = 0
+                while o < outer {
+                    slice_copy_chunk_f64(
+                        mut pool.f64_slab,
+                        src_base + o * block,
+                        dst_base + (o * orig_dim + start) * inner,
+                        block,
+                    )
+                    o += 1
+                }
+            } else {
+                let o: u64 = 0
+                while o < outer {
+                    let k: u64 = 0
+                    while k < slice_len {
+                        slice_copy_chunk_f64(
+                            mut pool.f64_slab,
+                            src_base + (o * slice_len + k) * inner,
+                            dst_base + (o * orig_dim + start + k * step) * inner,
+                            inner,
+                        )
+                        k += 1
+                    }
+                    o += 1
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst_id, dtype: .F64, layout: out_layout }
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,4 +820,246 @@ test "S2.1.3 (T2): var_broadcast_to gradient accumulation ([3] -> [2, 3]) in f64
         assert abs_diff_f32(gx32[j], exp_gx[j].to_f32()) < 1e-5
         j += 1
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_permute_slice_dot_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mark: bloodspark.storage.StorageMark,
+    x_t: bloodspark.tensor.Tensor,
+    v_t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let x = bloodspark.autograd.tape_param(mut tape, x_t)
+    let v = bloodspark.autograd.tape_param(mut tape, v_t)
+    let p = var_permute(mut tape, x, [1, 0])?
+    let s = var_slice(mut tape, p, 0, 1, 2, 1)?
+    let mv = var_matmul(mut pool, mut tape, s, v)?
+    let loss = var_matmul(mut pool, mut tape, mv, mv)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let gx_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, x)?)?
+    let g0 = bloodspark.tensor.tensor_data_f32(pool, gx_c)?[0]
+    bloodspark.storage.pool_reset(mut pool, mark)
+    g0
+}
+
+test "S2.5.2 (T1/T2/T3): PyTorch golden + 0-alloc + finite-diff check for 1D var_matmul, var_permute & var_slice" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+
+    // --- 1. 1D @ 1D, 3D @ 1D, and 1D @ 3D PyTorch golden forward + backward (f64 tol=1e-12) ---
+    let u_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [1.5, -2.0, 0.75, 3.0])?
+    let v_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [-0.5, 1.25, 2.0, -1.5])?
+    let u = bloodspark.autograd.tape_param(mut tape, u_t)
+    let v = bloodspark.autograd.tape_param(mut tape, v_t)
+    let dot_uv = var_matmul(mut pool, mut tape, u, v)?
+    let loss_dot = bloodspark.autograd.var_mul(mut pool, mut tape, dot_uv, dot_uv)?
+    assert abs_diff_f64(bloodspark.tensor.tensor_get_f64(pool, loss_dot.tensor, [])?, 39.0625) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss_dot, mut grads)?
+    let gu_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, u)?)?
+    let gv_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, v)?)?
+    {
+        let gu = bloodspark.tensor.tensor_data_f64(pool, gu_c)?
+        let gv = bloodspark.tensor.tensor_data_f64(pool, gv_c)?
+        let exp_gu: [f64; 4] = [6.25, -15.625, -25.0, 18.75]
+        let exp_gv: [f64; 4] = [-18.75, 25.0, -9.375, -37.5]
+        let i: u64 = 0
+        while i < 4 {
+            assert abs_diff_f64(gu[i], exp_gu[i]) < 1e-12
+            assert abs_diff_f64(gv[i], exp_gv[i]) < 1e-12
+            i += 1
+        }
+    }
+
+    // Batched 3D @ 1D: [2, 2, 3] @ [3] -> [2, 2]
+    bloodspark.autograd.tape_reset(mut tape)
+    let a3_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 2, 3],
+        [1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25],
+    )?
+    let v3_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [0.5, -1.25, 1.5])?
+    let w22_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2], [1.1, -0.7, 0.3, 1.9])?
+    let a3 = bloodspark.autograd.tape_param(mut tape, a3_t)
+    let v3 = bloodspark.autograd.tape_param(mut tape, v3_t)
+    let w22 = bloodspark.autograd.tape_const(mut tape, w22_t)
+    let mv_out = var_matmul(mut pool, mut tape, a3, v3)?
+    let mv_w = bloodspark.autograd.var_mul(mut pool, mut tape, mv_out, w22)?
+    let loss_mv = bloodspark.autograd.var_sum(mut pool, mut tape, mv_w)?
+    assert abs_diff_f64(bloodspark.tensor.tensor_get_f64(pool, loss_mv.tensor, [])?, 12.6625) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss_mv, mut grads)?
+    let ga3_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, a3)?)?
+    let gv3_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, v3)?)?
+    {
+        let ga3 = bloodspark.tensor.tensor_data_f64(pool, ga3_c)?
+        let gv3 = bloodspark.tensor.tensor_data_f64(pool, gv3_c)?
+        let exp_ga3: [f64; 12] = [0.55, -1.375, 1.65, -0.35, 0.875, -1.05, 0.15, -0.375, 0.45, 0.95, -2.375, 2.85]
+        let exp_gv3: [f64; 3] = [4.425, -1.85, 5.425]
+        let k: u64 = 0
+        while k < 12 {
+            assert abs_diff_f64(ga3[k], exp_ga3[k]) < 1e-12
+            k += 1
+        }
+        assert abs_diff_f64(gv3[0], exp_gv3[0]) < 1e-12 && abs_diff_f64(gv3[1], exp_gv3[1]) < 1e-12 && abs_diff_f64(gv3[2], exp_gv3[2]) < 1e-12
+    }
+
+    // 1D @ Batched 3D: [2] @ [2, 2, 3] -> [2, 3]
+    bloodspark.autograd.tape_reset(mut tape)
+    let u2_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [1.5, -0.75])?
+    let w23_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [0.4, -1.2, 0.8, -0.5, 1.7, 0.9])?
+    let u2 = bloodspark.autograd.tape_param(mut tape, u2_t)
+    let b3 = bloodspark.autograd.tape_param(mut tape, a3_t)
+    let w23 = bloodspark.autograd.tape_const(mut tape, w23_t)
+    let vm_out = var_matmul(mut pool, mut tape, u2, b3)?
+    let vm_w = bloodspark.autograd.var_mul(mut pool, mut tape, vm_out, w23)?
+    let loss_vm = bloodspark.autograd.var_sum(mut pool, mut tape, vm_w)?
+    assert abs_diff_f64(bloodspark.tensor.tensor_get_f64(pool, loss_vm.tensor, [])?, 9.3375) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss_vm, mut grads)?
+    let gu2_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, u2)?)?
+    let gb3_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, b3)?)?
+    {
+        let gu2 = bloodspark.tensor.tensor_data_f64(pool, gu2_c)?
+        let gb3 = bloodspark.tensor.tensor_data_f64(pool, gb3_c)?
+        let exp_gb3: [f64; 12] = [0.6, -1.8, 1.2, -0.3, 0.9, -0.6, -0.75, 2.55, 1.35, 0.375, -1.275, -0.675]
+        assert abs_diff_f64(gu2[0], 4.825) < 1e-12 && abs_diff_f64(gu2[1], -2.8) < 1e-12
+        let m: u64 = 0
+        while m < 12 {
+            assert abs_diff_f64(gb3[m], exp_gb3[m]) < 1e-12
+            m += 1
+        }
+    }
+
+    // --- 2. var_permute [2, 0, 1] + overlapping fan-out var_slice (step=1 & step=2) PyTorch golden ---
+    bloodspark.autograd.tape_reset(mut tape)
+    let xp_vals = Vec.with_capacity<f64>(24)
+    let q: u64 = 1
+    while q <= 24 {
+        xp_vals.push(q.to_f64() * 0.25 - 2.5)
+        q += 1
+    }
+    let xp_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], xp_vals)?
+    let xp = bloodspark.autograd.tape_param(mut tape, xp_t)
+    let yp = var_permute(mut tape, xp, [2, 0, 1])?
+    let s1_a = var_slice(mut tape, yp, 0, 1, 3, 1)?
+    let s1 = var_slice(mut tape, s1_a, 2, 0, 2, 1)?
+    let s2_a = var_slice(mut tape, yp, 0, 0, 2, 2)?
+    let s2 = var_slice(mut tape, s2_a, 2, 1, 2, 1)?
+    let s1_sc = bloodspark.autograd.var_mul_scalar_f64(mut pool, mut tape, s1, 1.5)?
+    let term1 = bloodspark.autograd.var_sum(mut pool, mut tape, s1_sc)?
+    let s2_sq = bloodspark.autograd.var_mul(mut pool, mut tape, s2, s2)?
+    let term2 = bloodspark.autograd.var_sum(mut pool, mut tape, s2_sq)?
+    let loss_ps = bloodspark.autograd.var_add(mut pool, mut tape, term1, term2)?
+    let lps_val = bloodspark.tensor.tensor_get_f64(pool, loss_ps.tensor, [])?
+    assert abs_diff_f64(lps_val, 33.0) < 1e-12
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss_ps, mut grads)?
+    let gxp_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, xp)?)?
+    assert gxp_c.layout.rank == 3 && gxp_c.layout.shape[0] == 2 && gxp_c.layout.shape[1] == 3 && gxp_c.layout.shape[2] == 4
+    let max_ps_err: f64 = 0.0
+    {
+        let gxp = bloodspark.tensor.tensor_data_f64(pool, gxp_c)?
+        let exp_gxp: [f64; 24] = [
+            0.0, 1.5, 1.5, 1.5, -2.5, 1.5, 0.0, 1.5, -0.5, 0.0, 0.5, 0.0,
+            0.0, 1.5, 1.5, 1.5, 3.5, 1.5, 6.0, 1.5, 5.5, 0.0, 6.5, 0.0,
+        ]
+        let p: u64 = 0
+        while p < 24 {
+            let err = abs_diff_f64(gxp[p], exp_gxp[p])
+            if err > max_ps_err { max_ps_err = err }
+            assert err < 1e-12
+            p += 1
+        }
+    }
+
+    // --- 3. T1: Warmed @budget(max_heap_allocs: 0) loop ---
+    let x32_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3], [1.0, -0.5, 2.0, 0.25, 1.5, -1.0])?
+    let v32_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2], [0.75, -1.25])?
+    let bmark = bloodspark.storage.pool_mark(pool)
+    let g_warm = warmed_permute_slice_dot_step(mut pool, mut tape, mut grads, bmark, x32_t, v32_t)?
+    let step: u64 = 0
+    while step < 10 {
+        let g_cur = warmed_permute_slice_dot_step(mut pool, mut tape, mut grads, bmark, x32_t, v32_t)?
+        assert std.f32.to_bits(g_cur) == std.f32.to_bits(g_warm)
+        step += 1
+    }
+
+    // --- 4. T3: Central finite-difference gradcheck on 3D permute -> slice(step=2) -> 1D matmul ---
+    let eps: f64 = 1e-6
+    let base: [f64; 12] = [0.4, -0.7, 1.1, -0.2, 0.9, -1.3, 0.5, 0.8, -0.6, 1.2, -0.4, 0.3]
+    let vec_c = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.6, -1.1])?
+    let fmark = bloodspark.storage.pool_mark(pool)
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let bx_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 2], base)?
+    let bx = bloodspark.autograd.tape_param(mut tape, bx_t)
+    let vc = bloodspark.autograd.tape_const(mut tape, vec_c)
+    // [2, 3, 2] -> permute [1, 2, 0] -> [3, 2, 2] -> slice(axis=0, start=0, len=2, step=2) -> [2, 2, 2] -> matmul([2]) -> [2, 2]
+    let bp = var_permute(mut tape, bx, [1, 2, 0])?
+    let bs = var_slice(mut tape, bp, 0, 0, 2, 2)?
+    let bmv = var_matmul(mut pool, mut tape, bs, vc)?
+    let bmv_sq = bloodspark.autograd.var_mul(mut pool, mut tape, bmv, bmv)?
+    let bloss = bloodspark.autograd.var_sum(mut pool, mut tape, bmv_sq)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, bloss, mut grads)?
+    let ana_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, bx)?)?
+    let ana_copy = Vec.with_capacity<f64>(12)
+    {
+        let ana_s = bloodspark.tensor.tensor_data_f64(pool, ana_t)?
+        let ci: u64 = 0
+        while ci < 12 {
+            ana_copy.push(ana_s[ci])
+            ci += 1
+        }
+    }
+    bloodspark.storage.pool_reset(mut pool, fmark)
+
+    let max_fd: f64 = 0.0
+    let fi: u64 = 0
+    while fi < 12 {
+        let work = Vec.with_capacity<f64>(12)
+        let wi: u64 = 0
+        while wi < 12 {
+            work.push(base[wi])
+            wi += 1
+        }
+        work[fi] = base[fi] + eps
+        let tp = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 2], work)?
+        let sp = bloodspark.tensor.tensor_slice(bloodspark.tensor.tensor_permute(tp, [1, 2, 0])?, 0, 0, 2, 2)?
+        let mp = bloodspark.ops.matmul.tensor_matmul(mut pool, sp, vec_c)?
+        let mp_sq = bloodspark.ops.elemwise.tensor_mul(mut pool, mp, mp)?
+        let mp_sum = bloodspark.ops.reduce.tensor_sum(mut pool, mp_sq)?
+        let lp = bloodspark.tensor.tensor_get_f64(pool, mp_sum, [])?
+        bloodspark.storage.pool_reset(mut pool, fmark)
+
+        work[fi] = base[fi] - eps
+        let tm = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 2], work)?
+        let sm = bloodspark.tensor.tensor_slice(bloodspark.tensor.tensor_permute(tm, [1, 2, 0])?, 0, 0, 2, 2)?
+        let mm = bloodspark.ops.matmul.tensor_matmul(mut pool, sm, vec_c)?
+        let mm_sq = bloodspark.ops.elemwise.tensor_mul(mut pool, mm, mm)?
+        let mm_sum = bloodspark.ops.reduce.tensor_sum(mut pool, mm_sq)?
+        let lm = bloodspark.tensor.tensor_get_f64(pool, mm_sum, [])?
+        bloodspark.storage.pool_reset(mut pool, fmark)
+
+        let fd = (lp - lm) / (2.0 * eps)
+        let diff = abs_diff_f64(ana_copy[fi], fd)
+        if diff > max_fd { max_fd = diff }
+        assert diff < 1e-8
+        fi += 1
+    }
+    let _ = dbg("S2.5.2 permute+slice+1D-matmul: loss_ps=$lps_val max_ps_err=$max_ps_err max_fd=$max_fd")
 }
