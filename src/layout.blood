@@ -499,6 +499,147 @@ pub fn layout_has_zero_stride(l: Layout) -> bool {
     false
 }
 
+// Build a packed row-major Layout directly from `(rank, shape)` without slicing.
+pub fn layout_from_shape_arr(rank: u64, shape: [u64; 8]) -> Layout {
+    let numel = compute_numel(rank, shape)
+    let strides: [u64; 8] = [0; 8]
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    Layout {
+        rank,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+// Compute the NumPy/PyTorch broadcasted output packed Layout for two Layouts `a` and `b`.
+pub fn layout_broadcast_shapes(a: Layout, b: Layout) -> Layout fails { BroadcastIncompatible } {
+    let out_rank = if a.rank >= b.rank { a.rank } else { b.rank }
+    let pad_a = out_rank - a.rank
+    let pad_b = out_rank - b.rank
+    let shape: [u64; 8] = [0; 8]
+
+    let i: u64 = 0
+    while i < out_rank {
+        let da = if i < pad_a { 1 } else { a.shape[i - pad_a] }
+        let db = if i < pad_b { 1 } else { b.shape[i - pad_b] }
+        if da == db {
+            shape[i] = da
+        } else if da == 1 {
+            shape[i] = db
+        } else if db == 1 {
+            shape[i] = da
+        } else {
+            fail BroadcastIncompatible {
+                src_rank: a.rank,
+                dst_rank: b.rank,
+                axis: i,
+                src_dim: da,
+                dst_dim: db,
+            }
+        }
+        i += 1
+    }
+    layout_from_shape_arr(out_rank, shape)
+}
+
+// Zero-copy broadcast of `l` to match the shape of `target` (avoids needing a slice of target dims).
+pub fn layout_broadcast_to_layout(l: Layout, target: Layout) -> Layout fails { BroadcastIncompatible } {
+    let dst_rank = target.rank
+    if dst_rank < l.rank {
+        fail BroadcastIncompatible {
+            src_rank: l.rank,
+            dst_rank,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 0,
+        }
+    }
+    let pad = dst_rank - l.rank
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < dst_rank {
+        let td = target.shape[i]
+        if i < pad {
+            shape[i] = td
+            strides[i] = 0
+        } else {
+            let src_i = i - pad
+            let sd = l.shape[src_i]
+            if sd == td {
+                shape[i] = td
+                strides[i] = l.strides[src_i]
+            } else if sd == 1 {
+                shape[i] = td
+                strides[i] = 0
+            } else {
+                fail BroadcastIncompatible {
+                    src_rank: l.rank,
+                    dst_rank,
+                    axis: i,
+                    src_dim: sd,
+                    dst_dim: td,
+                }
+            }
+        }
+        i += 1
+    }
+    let numel = compute_numel(dst_rank, shape)
+    let contiguous = compute_contiguous(dst_rank, numel, shape, strides)
+    Layout {
+        rank: dst_rank,
+        offset: l.offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Output packed Layout after reducing `l` along `axis` (with optional `keepdim`).
+pub fn layout_reduce_axis(
+    l: Layout,
+    axis: u64,
+    keepdim: bool,
+) -> Layout fails { AxisOutOfBounds } {
+    if axis >= l.rank {
+        fail AxisOutOfBounds { axis, rank: l.rank }
+    }
+    let shape: [u64; 8] = [0; 8]
+    if keepdim {
+        let i: u64 = 0
+        while i < l.rank {
+            shape[i] = if i == axis { 1 } else { l.shape[i] }
+            i += 1
+        }
+        layout_from_shape_arr(l.rank, shape)
+    } else {
+        let out_rank = l.rank - 1
+        let dst: u64 = 0
+        let i: u64 = 0
+        while i < l.rank {
+            if i != axis {
+                shape[dst] = l.shape[i]
+                dst += 1
+            }
+            i += 1
+        }
+        layout_from_shape_arr(out_rank, shape)
+    }
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds } {
     let l = layout_contiguous([2, 3, 4])?

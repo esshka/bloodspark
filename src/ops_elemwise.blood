@@ -1,0 +1,1136 @@
+namespace bloodspark.ops.elemwise
+
+// ---------------------------------------------------------------------------
+// S1.2.1: Binary Elementwise Ops (add, sub, mul, div) — CPU Backend & Tensor API
+//
+// Performance & Blood-native design:
+//   - Operates directly in-place on `StoragePool` flat slabs (`mut [f32]` / `mut [f64]`)
+//     with 0 heap allocations and 0 intermediate buffers once warmed.
+//   - 4-tier dispatch matching PyTorch/ATen fast paths + AVX2 explicit SIMD:
+//       1. Contiguous 1D (`la.contiguous && lb.contiguous`): single flat `f32x8`/`f64x4` loop.
+//       2. Full scalar broadcast (`contiguous` + all-zero-stride): single splat `f32x8`/`f64x4` loop.
+//       3. N-D row/column broadcast odometer: `sa==1 && sb==1` (row broadcast `[M,N]+[N]`),
+//          `sa==1 && sb==0` (`[M,N]+[M,1]`), and `sa==0 && sb==1` (`[M,1]+[M,N]`) all run
+//          full-width `f32x8`/`f64x4` SIMD inner loops.
+//       4. General N-D strided odometer fallback: division-free, handles arbitrary
+//          transposed/sliced/broadcasted views up to rank 8, 0-D scalars, and empty tensors.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+// True when every non-unit dimension has stride 0, so every coordinate resolves to `l.offset`.
+priv fn is_scalar_broadcast(l: bloodspark.layout.Layout) -> bool {
+    let i: u64 = 0
+    while i < l.rank {
+        if l.shape[i] > 1 && l.strides[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// f32 Inner Row Kernels (std.simd.f32x8)
+// ---------------------------------------------------------------------------
+
+priv fn vec_vec_f32(
+    op: BinaryOp,
+    mut slab: [f32],
+    pa: u64,
+    pb: u64,
+    pd: u64,
+    n: u64,
+) {
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] + slab[pb + i]
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] - slab[pb + i]
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] * slab[pb + i]
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] / slab[pb + i]
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn vec_splat_f32(
+    op: BinaryOp,
+    mut slab: [f32],
+    pa: u64,
+    b_val: f32,
+    pd: u64,
+    n: u64,
+) {
+    let vb = std.simd.f32x8.splat(b_val)
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] + b_val
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] - b_val
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] * b_val
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let va = std.simd.f32x8.load_slice(slab, pa + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] / b_val
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn splat_vec_f32(
+    op: BinaryOp,
+    mut slab: [f32],
+    a_val: f32,
+    pb: u64,
+    pd: u64,
+    n: u64,
+) {
+    let va = std.simd.f32x8.splat(a_val)
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = a_val + slab[pb + i]
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = a_val - slab[pb + i]
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = a_val * slab[pb + i]
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 8 <= n {
+                let vb = std.simd.f32x8.load_slice(slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, vb), mut slab, pd + i)
+                i += 8
+            }
+            while i < n {
+                slab[pd + i] = a_val / slab[pb + i]
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn strided_row_f32(
+    op: BinaryOp,
+    mut slab: [f32],
+    pa: u64,
+    sa: u64,
+    pb: u64,
+    sb: u64,
+    pd: u64,
+    n: u64,
+) {
+    let ap = pa
+    let bp = pb
+    match op {
+        .Add => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] + slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Sub => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] - slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Mul => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] * slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Div => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] / slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+    }
+}
+
+pub fn cpu_binary_f32(
+    op: BinaryOp,
+    mut slab: [f32],
+    a_base: u64,
+    la: bloodspark.layout.Layout,
+    b_base: u64,
+    lb: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if la.numel == 0 {
+        return
+    }
+    if la.rank == 0 {
+        let av = slab[a_base + la.offset]
+        let bv = slab[b_base + lb.offset]
+        slab[dst_base] = match op {
+            .Add => av + bv,
+            .Sub => av - bv,
+            .Mul => av * bv,
+            .Div => av / bv,
+        }
+        return
+    }
+    if la.contiguous && lb.contiguous {
+        vec_vec_f32(op, mut slab, a_base + la.offset, b_base + lb.offset, dst_base, la.numel)
+        return
+    }
+    if la.contiguous && is_scalar_broadcast(lb) {
+        let bv = slab[b_base + lb.offset]
+        vec_splat_f32(op, mut slab, a_base + la.offset, bv, dst_base, la.numel)
+        return
+    }
+    if lb.contiguous && is_scalar_broadcast(la) {
+        let av = slab[a_base + la.offset]
+        splat_vec_f32(op, mut slab, av, b_base + lb.offset, dst_base, lb.numel)
+        return
+    }
+
+    let last = la.rank - 1
+    let inner_len = la.shape[last]
+    let sa = la.strides[last]
+    let sb = lb.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let a_off = la.offset
+    let b_off = lb.offset
+    let dst_pos = dst_base
+
+    loop {
+        let pa = a_base + a_off
+        let pb = b_base + b_off
+        if sa == 1 && sb == 1 {
+            vec_vec_f32(op, mut slab, pa, pb, dst_pos, inner_len)
+        } else if sa == 1 && sb == 0 {
+            vec_splat_f32(op, mut slab, pa, slab[pb], dst_pos, inner_len)
+        } else if sa == 0 && sb == 1 {
+            splat_vec_f32(op, mut slab, slab[pa], pb, dst_pos, inner_len)
+        } else {
+            strided_row_f32(op, mut slab, pa, sa, pb, sb, dst_pos, inner_len)
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < la.shape[idx] {
+                coords[idx] += 1
+                a_off += la.strides[idx]
+                b_off += lb.strides[idx]
+                advanced = true
+                break
+            } else {
+                a_off -= coords[idx] * la.strides[idx]
+                b_off -= coords[idx] * lb.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// f64 Inner Row Kernels (std.simd.f64x4)
+// ---------------------------------------------------------------------------
+
+priv fn vec_vec_f64(
+    op: BinaryOp,
+    mut slab: [f64],
+    pa: u64,
+    pb: u64,
+    pd: u64,
+    n: u64,
+) {
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] + slab[pb + i]
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] - slab[pb + i]
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] * slab[pb + i]
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.div(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] / slab[pb + i]
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn vec_splat_f64(
+    op: BinaryOp,
+    mut slab: [f64],
+    pa: u64,
+    b_val: f64,
+    pd: u64,
+    n: u64,
+) {
+    let vb = std.simd.f64x4.splat(b_val)
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] + b_val
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] - b_val
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] * b_val
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let va = std.simd.f64x4.load_slice(slab, pa + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.div(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = slab[pa + i] / b_val
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn splat_vec_f64(
+    op: BinaryOp,
+    mut slab: [f64],
+    a_val: f64,
+    pb: u64,
+    pd: u64,
+    n: u64,
+) {
+    let va = std.simd.f64x4.splat(a_val)
+    match op {
+        .Add => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = a_val + slab[pb + i]
+                i += 1
+            }
+        },
+        .Sub => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = a_val - slab[pb + i]
+                i += 1
+            }
+        },
+        .Mul => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = a_val * slab[pb + i]
+                i += 1
+            }
+        },
+        .Div => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                let vb = std.simd.f64x4.load_slice(slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.div(va, vb), mut slab, pd + i)
+                i += 4
+            }
+            while i < n {
+                slab[pd + i] = a_val / slab[pb + i]
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn strided_row_f64(
+    op: BinaryOp,
+    mut slab: [f64],
+    pa: u64,
+    sa: u64,
+    pb: u64,
+    sb: u64,
+    pd: u64,
+    n: u64,
+) {
+    let ap = pa
+    let bp = pb
+    match op {
+        .Add => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] + slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Sub => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] - slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Mul => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] * slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+        .Div => {
+            let j: u64 = 0
+            while j < n {
+                slab[pd + j] = slab[ap] / slab[bp]
+                ap += sa
+                bp += sb
+                j += 1
+            }
+        },
+    }
+}
+
+pub fn cpu_binary_f64(
+    op: BinaryOp,
+    mut slab: [f64],
+    a_base: u64,
+    la: bloodspark.layout.Layout,
+    b_base: u64,
+    lb: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if la.numel == 0 {
+        return
+    }
+    if la.rank == 0 {
+        let av = slab[a_base + la.offset]
+        let bv = slab[b_base + lb.offset]
+        slab[dst_base] = match op {
+            .Add => av + bv,
+            .Sub => av - bv,
+            .Mul => av * bv,
+            .Div => av / bv,
+        }
+        return
+    }
+    if la.contiguous && lb.contiguous {
+        vec_vec_f64(op, mut slab, a_base + la.offset, b_base + lb.offset, dst_base, la.numel)
+        return
+    }
+    if la.contiguous && is_scalar_broadcast(lb) {
+        let bv = slab[b_base + lb.offset]
+        vec_splat_f64(op, mut slab, a_base + la.offset, bv, dst_base, la.numel)
+        return
+    }
+    if lb.contiguous && is_scalar_broadcast(la) {
+        let av = slab[a_base + la.offset]
+        splat_vec_f64(op, mut slab, av, b_base + lb.offset, dst_base, lb.numel)
+        return
+    }
+
+    let last = la.rank - 1
+    let inner_len = la.shape[last]
+    let sa = la.strides[last]
+    let sb = lb.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let a_off = la.offset
+    let b_off = lb.offset
+    let dst_pos = dst_base
+
+    loop {
+        let pa = a_base + a_off
+        let pb = b_base + b_off
+        if sa == 1 && sb == 1 {
+            vec_vec_f64(op, mut slab, pa, pb, dst_pos, inner_len)
+        } else if sa == 1 && sb == 0 {
+            vec_splat_f64(op, mut slab, pa, slab[pb], dst_pos, inner_len)
+        } else if sa == 0 && sb == 1 {
+            splat_vec_f64(op, mut slab, slab[pa], pb, dst_pos, inner_len)
+        } else {
+            strided_row_f64(op, mut slab, pa, sa, pb, sb, dst_pos, inner_len)
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < la.shape[idx] {
+                coords[idx] += 1
+                a_off += la.strides[idx]
+                b_off += lb.strides[idx]
+                advanced = true
+                break
+            } else {
+                a_off -= coords[idx] * la.strides[idx]
+                b_off -= coords[idx] * lb.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Tensor Binary API (f32 + f64, full N-D NumPy/PyTorch broadcasting)
+// ---------------------------------------------------------------------------
+
+priv fn tensor_binary(
+    mut pool: bloodspark.storage.StoragePool,
+    op: BinaryOp,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if a.dtype != b.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: a.dtype, got: b.dtype }
+    }
+    let out_layout = bloodspark.layout.layout_broadcast_shapes(a.layout, b.layout)?
+    let la = bloodspark.layout.layout_broadcast_to_layout(a.layout, out_layout)?
+    let lb = bloodspark.layout.layout_broadcast_to_layout(b.layout, out_layout)?
+
+    match a.dtype {
+        .F32 => {
+            let sa = bloodspark.storage.pool_resolve_f32(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f32(pool, b.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+            cpu_binary_f32(op, mut pool.f32_slab, sa.base, la, sb.base, lb, dst.base)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let sa = bloodspark.storage.pool_resolve_f64(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f64(pool, b.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+            cpu_binary_f64(op, mut pool.f64_slab, sa.base, la, sb.base, lb, dst.base)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+pub fn tensor_add(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    tensor_binary(mut pool, .Add, a, b)?
+}
+
+pub fn tensor_sub(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    tensor_binary(mut pool, .Sub, a, b)?
+}
+
+pub fn tensor_mul(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    tensor_binary(mut pool, .Mul, a, b)?
+}
+
+pub fn tensor_div(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    tensor_binary(mut pool, .Div, a, b)?
+}
+
+// ---------------------------------------------------------------------------
+// T1-T3 Tests
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_elemwise_steps(
+    mut pool: bloodspark.storage.StoragePool,
+    a32: bloodspark.tensor.Tensor,
+    b32: bloodspark.tensor.Tensor,
+    bias32: bloodspark.tensor.Tensor,
+    a64: bloodspark.tensor.Tensor,
+    b64: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let sum32 = tensor_add(mut pool, a32, b32)?
+        let shifted32 = tensor_add(mut pool, sum32, bias32)?
+        let scaled32 = tensor_mul(mut pool, shifted32, a32)?
+
+        let diff64 = tensor_sub(mut pool, a64, b64)?
+        let quot64 = tensor_div(mut pool, diff64, b64)?
+
+        let d32 = bloodspark.tensor.tensor_data_f32(pool, scaled32)?
+        let d64 = bloodspark.tensor.tensor_data_f64(pool, quot64)?
+        acc += d32[0].to_f64() + d32[18].to_f64() + d64[0] + d64[12]
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
+test "S1.2.1: contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 and 19)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // f32 length 19 (2x f32x8 + 3 scalar tail)
+    let a32_v = Vec.with_capacity<f32>(19)
+    let b32_v = Vec.with_capacity<f32>(19)
+    let i: u64 = 0
+    while i < 19 {
+        a32_v.push((i.to_f32() * 1.5) - 6.0)
+        b32_v.push((i.to_f32() * 0.5) + 2.0)
+        i += 1
+    }
+    let a32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [19], a32_v)?
+    let b32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [19], b32_v)?
+
+    let t_add32 = tensor_add(mut pool, a32, b32)?
+    let t_sub32 = tensor_sub(mut pool, a32, b32)?
+    let t_mul32 = tensor_mul(mut pool, a32, b32)?
+    let t_div32 = tensor_div(mut pool, a32, b32)?
+    let add32 = bloodspark.tensor.tensor_data_f32(pool, t_add32)?
+    let sub32 = bloodspark.tensor.tensor_data_f32(pool, t_sub32)?
+    let mul32 = bloodspark.tensor.tensor_data_f32(pool, t_mul32)?
+    let div32 = bloodspark.tensor.tensor_data_f32(pool, t_div32)?
+
+    let j: u64 = 0
+    while j < 19 {
+        let av = a32_v[j]
+        let bv = b32_v[j]
+        assert add32[j] == av + bv
+        assert sub32[j] == av - bv
+        assert mul32[j] == av * bv
+        assert std.f32.abs(div32[j] - (av / bv)) <= 1.0e-6
+        j += 1
+    }
+
+    // f64 length 13 (3x f64x4 + 1 scalar tail)
+    let a64_v = Vec.with_capacity<f64>(13)
+    let b64_v = Vec.with_capacity<f64>(13)
+    let k: u64 = 0
+    while k < 13 {
+        a64_v.push((k.to_f64() * 2.25) - 9.5)
+        b64_v.push((k.to_f64() * 0.75) + 1.5)
+        k += 1
+    }
+    let a64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [13], a64_v)?
+    let b64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [13], b64_v)?
+
+    let t_add64 = tensor_add(mut pool, a64, b64)?
+    let t_sub64 = tensor_sub(mut pool, a64, b64)?
+    let t_mul64 = tensor_mul(mut pool, a64, b64)?
+    let t_div64 = tensor_div(mut pool, a64, b64)?
+    let add64 = bloodspark.tensor.tensor_data_f64(pool, t_add64)?
+    let sub64 = bloodspark.tensor.tensor_data_f64(pool, t_sub64)?
+    let mul64 = bloodspark.tensor.tensor_data_f64(pool, t_mul64)?
+    let div64 = bloodspark.tensor.tensor_data_f64(pool, t_div64)?
+
+    let m: u64 = 0
+    while m < 13 {
+        let av = a64_v[m]
+        let bv = b64_v[m]
+        assert add64[m] == av + bv
+        assert sub64[m] == av - bv
+        assert mul64[m] == av * bv
+        assert std.f64.abs(div64[m] - (av / bv)) <= 1.0e-14
+        m += 1
+    }
+
+    let _ = dbg("elemwise_contig: f32_len19=ok f64_len13=ok")
+}
+
+test "S1.2.1: N-D broadcasting, 0-D scalar, empty, transposed, and offset slices (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 1024, 1024)
+
+    // 1. Row broadcast: [2, 3] + [3]
+    let m23 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?
+    let bias3 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [10.0, 20.0, 30.0])?
+    let rb = tensor_add(mut pool, m23, bias3)?
+    let rb_d = bloodspark.tensor.tensor_data_f32(pool, rb)?
+    assert rb.layout.rank == 2 && rb.layout.shape[0] == 2 && rb.layout.shape[1] == 3
+    assert rb_d[0] == 11.0 && rb_d[1] == 22.0 && rb_d[2] == 33.0
+    assert rb_d[3] == 14.0 && rb_d[4] == 25.0 && rb_d[5] == 36.0
+
+    // 2. Outer + inner broadcast: [3, 1] * [1, 4] -> [3, 4]
+    let col31 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 1], [2.0, 3.0, 5.0])?
+    let row14 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 4], [1.0, 10.0, 100.0, 1000.0])?
+    let outer = tensor_mul(mut pool, col31, row14)?
+    let outer_d = bloodspark.tensor.tensor_data_f32(pool, outer)?
+    assert outer.layout.shape[0] == 3 && outer.layout.shape[1] == 4
+    assert outer_d[0] == 2.0 && outer_d[3] == 2000.0 && outer_d[5] == 30.0 && outer_d[11] == 5000.0
+
+    // 3. Non-commutative inner stride-0 broadcast in both orders: [2, 9] - [2, 1] and [2, 1] / [2, 9]
+    let wide_v = Vec.with_capacity<f64>(18)
+    let wi: u64 = 0
+    while wi < 18 {
+        wide_v.push((wi + 1).to_f64())
+        wi += 1
+    }
+    let wide = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 9], wide_v)?
+    let col21 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1], [10.0, 20.0])?
+    let t_ws = tensor_sub(mut pool, wide, col21)?
+    let t_wd = tensor_div(mut pool, col21, wide)?
+    let ws = bloodspark.tensor.tensor_data_f64(pool, t_ws)?
+    let wd = bloodspark.tensor.tensor_data_f64(pool, t_wd)?
+    assert ws[0] == -9.0 && ws[8] == -1.0 && ws[9] == -10.0 && ws[17] == -2.0
+    assert std.f64.abs(wd[0] - 10.0) <= 1.0e-14 && std.f64.abs(wd[9] - 2.0) <= 1.0e-14
+
+    // 4. 0-D scalar + 2D and 2D - 0-D scalar (f32 + f64)
+    let s32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [], [100.0])?
+    let t_spm = tensor_add(mut pool, s32, m23)?
+    let t_mms = tensor_sub(mut pool, m23, s32)?
+    let t_smm = tensor_sub(mut pool, s32, m23)?
+    let s_plus_m = bloodspark.tensor.tensor_data_f32(pool, t_spm)?
+    let m_minus_s = bloodspark.tensor.tensor_data_f32(pool, t_mms)?
+    let s_minus_m = bloodspark.tensor.tensor_data_f32(pool, t_smm)?
+    assert s_plus_m[0] == 101.0 && s_plus_m[5] == 106.0
+    assert m_minus_s[0] == -99.0 && m_minus_s[5] == -94.0
+    assert s_minus_m[0] == 99.0 && s_minus_m[5] == 94.0
+
+    // 0-D + 0-D scalar
+    let s32_b = bloodspark.tensor.tensor_from_slice_f32(mut pool, [], [7.0])?
+    let s_mul = tensor_mul(mut pool, s32, s32_b)?
+    let s_mul_d = bloodspark.tensor.tensor_data_f32(pool, s_mul)?
+    assert s_mul.layout.rank == 0 && s_mul.layout.numel == 1
+    assert s_mul_d[0] == 700.0
+
+    // 5. Empty tensor [0, 3] + [1, 3] -> [0, 3], numel == 0
+    let emp = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 3])?
+    let emp_out = tensor_add(mut pool, emp, bias3)?
+    assert emp_out.layout.rank == 2 && emp_out.layout.shape[0] == 0 && emp_out.layout.shape[1] == 3
+    assert emp_out.layout.numel == 0
+
+    // 6. Transposed non-contiguous `x + x.T` (same StorageId aliasing + general strided odometer)
+    let sq = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3, 3],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    )?
+    let sq_t = bloodspark.tensor.tensor_transpose(sq, 0, 1)?
+    let sym = tensor_add(mut pool, sq, sq_t)?
+    let sym_d = bloodspark.tensor.tensor_data_f64(pool, sym)?
+    // [2, 6, 10, 6, 10, 14, 10, 14, 18]
+    assert sym_d[0] == 2.0 && sym_d[1] == 6.0 && sym_d[2] == 10.0
+    assert sym_d[3] == 6.0 && sym_d[4] == 10.0 && sym_d[5] == 14.0
+    assert sym_d[6] == 10.0 && sym_d[7] == 14.0 && sym_d[8] == 18.0
+
+    // 7. Offset sliced tensors (non-zero offset, non-contiguous step=2)
+    let sl_a = bloodspark.tensor.tensor_slice(sq, 0, 1, 2, 1)?
+    let sl_b = bloodspark.tensor.tensor_slice(sq, 1, 1, 2, 1)?
+    let sl_a_sub = bloodspark.tensor.tensor_slice(sl_a, 1, 1, 2, 1)?
+    let sl_b_sub = bloodspark.tensor.tensor_slice(sl_b, 0, 0, 2, 2)?
+    // sl_a_sub = [[5, 6], [8, 9]]; sl_b_sub = [[2, 3], [8, 9]]
+    let t_sl_sum = tensor_add(mut pool, sl_a_sub, sl_b_sub)?
+    let sl_sum = bloodspark.tensor.tensor_data_f64(pool, t_sl_sum)?
+    assert sl_sum[0] == 7.0 && sl_sum[1] == 9.0 && sl_sum[2] == 16.0 && sl_sum[3] == 18.0
+
+    let _ = dbg("elemwise_broadcast: row+outer+col+scalar+empty+transpose+slice=ok")
+}
+
+test "S1.2.1: typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageId)" {
+    let pool = bloodspark.storage.pool_with_capacity(16, 64, 64)
+    let a32 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
+    let b64 = bloodspark.tensor.tensor_ones_f64(mut pool, [2, 3])?
+    let bad_shape = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 4])?
+
+    let caught_dtype: bool = try {
+        let _ = tensor_add(mut pool, a32, b64)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F32 && got == .F64
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+    }
+    assert caught_dtype == true
+
+    let caught_bcast: bool = try {
+        let _ = tensor_mul(mut pool, a32, bad_shape)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { axis, src_dim, dst_dim, .. } => axis == 1 && src_dim == 3 && dst_dim == 4
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+    }
+    assert caught_bcast == true
+
+    // Stale handle check after pool_reset
+    let mark = bloodspark.storage.pool_mark(pool)
+    let stale = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
+    bloodspark.storage.pool_reset(mut pool, mark)
+    let caught_stale: bool = try {
+        let _ = tensor_sub(mut pool, a32, stale)?
+        false
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => true
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+    }
+    assert caught_stale == true
+
+    let _ = dbg("elemwise_errors: dtype=$caught_dtype bcast=$caught_bcast stale=$caught_stale")
+}
+
+test "S1.2.1 (T1): @budget(max_heap_allocs: 0) over 20 warmed pool steps" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 512)
+
+    let a32 = bloodspark.tensor.tensor_full_f32(mut pool, [19], 2.0)?
+    let b32 = bloodspark.tensor.tensor_full_f32(mut pool, [19], 3.0)?
+    let bias32 = bloodspark.tensor.tensor_full_f32(mut pool, [1], 1.0)?
+    let a64 = bloodspark.tensor.tensor_full_f64(mut pool, [13], 10.0)?
+    let b64 = bloodspark.tensor.tensor_full_f64(mut pool, [13], 2.0)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up 1 step so slab Vecs have enough initialized elements
+    let _ = zero_alloc_elemwise_steps(mut pool, a32, b32, bias32, a64, b64, mark, 1)?
+
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_elemwise_steps(mut pool, a32, b32, bias32, a64, b64, mark, 20)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+
+    // Each step: d32 = ((2+3)+1)*2 = 12 (x2 -> 24), d64 = (10-2)/2 = 4 (x2 -> 8) => 32 per step
+    assert allocs_delta == 0
+    assert total == 20.0 * 32.0
+
+    let _ = dbg("elemwise_budget: 20_steps_total=$total heap_allocs=$allocs_delta")
+}
+
+test "S1.2.1 (T3): pkg/verify commutativity and distributivity across 100 random shapes" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "elemwise_algebraic_laws" }) { mut t =>
+        let d0 = t.uint_span(1, 5)
+        let d1 = t.uint_span(1, 11)
+        let b_mode = t.uint_span(0, 2)
+        let b0 = if b_mode == 1 { 1 } else { d0 }
+        let b1 = if b_mode == 2 { 1 } else { d1 }
+
+        let ok = try {
+            let na = d0 * d1
+            let nb = b0 * b1
+            let va = Vec.with_capacity<f64>(na)
+            let vb = Vec.with_capacity<f64>(nb)
+            let vc = Vec.with_capacity<f64>(na)
+
+            let ia: u64 = 0
+            while ia < na {
+                va.push((t.uint_span(0, 40).to_f64() - 20.0) * 0.25)
+                vc.push((t.uint_span(0, 40).to_f64() - 20.0) * 0.25)
+                ia += 1
+            }
+            let ib: u64 = 0
+            while ib < nb {
+                vb.push((t.uint_span(0, 40).to_f64() - 20.0) * 0.25)
+                ib += 1
+            }
+
+            let ta = bloodspark.tensor.tensor_from_slice_f64(mut pool, [d0, d1], va)?
+            let tb = bloodspark.tensor.tensor_from_slice_f64(mut pool, [b0, b1], vb)?
+            let tc = bloodspark.tensor.tensor_from_slice_f64(mut pool, [d0, d1], vc)?
+
+            // Commutativity: a + b == b + a and a * b == b * a
+            let t_ab_add = tensor_add(mut pool, ta, tb)?
+            let t_ba_add = tensor_add(mut pool, tb, ta)?
+            let t_ab_mul = tensor_mul(mut pool, ta, tb)?
+            let t_ba_mul = tensor_mul(mut pool, tb, ta)?
+
+            // Distributivity: a * (b + c) == (a * b) + (a * c)
+            let t_bc = tensor_add(mut pool, tb, tc)?
+            let t_lhs = tensor_mul(mut pool, ta, t_bc)?
+            let t_ab = tensor_mul(mut pool, ta, tb)?
+            let t_ac = tensor_mul(mut pool, ta, tc)?
+            let t_rhs = tensor_add(mut pool, t_ab, t_ac)?
+
+            let ab_add = bloodspark.tensor.tensor_data_f64(pool, t_ab_add)?
+            let ba_add = bloodspark.tensor.tensor_data_f64(pool, t_ba_add)?
+            let ab_mul = bloodspark.tensor.tensor_data_f64(pool, t_ab_mul)?
+            let ba_mul = bloodspark.tensor.tensor_data_f64(pool, t_ba_mul)?
+            let lhs = bloodspark.tensor.tensor_data_f64(pool, t_lhs)?
+            let rhs = bloodspark.tensor.tensor_data_f64(pool, t_rhs)?
+
+            let all_ok = true
+            let idx: u64 = 0
+            while idx < na {
+                if ab_add[idx] != ba_add[idx] {
+                    all_ok = false
+                }
+                if ab_mul[idx] != ba_mul[idx] {
+                    all_ok = false
+                }
+                if std.f64.abs(lhs[idx] - rhs[idx]) > 1.0e-12 {
+                    all_ok = false
+                }
+                idx += 1
+            }
+            all_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.BroadcastIncompatible { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.storage.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+    let _ = dbg("pkg/verify elemwise_algebraic_laws passed across $trials_done random shapes")
+}

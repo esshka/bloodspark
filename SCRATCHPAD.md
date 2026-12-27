@@ -90,3 +90,29 @@
   - `transpose_contig_512` (strided): Blood `476.94 µs` vs C `491.39 µs` (`1.03×`), PyTorch `249.39 µs` (`0.52×`) — L1 cache-set conflict on power-of-2 stride 512 (`2048 B`), where PyTorch uses cache-blocked 2D tiling. Parked **`U1.1.4b`** (`2D cache-blocked tiled transpose fast-path`) on `BLUEPRINT.md`.
 - **Rules updated in `AGENTS.md`:** Auto-run 4-way benchmarks via `sonic`/Helium by default on every concrete memory-bandwidth/compute op Slice. **Chassis-first + preliminary `Upgrade` logging:** wherever Blood is not strictly faster than C, Rust, NumPy, or PyTorch, immediately park a preliminary `Upgrade` node on `BLUEPRINT.md` (with the rival time/gap) and keep pushing toward the milestone without scope creep—review and prioritize all parked `Upgrade` nodes together at milestone replans. Parked **`U1.1.4c`** (`SIMD/memcpy bulk copy & splat in contiguous()`) alongside `U1.1.4` and `U1.1.4b`.
 - **`S1.1.5` & GATE 1.1 (`G1.1`) LOCKED (`src/g1_1_seam_tests.blood`):** Full `T1–T4` verification passed (`24/24` tests in `--release`, `ok: check`, `0 lint findings`, 200-trial `pkg/verify` random 3D `f32`/`f64` view/contiguous/reshape laws, `@budget(max_heap_allocs: 0)` 30-step multi-pool seam). Graduated Gate 1.1 takeaways to KG hub `[[AI-CS/dev/BloodSpark]]`. Ready to start **`G1.2`** in a fresh chat.
+
+## Gate 1.2 Planning (Dec 27, 2026)
+- **New `AGENTS.md` + `BLUEPRINT.md` rule (`Upgrade: Blood PRs`):** Whenever we hit a weird workaround, language/compiler/stdlib perf bottleneck, or Blood capability limitation/blocker, immediately park it under a dedicated `Upgrade: Blood PRs` section in `BLUEPRINT.md`'s Mermaid tree to track concrete upstream PRs/additions we can contribute to `anomalyco/blood`.
+- **Open discussion (not changing `BLUEPRINT.md` yet):**
+  - **Differentiation bar:** BloodSpark shouldn't only beat PyTorch because Blood is compiled vs. Python—it needs genuine BloodSpark-level advantages (zero-GC arena autograd beating C++/Rust refcounting, compiler-enforced effects/verification, and real pure-Blood SIMD/BLIS cache-packed kernels & vectorized math).
+  - **Tracking parked upgrades (LOCKED):** Keep using parked `Upgrade` nodes on `BLUEPRINT.md` (including `Upgrade: Blood PRs`) through `Arc 2` to avoid premature overhead. Reorganize/triage all parked upgrades at the **Arc 2 milestone** (and evaluate GitHub Issues/Milestones there).
+
+## Gate 1.2 Execution & Lock (Dec 27, 2026)
+- **Foundation (`src/layout.blood`, `src/storage.blood`):** Added `layout_from_shape_arr`, `layout_broadcast_shapes`, `layout_broadcast_to_layout`, `layout_reduce_axis`, `SlabSpan`, `pool_resolve_{f32,f64}`, `pool_alloc_{f32,f64}`, and exposed `pub f32_slab`/`pub f64_slab` so CPU backend kernels run directly on the bump slab with 0 copies and 0 heap allocations.
+- **Core Ops (`src/ops_{elemwise,unary,reduce,activation,matmul}.blood`) + Seam (`src/g1_2_seam_tests.blood`):**
+  - `S1.2.1` (`ops_elemwise.blood`): `add/sub/mul/div` (`f32`/`f64`) with 4-tier SIMD + N-D broadcast dispatch.
+  - `S1.2.2` (`ops_unary.blood`): `neg/abs/sqrt/exp/log` + `add_scalar`/`mul_scalar` (`f32`/`f64`).
+  - `S1.2.3` (`ops_reduce.blood`): full & axis `sum/mean/max` with `keepdim` (`f32`/`f64`), 4x-unrolled vertical SIMD outer-axis accumulation.
+  - `S1.2.4` (`ops_activation.blood`): `relu/sigmoid/tanh/silu` + numerically stable max-shifted `softmax`/`log_softmax` (`f32`/`f64`).
+  - `S1.2.5` (`ops_matmul.blood`): 2D + batched N-D `matmul` (`f32`/`f64`) with cache-blocked `4×16` `std.simd.f32x8` & `4×8` `std.simd.f64x4` FMA micro-kernels.
+  - `S1.2.6` (`g1_2_seam_tests.blood`): `T1–T4` 2-layer MLP forward seam (`f32` + `f64`, `@budget(max_heap_allocs: 0)` across 25 warmed steps), deterministic golden oracle, and 100-trial `pkg/verify` cross-op laws.
+- **Finish Gate & 4-Way Benchmarks (`benchmarks/run.py g1_2`, `1T`, all `max_abs_diff <= 7.26e-5` ✅):**
+  - `blood check && blood lint && blood test --release`: `ok: check`, `0 lint findings`, **`51/51 passed`**.
+  - **Headline Wins:**
+    - `matmul_64`: Blood `13.99 µs` (**`3.82×` faster than C**, **`2.91×` faster than Rust**, within `1.9 µs` of PyTorch MKL `12.11 µs`!).
+    - `matmul_256`: Blood `1.060 ms` (**`3.41×` faster than C**, **`3.09×` faster than Rust**).
+    - `matmul_512`: Blood `8.731 ms` (**`3.84×` faster than C**, **`3.05×` faster than Rust**, `12.3×` faster than our G0.3 baseline, only `2.09×` behind PyTorch MKL `4.187 ms`!).
+    - `sum_axis0_512`: Blood `27.85 µs` (**beats C `1.21×`, beats Rust, `2.40×` faster than NumPy**, close to PT `25.22 µs`).
+    - `relu_262k`: Blood `48.62 µs` (**beats C `1.08×`, beats Rust `1.12×`, `1.71×` faster than NumPy**).
+  - **Parked `Upgrade` nodes & `Upgrade: Blood PRs`:** Parked `U1.2.1`–`U1.2.5` and upstream Blood PRs `UPR1` (`std.slice.split_at_mut` for `noalias` single-slab SIMD codegen), `UPR2` (`Vec.resize_uninit`), `UPR3` (`std.simd` `f32x8<->i32x8` bitcast/`ldexp` for pure-Blood SIMD `exp`), `UPR4` (`std.f32.exp` scalar speed vs glibc `expf`).
+- **Status:** **GATE 1.2 (`G1.2`) LOCKED.** Ready for **`G1.3`** (`[Test] NumPy Parity & pkg/verify Stress Suite`) or **`Arc 2`**!

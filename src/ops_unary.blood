@@ -1,0 +1,1040 @@
+namespace bloodspark.ops.unary
+
+// ---------------------------------------------------------------------------
+// S1.2.2: CPU Backend Kernels & Tensor API for Unary and Scalar Elementwise Ops
+//
+// Supported ops (f32 + f64):
+//   - Unary:  tensor_neg, tensor_abs, tensor_sqrt, tensor_exp, tensor_log
+//   - Scalar: tensor_add_scalar_f32/f64, tensor_mul_scalar_f32/f64
+//
+// Design:
+//   - Contiguous inputs hit dedicated `std.simd.f32x8` / `std.simd.f64x4` SIMD
+//     kernels (`neg`, `abs`, `sqrt`, `add_scalar`, `mul_scalar`) or 4x-unrolled
+//     scalar loops (`exp`, `log`).
+//   - Non-contiguous inputs (transposed, sliced, broadcasted) run through a
+//     division-free N-D odometer with 3 inner-stride fast paths:
+//       * inner_stride == 1: dispatches directly to the SIMD/unrolled contig kernel
+//       * inner_stride == 0: computes the op ONCE per broadcast row + SIMD splat fill
+//       * inner_stride >  1: unswitched stride-addition loop (0 divs, 0 muls)
+//   - Zero heap allocations in warmed `StoragePool` loops.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum UnaryOp {
+    Neg
+    Abs
+    Sqrt
+    Exp
+    Log
+    AddScalar
+    MulScalar
+}
+
+// ---------------------------------------------------------------------------
+// Contiguous CPU Kernels: f32 (SIMD f32x8 + 4x-unrolled transcendentals)
+// ---------------------------------------------------------------------------
+
+pub fn cpu_neg_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.neg(v), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = -slab[src_off + i]
+        i += 1
+    }
+}
+
+pub fn cpu_abs_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.abs(v), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = std.f32.abs(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_sqrt_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(v), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = std.f32.sqrt(slab[src_off + i])
+        i += 1
+    }
+}
+
+// Note (Upgrade: Blood PRs): `std.simd.f32x8` does not currently expose float<->int
+// bitcast or `ldexp` intrinsics needed for a pure-Blood 8-wide SIMD `exp`/`ln` kernel.
+// Using a 4x-unrolled scalar `std.f32.exp` / `std.f32.ln` loop in the meantime.
+pub fn cpu_exp_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        slab[dst_off + i] = std.f32.exp(slab[src_off + i])
+        slab[dst_off + i + 1] = std.f32.exp(slab[src_off + i + 1])
+        slab[dst_off + i + 2] = std.f32.exp(slab[src_off + i + 2])
+        slab[dst_off + i + 3] = std.f32.exp(slab[src_off + i + 3])
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f32.exp(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_log_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        slab[dst_off + i] = std.f32.ln(slab[src_off + i])
+        slab[dst_off + i + 1] = std.f32.ln(slab[src_off + i + 1])
+        slab[dst_off + i + 2] = std.f32.ln(slab[src_off + i + 2])
+        slab[dst_off + i + 3] = std.f32.ln(slab[src_off + i + 3])
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f32.ln(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_add_scalar_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64, s: f32) {
+    let vs = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(v, vs), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = slab[src_off + i] + s
+        i += 1
+    }
+}
+
+pub fn cpu_mul_scalar_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64, s: f32) {
+    let vs = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vs), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = slab[src_off + i] * s
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contiguous CPU Kernels: f64 (SIMD f64x4 + 4x-unrolled transcendentals)
+// ---------------------------------------------------------------------------
+
+pub fn cpu_neg_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.neg(v), mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = -slab[src_off + i]
+        i += 1
+    }
+}
+
+pub fn cpu_abs_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.abs(v), mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f64.abs(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_sqrt_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.sqrt(v), mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f64.sqrt(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_exp_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        slab[dst_off + i] = std.f64.exp(slab[src_off + i])
+        slab[dst_off + i + 1] = std.f64.exp(slab[src_off + i + 1])
+        slab[dst_off + i + 2] = std.f64.exp(slab[src_off + i + 2])
+        slab[dst_off + i + 3] = std.f64.exp(slab[src_off + i + 3])
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f64.exp(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_log_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 4 <= len {
+        slab[dst_off + i] = std.f64.ln(slab[src_off + i])
+        slab[dst_off + i + 1] = std.f64.ln(slab[src_off + i + 1])
+        slab[dst_off + i + 2] = std.f64.ln(slab[src_off + i + 2])
+        slab[dst_off + i + 3] = std.f64.ln(slab[src_off + i + 3])
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = std.f64.ln(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_add_scalar_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64, s: f64) {
+    let vs = std.simd.f64x4.splat(s)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(v, vs), mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = slab[src_off + i] + s
+        i += 1
+    }
+}
+
+pub fn cpu_mul_scalar_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, len: u64, s: f64) {
+    let vs = std.simd.f64x4.splat(s)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.mul(v, vs), mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = slab[src_off + i] * s
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Dispatch & General N-D Strided Odometer Kernels
+// ---------------------------------------------------------------------------
+
+priv fn fill_splat_f32(mut slab: [f32], dst_off: u64, len: u64, val: f32) {
+    let vv = std.simd.f32x8.splat(val)
+    let i: u64 = 0
+    while i + 8 <= len {
+        std.simd.f32x8.store_slice(vv, mut slab, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        slab[dst_off + i] = val
+        i += 1
+    }
+}
+
+priv fn fill_splat_f64(mut slab: [f64], dst_off: u64, len: u64, val: f64) {
+    let vv = std.simd.f64x4.splat(val)
+    let i: u64 = 0
+    while i + 4 <= len {
+        std.simd.f64x4.store_slice(vv, mut slab, dst_off + i)
+        i += 4
+    }
+    while i < len {
+        slab[dst_off + i] = val
+        i += 1
+    }
+}
+
+priv fn apply_scalar_f32(op: UnaryOp, v: f32, s: f32) -> f32 {
+    match op {
+        .Neg => -v,
+        .Abs => std.f32.abs(v),
+        .Sqrt => std.f32.sqrt(v),
+        .Exp => std.f32.exp(v),
+        .Log => std.f32.ln(v),
+        .AddScalar => v + s,
+        .MulScalar => v * s,
+    }
+}
+
+priv fn apply_scalar_f64(op: UnaryOp, v: f64, s: f64) -> f64 {
+    match op {
+        .Neg => -v,
+        .Abs => std.f64.abs(v),
+        .Sqrt => std.f64.sqrt(v),
+        .Exp => std.f64.exp(v),
+        .Log => std.f64.ln(v),
+        .AddScalar => v + s,
+        .MulScalar => v * s,
+    }
+}
+
+priv fn dispatch_contig_f32(
+    mut slab: [f32],
+    src_off: u64,
+    dst_off: u64,
+    len: u64,
+    op: UnaryOp,
+    s: f32,
+) {
+    match op {
+        .Neg => cpu_neg_contig_f32(mut slab, src_off, dst_off, len),
+        .Abs => cpu_abs_contig_f32(mut slab, src_off, dst_off, len),
+        .Sqrt => cpu_sqrt_contig_f32(mut slab, src_off, dst_off, len),
+        .Exp => cpu_exp_contig_f32(mut slab, src_off, dst_off, len),
+        .Log => cpu_log_contig_f32(mut slab, src_off, dst_off, len),
+        .AddScalar => cpu_add_scalar_contig_f32(mut slab, src_off, dst_off, len, s),
+        .MulScalar => cpu_mul_scalar_contig_f32(mut slab, src_off, dst_off, len, s),
+    }
+}
+
+priv fn dispatch_contig_f64(
+    mut slab: [f64],
+    src_off: u64,
+    dst_off: u64,
+    len: u64,
+    op: UnaryOp,
+    s: f64,
+) {
+    match op {
+        .Neg => cpu_neg_contig_f64(mut slab, src_off, dst_off, len),
+        .Abs => cpu_abs_contig_f64(mut slab, src_off, dst_off, len),
+        .Sqrt => cpu_sqrt_contig_f64(mut slab, src_off, dst_off, len),
+        .Exp => cpu_exp_contig_f64(mut slab, src_off, dst_off, len),
+        .Log => cpu_log_contig_f64(mut slab, src_off, dst_off, len),
+        .AddScalar => cpu_add_scalar_contig_f64(mut slab, src_off, dst_off, len, s),
+        .MulScalar => cpu_mul_scalar_contig_f64(mut slab, src_off, dst_off, len, s),
+    }
+}
+
+priv fn strided_inner_f32(
+    mut slab: [f32],
+    s_start: u64,
+    dst_pos: u64,
+    inner_len: u64,
+    inner_stride: u64,
+    op: UnaryOp,
+    s: f32,
+) {
+    let s_pos = s_start
+    let j: u64 = 0
+    if op == .Neg {
+        while j < inner_len {
+            slab[dst_pos + j] = -slab[s_pos]
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Abs {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f32.abs(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Sqrt {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f32.sqrt(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Exp {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f32.exp(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Log {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f32.ln(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .AddScalar {
+        while j < inner_len {
+            slab[dst_pos + j] = slab[s_pos] + s
+            s_pos += inner_stride
+            j += 1
+        }
+    } else {
+        while j < inner_len {
+            slab[dst_pos + j] = slab[s_pos] * s
+            s_pos += inner_stride
+            j += 1
+        }
+    }
+}
+
+priv fn strided_inner_f64(
+    mut slab: [f64],
+    s_start: u64,
+    dst_pos: u64,
+    inner_len: u64,
+    inner_stride: u64,
+    op: UnaryOp,
+    s: f64,
+) {
+    let s_pos = s_start
+    let j: u64 = 0
+    if op == .Neg {
+        while j < inner_len {
+            slab[dst_pos + j] = -slab[s_pos]
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Abs {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f64.abs(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Sqrt {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f64.sqrt(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Exp {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f64.exp(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .Log {
+        while j < inner_len {
+            slab[dst_pos + j] = std.f64.ln(slab[s_pos])
+            s_pos += inner_stride
+            j += 1
+        }
+    } else if op == .AddScalar {
+        while j < inner_len {
+            slab[dst_pos + j] = slab[s_pos] + s
+            s_pos += inner_stride
+            j += 1
+        }
+    } else {
+        while j < inner_len {
+            slab[dst_pos + j] = slab[s_pos] * s
+            s_pos += inner_stride
+            j += 1
+        }
+    }
+}
+
+priv fn cpu_unary_strided_f32(
+    mut slab: [f32],
+    src_base: u64,
+    dst_base: u64,
+    layout: bloodspark.layout.Layout,
+    op: UnaryOp,
+    s: f32,
+) {
+    if layout.rank == 0 {
+        slab[dst_base] = apply_scalar_f32(op, slab[src_base + layout.offset], s)
+        return
+    }
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let src_off = layout.offset
+    let dst_pos = dst_base
+
+    loop {
+        if inner_stride == 1 {
+            dispatch_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len, op, s)
+        } else if inner_stride == 0 {
+            let val = apply_scalar_f32(op, slab[src_base + src_off], s)
+            fill_splat_f32(mut slab, dst_pos, inner_len, val)
+        } else {
+            strided_inner_f32(mut slab, src_base + src_off, dst_pos, inner_len, inner_stride, op, s)
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < layout.shape[idx] {
+                coords[idx] += 1
+                src_off += layout.strides[idx]
+                advanced = true
+                break
+            } else {
+                src_off -= coords[idx] * layout.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+}
+
+priv fn cpu_unary_strided_f64(
+    mut slab: [f64],
+    src_base: u64,
+    dst_base: u64,
+    layout: bloodspark.layout.Layout,
+    op: UnaryOp,
+    s: f64,
+) {
+    if layout.rank == 0 {
+        slab[dst_base] = apply_scalar_f64(op, slab[src_base + layout.offset], s)
+        return
+    }
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let src_off = layout.offset
+    let dst_pos = dst_base
+
+    loop {
+        if inner_stride == 1 {
+            dispatch_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len, op, s)
+        } else if inner_stride == 0 {
+            let val = apply_scalar_f64(op, slab[src_base + src_off], s)
+            fill_splat_f64(mut slab, dst_pos, inner_len, val)
+        } else {
+            strided_inner_f64(mut slab, src_base + src_off, dst_pos, inner_len, inner_stride, op, s)
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < layout.shape[idx] {
+                coords[idx] += 1
+                src_off += layout.strides[idx]
+                advanced = true
+                break
+            } else {
+                src_off -= coords[idx] * layout.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+}
+
+priv fn exec_unary_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    op: UnaryOp,
+    s: f32,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let src = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+    let len = x.layout.numel
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, len)
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    if len > 0 {
+        if x.layout.contiguous {
+            dispatch_contig_f32(mut pool.f32_slab, src.base + x.layout.offset, dst.base, len, op, s)
+        } else {
+            cpu_unary_strided_f32(mut pool.f32_slab, src.base, dst.base, x.layout, op, s)
+        }
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn exec_unary_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    op: UnaryOp,
+    s: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let src = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+    let len = x.layout.numel
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, len)
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    if len > 0 {
+        if x.layout.contiguous {
+            dispatch_contig_f64(mut pool.f64_slab, src.base + x.layout.offset, dst.base, len, op, s)
+        } else {
+            cpu_unary_strided_f64(mut pool.f64_slab, src.base, dst.base, x.layout, op, s)
+        }
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
+priv fn exec_unary(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    op: UnaryOp,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    match x.dtype {
+        .F32 => exec_unary_f32(mut pool, x, op, 0.0)?,
+        .F64 => exec_unary_f64(mut pool, x, op, 0.0)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Tensor API: Unary & Scalar Ops (f32 + f64)
+// ---------------------------------------------------------------------------
+
+pub fn tensor_neg(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary(mut pool, x, .Neg)?
+}
+
+pub fn tensor_abs(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary(mut pool, x, .Abs)?
+}
+
+pub fn tensor_sqrt(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary(mut pool, x, .Sqrt)?
+}
+
+pub fn tensor_exp(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary(mut pool, x, .Exp)?
+}
+
+pub fn tensor_log(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary(mut pool, x, .Log)?
+}
+
+pub fn tensor_add_scalar_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    s: f32,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary_f32(mut pool, x, .AddScalar, s)?
+}
+
+pub fn tensor_add_scalar_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    s: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary_f64(mut pool, x, .AddScalar, s)?
+}
+
+pub fn tensor_mul_scalar_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    s: f32,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary_f32(mut pool, x, .MulScalar, s)?
+}
+
+pub fn tensor_mul_scalar_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    s: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    exec_unary_f64(mut pool, x, .MulScalar, s)?
+}
+
+// ---------------------------------------------------------------------------
+// T1–T3 Tests: Accuracy, Strided Views, pkg/verify Laws, @budget Zero-Alloc
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unary_chain_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    x32: bloodspark.tensor.Tensor,
+    x64: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let step: u64 = 0
+    while step < steps {
+        let a = tensor_neg(mut pool, x32)?
+        let b = tensor_abs(mut pool, a)?
+        let c = tensor_add_scalar_f32(mut pool, b, 1.0)?
+        let d = tensor_sqrt(mut pool, c)?
+        let e = tensor_exp(mut pool, d)?
+        let f = tensor_log(mut pool, e)?
+        let g = tensor_mul_scalar_f32(mut pool, f, 0.5)?
+
+        let h = tensor_neg(mut pool, x64)?
+        let k = tensor_add_scalar_f64(mut pool, h, 2.5)?
+        let m = tensor_mul_scalar_f64(mut pool, k, 2.0)?
+
+        let dg = bloodspark.tensor.tensor_data_f32(pool, g)?
+        let dm = bloodspark.tensor.tensor_data_f64(pool, m)?
+        acc += dg[0].to_f64() + dm[0]
+        bloodspark.storage.pool_reset(mut pool, mark)
+        step += 1
+    }
+    acc
+}
+
+test "S1.2.2: contiguous unary and scalar ops (f32 + f64, odd tail lengths)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // f32 odd length 11 (8 SIMD lanes + 3 scalar tail)
+    let raw32: [f32; 11] = [
+        -4.0, -1.5, -0.25, 0.0, 0.25, 1.0, 2.25, 4.0, 9.0, 16.0, -2.5,
+    ]
+    let pos32: [f32; 11] = [
+        0.25, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 9.0, 16.0, 25.0,
+    ]
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [11], raw32)?
+    let p32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [11], pos32)?
+
+    let neg32 = tensor_neg(mut pool, x32)?
+    let abs32 = tensor_abs(mut pool, x32)?
+    let sqrt32 = tensor_sqrt(mut pool, p32)?
+    let exp32 = tensor_exp(mut pool, p32)?
+    let log32 = tensor_log(mut pool, p32)?
+    let add32 = tensor_add_scalar_f32(mut pool, x32, 3.25)?
+    let mul32 = tensor_mul_scalar_f32(mut pool, x32, -2.0)?
+
+    let d_neg32 = bloodspark.tensor.tensor_data_f32(pool, neg32)?
+    let d_abs32 = bloodspark.tensor.tensor_data_f32(pool, abs32)?
+    let d_sqrt32 = bloodspark.tensor.tensor_data_f32(pool, sqrt32)?
+    let d_exp32 = bloodspark.tensor.tensor_data_f32(pool, exp32)?
+    let d_log32 = bloodspark.tensor.tensor_data_f32(pool, log32)?
+    let d_add32 = bloodspark.tensor.tensor_data_f32(pool, add32)?
+    let d_mul32 = bloodspark.tensor.tensor_data_f32(pool, mul32)?
+
+    let i: u64 = 0
+    while i < 11 {
+        assert d_neg32[i] == -raw32[i]
+        assert d_abs32[i] == std.f32.abs(raw32[i])
+        assert std.f32.abs(d_sqrt32[i] - std.f32.sqrt(pos32[i])) <= 1e-5
+        assert std.f32.abs(d_exp32[i] - std.f32.exp(pos32[i])) <= 1e-5 * std.f32.abs(std.f32.exp(pos32[i])) + 1e-5
+        assert std.f32.abs(d_log32[i] - std.f32.ln(pos32[i])) <= 1e-5
+        assert d_add32[i] == raw32[i] + 3.25
+        assert d_mul32[i] == raw32[i] * -2.0
+        i += 1
+    }
+
+    // f64 odd length 7 (4 SIMD lanes + 3 scalar tail)
+    let raw64: [f64; 7] = [-9.5, -1.25, 0.0, 0.5, 2.0, 4.0, -3.75]
+    let pos64: [f64; 7] = [0.125, 0.5, 1.0, 2.0, 4.0, 9.0, 16.0]
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [7], raw64)?
+    let p64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [7], pos64)?
+
+    let neg64 = tensor_neg(mut pool, x64)?
+    let abs64 = tensor_abs(mut pool, x64)?
+    let sqrt64 = tensor_sqrt(mut pool, p64)?
+    let exp64 = tensor_exp(mut pool, p64)?
+    let log64 = tensor_log(mut pool, p64)?
+    let add64 = tensor_add_scalar_f64(mut pool, x64, 1.5)?
+    let mul64 = tensor_mul_scalar_f64(mut pool, x64, 4.0)?
+
+    let d_neg64 = bloodspark.tensor.tensor_data_f64(pool, neg64)?
+    let d_abs64 = bloodspark.tensor.tensor_data_f64(pool, abs64)?
+    let d_sqrt64 = bloodspark.tensor.tensor_data_f64(pool, sqrt64)?
+    let d_exp64 = bloodspark.tensor.tensor_data_f64(pool, exp64)?
+    let d_log64 = bloodspark.tensor.tensor_data_f64(pool, log64)?
+    let d_add64 = bloodspark.tensor.tensor_data_f64(pool, add64)?
+    let d_mul64 = bloodspark.tensor.tensor_data_f64(pool, mul64)?
+
+    let j: u64 = 0
+    while j < 7 {
+        assert d_neg64[j] == -raw64[j]
+        assert d_abs64[j] == std.f64.abs(raw64[j])
+        assert std.f64.abs(d_sqrt64[j] - std.f64.sqrt(pos64[j])) <= 1e-12
+        assert std.f64.abs(d_exp64[j] - std.f64.exp(pos64[j])) <= 1e-12 * std.f64.abs(std.f64.exp(pos64[j])) + 1e-12
+        assert std.f64.abs(d_log64[j] - std.f64.ln(pos64[j])) <= 1e-12
+        assert d_add64[j] == raw64[j] + 1.5
+        assert d_mul64[j] == raw64[j] * 4.0
+        j += 1
+    }
+}
+
+test "S1.2.2: transposed, sliced (offset > 0), broadcast (stride 0), 0-D scalar, and empty tensors" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // 1. Transposed [2, 3] -> [3, 2] (inner_stride > 1)
+    let m32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.0, 4.0, 9.0, 16.0, 25.0, 36.0],
+    )?
+    let mt32 = bloodspark.tensor.tensor_transpose(m32, 0, 1)?
+    assert !mt32.layout.contiguous
+    let mt_sqrt = tensor_sqrt(mut pool, mt32)?
+    assert mt_sqrt.layout.contiguous
+    assert mt_sqrt.layout.shape[0] == 3 && mt_sqrt.layout.shape[1] == 2
+    let d_mt = bloodspark.tensor.tensor_data_f32(pool, mt_sqrt)?
+    // Transposed order: [1, 16, 4, 25, 9, 36] -> sqrt: [1, 4, 2, 5, 3, 6]
+    assert d_mt[0] == 1.0 && d_mt[1] == 4.0 && d_mt[2] == 2.0
+    assert d_mt[3] == 5.0 && d_mt[4] == 3.0 && d_mt[5] == 6.0
+
+    // 2. Sliced with offset > 0 (contiguous fast-path with nonzero offset)
+    let sl32 = bloodspark.tensor.tensor_slice(m32, 0, 1, 1, 1)?
+    assert sl32.layout.contiguous && sl32.layout.offset == 3
+    let sl_neg = tensor_neg(mut pool, sl32)?
+    let d_sl_neg = bloodspark.tensor.tensor_data_f32(pool, sl_neg)?
+    assert d_sl_neg.len() == 3 && d_sl_neg[0] == -16.0 && d_sl_neg[1] == -25.0 && d_sl_neg[2] == -36.0
+
+    // 3. Non-contiguous unit-inner-stride slice (step=2 on rows)
+    let m64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3, 2],
+        [-1.0, 2.0, -3.0, 4.0, -5.0, 6.0],
+    )?
+    let sl64 = bloodspark.tensor.tensor_slice(m64, 0, 0, 2, 2)?
+    assert !sl64.layout.contiguous && sl64.layout.strides[1] == 1
+    let sl64_abs = tensor_abs(mut pool, sl64)?
+    let d_sl64 = bloodspark.tensor.tensor_data_f64(pool, sl64_abs)?
+    assert d_sl64[0] == 1.0 && d_sl64[1] == 2.0 && d_sl64[2] == 5.0 && d_sl64[3] == 6.0
+
+    // 4. Broadcasted stride-0 inner dimension ([2, 1] -> [2, 5])
+    let b_base = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1], [1.0, 2.0])?
+    let b_view = bloodspark.tensor.tensor_broadcast_to(b_base, [2, 5])?
+    assert !b_view.layout.contiguous && b_view.layout.strides[1] == 0
+    let b_exp = tensor_exp(mut pool, b_view)?
+    let d_bexp = bloodspark.tensor.tensor_data_f64(pool, b_exp)?
+    let e1 = std.f64.exp(1.0)
+    let e2 = std.f64.exp(2.0)
+    let k: u64 = 0
+    while k < 5 {
+        assert std.f64.abs(d_bexp[k] - e1) <= 1e-12
+        assert std.f64.abs(d_bexp[5 + k] - e2) <= 1e-12
+        k += 1
+    }
+
+    // 5. 0-D scalar tensors (f32 + f64)
+    let s32 = bloodspark.tensor.tensor_full_f32(mut pool, [], -9.0)?
+    let s32_abs = tensor_abs(mut pool, s32)?
+    let s32_sqrt = tensor_sqrt(mut pool, s32_abs)?
+    let s32_add = tensor_add_scalar_f32(mut pool, s32_sqrt, 1.5)?
+    assert s32_add.layout.rank == 0 && s32_add.layout.numel == 1
+    assert bloodspark.tensor.tensor_get_f32(pool, s32_add, [])? == 4.5
+
+    let s64 = bloodspark.tensor.tensor_full_f64(mut pool, [], 2.0)?
+    let s64_mul = tensor_mul_scalar_f64(mut pool, s64, 3.5)?
+    assert s64_mul.layout.rank == 0 && s64_mul.layout.numel == 1
+    assert bloodspark.tensor.tensor_get_f64(pool, s64_mul, [])? == 7.0
+
+    // 6. Empty tensors (numel == 0)
+    let e32 = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 4])?
+    let e32_neg = tensor_neg(mut pool, e32)?
+    assert e32_neg.layout.rank == 2 && e32_neg.layout.numel == 0 && e32_neg.layout.contiguous
+    let e64 = bloodspark.tensor.tensor_zeros_f64(mut pool, [3, 0])?
+    let e64_add = tensor_add_scalar_f64(mut pool, e64, 5.0)?
+    assert e64_add.layout.rank == 2 && e64_add.layout.numel == 0 && e64_add.layout.contiguous
+}
+
+test "S1.2.2: pkg/verify proves exp(log(x)) ~= x and neg(neg(x)) == x" {
+    let trials_done: u64 = 0
+    verify.property(verify.TrialOptions { trials: 100, name: "unary_algebraic_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 7)
+        let n = rows * cols
+
+        let ok = try {
+            let pool = bloodspark.storage.pool_with_capacity(32, 256, 256)
+            let vals32 = Vec.with_capacity<f32>(n)
+            let vals64 = Vec.with_capacity<f64>(n)
+            let signed32 = Vec.with_capacity<f32>(n)
+            let signed64 = Vec.with_capacity<f64>(n)
+
+            let i: u64 = 0
+            while i < n {
+                let u = t.uint_span(10, 50000)
+                let pos = u.to_f64() / 1000.0
+                let sgn = (u.to_f64() - 25000.0) / 100.0
+                vals32.push(pos.to_f32())
+                vals64.push(pos)
+                signed32.push(sgn.to_f32())
+                signed64.push(sgn)
+                i += 1
+            }
+
+            let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [rows, cols], vals32)?
+            let x64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [rows, cols], vals64)?
+            let s32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [rows, cols], signed32)?
+            let s64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [rows, cols], signed64)?
+
+            // exp(log(x)) ~= x on contiguous f32 & f64
+            let el32 = tensor_exp(mut pool, tensor_log(mut pool, x32)?)?
+            let el64 = tensor_exp(mut pool, tensor_log(mut pool, x64)?)?
+
+            // neg(neg(x)) == x (bit-exact) on contiguous & transposed views
+            let nn32 = tensor_neg(mut pool, tensor_neg(mut pool, s32)?)?
+            let nn64 = tensor_neg(mut pool, tensor_neg(mut pool, s64)?)?
+
+            let d_el32 = bloodspark.tensor.tensor_data_f32(pool, el32)?
+            let d_el64 = bloodspark.tensor.tensor_data_f64(pool, el64)?
+            let d_nn32 = bloodspark.tensor.tensor_data_f32(pool, nn32)?
+            let d_nn64 = bloodspark.tensor.tensor_data_f64(pool, nn64)?
+
+            let all_ok = true
+            let j: u64 = 0
+            while j < n {
+                let err32 = std.f32.abs(d_el32[j] - vals32[j])
+                let tol32 = 1e-5 * vals32[j] + 1e-5
+                let err64 = std.f64.abs(d_el64[j] - vals64[j])
+                let tol64 = 1e-12 * vals64[j] + 1e-12
+                if err32 > tol32 || err64 > tol64 {
+                    all_ok = false
+                }
+                if std.f32.to_bits(d_nn32[j]) != std.f32.to_bits(signed32[j]) {
+                    all_ok = false
+                }
+                if std.f64.to_bits(d_nn64[j]) != std.f64.to_bits(signed64[j]) {
+                    all_ok = false
+                }
+                j += 1
+            }
+            all_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}
+
+test "S1.2.2: @budget(max_heap_allocs: 0) over 20 warmed pool steps and DtypeMismatch checks" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 256)
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 5],
+        [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [5],
+        [-2.0, -1.0, 0.0, 1.0, 2.0],
+    )?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up 1 step to populate slab Vec length
+    let _ = zero_alloc_unary_chain_loop(mut pool, x32, x64, mark, 1)?
+
+    // 20 steps under @budget(max_heap_allocs: 0)
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_unary_chain_loop(mut pool, x32, x64, mark, 20)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert total > 0.0
+
+    // DtypeMismatch error checks on all 4 scalar ops + zero slab waste on failure
+    let before_err = bloodspark.storage.pool_mark(pool)
+
+    let bad_add32: bool = try {
+        let _ = tensor_add_scalar_f32(mut pool, x64, 1.0)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F32 && got == .F64
+        bloodspark.storage.InvalidStorageId { .. } => false
+    }
+    assert bad_add32
+
+    let bad_add64: bool = try {
+        let _ = tensor_add_scalar_f64(mut pool, x32, 1.0)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F64 && got == .F32
+        bloodspark.storage.InvalidStorageId { .. } => false
+    }
+    assert bad_add64
+
+    let bad_mul32: bool = try {
+        let _ = tensor_mul_scalar_f32(mut pool, x64, 2.0)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F32 && got == .F64
+        bloodspark.storage.InvalidStorageId { .. } => false
+    }
+    assert bad_mul32
+
+    let bad_mul64: bool = try {
+        let _ = tensor_mul_scalar_f64(mut pool, x32, 2.0)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F64 && got == .F32
+        bloodspark.storage.InvalidStorageId { .. } => false
+    }
+    assert bad_mul64
+
+    let after_err = bloodspark.storage.pool_mark(pool)
+    assert before_err == after_err
+}

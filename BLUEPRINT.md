@@ -45,6 +45,17 @@ flowchart LR
   G1_1 --> S1_1_4b["S1.1.4b: [Bench] 4-way contiguous() (512x512 transpose/slice/bcast + pool reset)"]
   G1_1 --> S1_1_5["S1.1.5: [Test] Seam + Regression (T1-T4 NumPy parity + pkg/verify)"]
   A1 --> G1_2["G1.2: CPU Backend & Core Ops (elemwise, reductions, activations, tiled matmul)"]
+  G1_2 --> S1_2_1["S1.2.1: Backend seam + Binary elemwise (add/sub/mul/div) + N-D broadcast + [Bench]"]
+  S1_2_1 -.-> U1_2_1["Upgrade: Noalias/split-slab SIMD add & bias-add (beat Rust 74.7us / PT 37.1us)"]
+  G1_2 --> S1_2_2["S1.2.2: Unary & scalar ops (neg/abs/sqrt/exp/log/add_s/mul_s) + [Bench]"]
+  S1_2_2 -.-> U1_2_2["Upgrade: 8-wide SIMD polynomial exp/ln (beat PT SLEEF 91.1us, blocked on UPR3)"]
+  G1_2 --> S1_2_3["S1.2.3: Reductions (sum/mean/max: full + axis + keepdim) + [Bench]"]
+  S1_2_3 -.-> U1_2_3["Upgrade: SIMD sum_axis0 tuning (beat PT 25.2us; already beats C 1.21x, NP 2.40x)"]
+  G1_2 --> S1_2_4["S1.2.4: Activations & stable softmax (relu/sigmoid/tanh/silu/softmax/log_softmax) + [Bench]"]
+  S1_2_4 -.-> U1_2_4["Upgrade: SIMD softmax via SIMD exp + relu unroll (beat PT 330us / 41.8us)"]
+  G1_2 --> S1_2_5["S1.2.5: MatMul (2D + batched N-D GEMM with std.simd f32x8/f64x4 FMA) + [Bench]"]
+  S1_2_5 -.-> U1_2_5["Upgrade: BLIS B-panel packing + 6x16 FMA micro-kernel (close 2.1x gap to PT MKL 4.19ms)"]
+  G1_2 --> S1_2_6["S1.2.6: [Test] Seam + Regression (T1-T4 2-layer MLP forward, 0-alloc, PyTorch parity)"]
   A1 --> G1_3["G1.3: [Test] NumPy Parity & pkg/verify Stress Suite (T1-T4)"]
 
   %% ===== ARC 2: Arena Reverse-Mode Autograd, nn, optim & io =====
@@ -69,11 +80,18 @@ flowchart LR
   A4 -.-> G4_4["G4.4: [?] Modern DL Stack (Conv2d/Pool, LayerNorm/RMSNorm, Dropout, Embedding, Attention/Transformers)"]
   A4 -.-> G4_5["G4.5: [?] Graph, Compiler & Ecosystem (Lazy graph/fusion, static refinement shapes, DataLoader, safetensors/GGUF/ONNX)"]
 
+  %% ===== UPGRADE: BLOOD PRs (Upstream anomalyco/blood Ideas) =====
+  UPR["Upgrade: Blood PRs (Upstream anomalyco/blood)"]
+  UPR -.-> UPR1["PR: std.slice.split_at_mut (zero-copy disjoint RO/RW borrows on single bump slab)"]
+  UPR -.-> UPR2["PR: Vec.resize_uninit / extend_zeroed (avoid zero-fill push loop before overwrite)"]
+  UPR -.-> UPR3["PR: std.simd f32x8<->i32x8 bitcast & ldexp (unblocks pure-Blood 8-wide SIMD exp/tanh)"]
+  UPR -.-> UPR4["PR: Optimize std.f32.exp scalar polynomial (currently 1.62ms vs glibc expf 0.75ms)"]
+
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1 locked;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2 locked;
   class A1 active;
-  class G1_2,G1_3 pending;
+  class G1_3 pending;
   class A2,G2_0,G2_1,G2_2,G2_3 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class U1_1_4,U1_1_4b,U1_1_4c,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
+  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4 parked;
 ```
