@@ -13,12 +13,20 @@
 | `G1.1` `transpose_contig_512` (`512x512 f32`) | `476.94 µs` | `491.39 µs` | `404.65 µs` | `452.92 µs` | `249.39 µs` | `1.03×` / `0.5×` | `0.0e+00` ✅ | [g1_1_contiguous.blood](./benchmarks/blood/g1_1_contiguous.blood) |
 | `G1.1` `slice_contig_512` (`256x512 f32`) | `21.58 µs` | `21.35 µs` | `23.23 µs` | `20.39 µs` | `22.32 µs` | `0.99×` / `1.0×` | `0.0e+00` ✅ | [g1_1_contiguous.blood](./benchmarks/blood/g1_1_contiguous.blood) |
 | `G1.1` `bcast_contig_512` (`512x512 f32`) | `33.63 µs` | `42.05 µs` | `42.77 µs` | `38.76 µs` | `32.69 µs` | `1.25×` / `1.0×` | `0.0e+00` ✅ | [g1_1_contiguous.blood](./benchmarks/blood/g1_1_contiguous.blood) |
+| `G1.2` `add_contig_262k` (`512x512 f32`) | `117.41 µs` | `80.40 µs` | `74.69 µs` | `90.72 µs` | `75.03 µs` | `0.68×` / `0.6×` | `0.0e+00` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `add_bias_512` (`512x512 + 512 f32`) | `89.47 µs` | `52.37 µs` | `57.28 µs` | `73.19 µs` | `37.12 µs` | `0.59×` / `0.4×` | `0.0e+00` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `exp_262k` (`512x512 f32`) | `1.621 ms` | `747.90 µs` | `689.58 µs` | `355.33 µs` | `91.11 µs` | `0.46×` / `0.1×` | `5.8e-08` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `sum_axis0_512` (`512x512 -> 512 f32`) | `27.85 µs` | `33.71 µs` | `27.95 µs` | `66.84 µs` | `25.22 µs` | `1.21×` / `0.9×` | `7.3e-05` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `relu_262k` (`512x512 f32`) | `48.62 µs` | `52.27 µs` | `54.45 µs` | `83.01 µs` | `41.84 µs` | `1.08×` / `0.9×` | `0.0e+00` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `softmax_512` (`512x512 f32`) | `1.836 ms` | `1.632 ms` | `1.635 ms` | `635.71 µs` | `330.42 µs` | `0.89×` / `0.2×` | `3.9e-09` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `matmul_64` (`64x64 f32`) | `13.99 µs` | `53.43 µs` | `40.66 µs` | `12.96 µs` | `12.11 µs` | `3.82×` / `0.9×` | `6.1e-08` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `matmul_256` (`256x256 f32`) | `1.060 ms` | `3.618 ms` | `3.274 ms` | `602.31 µs` | `526.60 µs` | `3.41×` / `0.5×` | `6.4e-08` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
+| `G1.2` `matmul_512` (`512x512 f32`) | `8.731 ms` | `33.548 ms` | `26.672 ms` | `4.086 ms` | `4.187 ms` | `3.84×` / `0.5×` | `1.0e-07` ✅ | [g1_2_ops.blood](./benchmarks/blood/g1_2_ops.blood) |
 
 > **Ratios (`vs C / PT`):** `rival_time / blood_time` (`> 1×` = Blood faster, `< 1×` = rival faster).
 
 ## Run Log
 
-- `2026-12-26 08:31 UTC` · `G0.2/arena_step_50` (`50x256 f32`, memory/arena, 1T): Blood `19.90 µs`, C `35.77 µs`, Rust `19.61 µs`, NumPy `225.29 µs`, PyTorch `414.25 µs` (diff `1.3e-13`)
 - `2026-12-26 08:31 UTC` · `G0.2/dot_f64_256` (`256 f64`, dispatch/L1, 1T): Blood `0.32 µs`, C `0.54 µs`, Rust `0.29 µs`, NumPy `0.62 µs`, PyTorch `1.28 µs` (diff `5.7e-14`)
 - `2026-12-26 08:31 UTC` · `G0.2/poly_gradcheck_250` (`250 f64`, compute/L1, 1T): Blood `2.30 µs`, C `1.87 µs`, Rust `2.12 µs`, NumPy `14.20 µs`, PyTorch `29.35 µs` (diff `0.0e+00`)
 - `2026-12-26 08:39 UTC` · `G0.2/arena_step_50` (`50x256 f32`, memory/arena, 1T): Blood `29.43 µs`, C `44.11 µs`, Rust `31.91 µs`, NumPy `232.58 µs`, PyTorch `425.25 µs` (diff `1.3e-13`)
@@ -30,3 +38,12 @@
 - `2026-12-27 06:43 UTC` · `G1.1/transpose_contig_512` (`512x512 f32`, memory/strided, 1T): Blood `476.94 µs`, C `491.39 µs`, Rust `404.65 µs`, NumPy `452.92 µs`, PyTorch `249.39 µs` (diff `0.0e+00`)
 - `2026-12-27 06:43 UTC` · `G1.1/slice_contig_512` (`256x512 f32`, memory/unit-stride, 1T): Blood `21.58 µs`, C `21.35 µs`, Rust `23.23 µs`, NumPy `20.39 µs`, PyTorch `22.32 µs` (diff `0.0e+00`)
 - `2026-12-27 06:43 UTC` · `G1.1/bcast_contig_512` (`512x512 f32`, memory/splat, 1T): Blood `33.63 µs`, C `42.05 µs`, Rust `42.77 µs`, NumPy `38.76 µs`, PyTorch `32.69 µs` (diff `0.0e+00`)
+- `2026-12-27 12:48 UTC` · `G1.2/add_contig_262k` (`512x512 f32`, memory/elemwise, 1T): Blood `117.41 µs`, C `80.40 µs`, Rust `74.69 µs`, NumPy `90.72 µs`, PyTorch `75.03 µs` (diff `0.0e+00`)
+- `2026-12-27 12:48 UTC` · `G1.2/add_bias_512` (`512x512 + 512 f32`, memory/broadcast, 1T): Blood `89.47 µs`, C `52.37 µs`, Rust `57.28 µs`, NumPy `73.19 µs`, PyTorch `37.12 µs` (diff `0.0e+00`)
+- `2026-12-27 12:48 UTC` · `G1.2/exp_262k` (`512x512 f32`, compute/transcendental, 1T): Blood `1.621 ms`, C `747.90 µs`, Rust `689.58 µs`, NumPy `355.33 µs`, PyTorch `91.11 µs` (diff `5.8e-08`)
+- `2026-12-27 12:48 UTC` · `G1.2/sum_axis0_512` (`512x512 -> 512 f32`, memory/reduce-col, 1T): Blood `27.85 µs`, C `33.71 µs`, Rust `27.95 µs`, NumPy `66.84 µs`, PyTorch `25.22 µs` (diff `7.3e-05`)
+- `2026-12-27 12:48 UTC` · `G1.2/relu_262k` (`512x512 f32`, memory/activation, 1T): Blood `48.62 µs`, C `52.27 µs`, Rust `54.45 µs`, NumPy `83.01 µs`, PyTorch `41.84 µs` (diff `0.0e+00`)
+- `2026-12-27 12:48 UTC` · `G1.2/softmax_512` (`512x512 f32`, compute/softmax, 1T): Blood `1.836 ms`, C `1.632 ms`, Rust `1.635 ms`, NumPy `635.71 µs`, PyTorch `330.42 µs` (diff `3.9e-09`)
+- `2026-12-27 12:48 UTC` · `G1.2/matmul_64` (`64x64 f32`, compute/gemm-L1, 1T): Blood `13.99 µs`, C `53.43 µs`, Rust `40.66 µs`, NumPy `12.96 µs`, PyTorch `12.11 µs` (diff `6.1e-08`)
+- `2026-12-27 12:48 UTC` · `G1.2/matmul_256` (`256x256 f32`, compute/gemm-L2, 1T): Blood `1.060 ms`, C `3.618 ms`, Rust `3.274 ms`, NumPy `602.31 µs`, PyTorch `526.60 µs` (diff `6.4e-08`)
+- `2026-12-27 12:48 UTC` · `G1.2/matmul_512` (`512x512 f32`, compute/gemm-L3, 1T): Blood `8.731 ms`, C `33.548 ms`, Rust `26.672 ms`, NumPy `4.086 ms`, PyTorch `4.187 ms` (diff `1.0e-07`)
