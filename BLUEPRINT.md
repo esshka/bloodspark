@@ -57,6 +57,9 @@ flowchart LR
   S1_2_5 -.-> U1_2_5["Upgrade: BLIS B-panel packing + 6x16 FMA micro-kernel (close 2.1x gap to PT MKL 4.19ms)"]
   G1_2 --> S1_2_6["S1.2.6: [Test] Seam + Regression (T1-T4 2-layer MLP forward, 0-alloc, PyTorch parity)"]
   A1 --> G1_3["G1.3: [Test] NumPy Parity & pkg/verify Stress Suite (T1-T4)"]
+  G1_3 --> S1_3_1["S1.3.1: [Test] PyTorch/NumPy Differential Golden Parity Suite (f32 + f64, N-D views + ops)"]
+  G1_3 --> S1_3_2["S1.3.2: [Test] pkg/verify Stress & Adversarial Edge-Case Suite (250-trial laws + 100-step 0-alloc)"]
+  G1_3 --> S1_3_3["S1.3.3: [Test] Arc 1 Closing Regression & Lock (check + lint + test --release)"]
 
   %% ===== ARC 2: Arena Reverse-Mode Autograd, nn, optim & io =====
   A2["Arc 2: Arena Autograd, nn, optim & io (v0.1)"]
@@ -88,9 +91,7 @@ flowchart LR
   UPR -.-> UPR4["PR: Optimize std.f32.exp scalar polynomial (currently 1.62ms vs glibc expf 0.75ms)"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2 locked;
-  class A1 active;
-  class G1_3 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3 locked;
   class A2,G2_0,G2_1,G2_2,G2_3 pending;
   class A3,G3_1,G3_2,G3_3 pending;
   class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4 parked;
