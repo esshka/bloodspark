@@ -164,6 +164,192 @@ pub fn tensor_get_f64(
     data[idx]
 }
 
+// ---------------------------------------------------------------------------
+// S1.1.4: Zero-Copy Tensor Views + Contiguous Materialization / Reshape
+//
+// Zero-copy views do NOT even accept `StoragePool`: the type signature itself
+// proves zero storage reads, zero mutations, and zero heap allocations.
+// ---------------------------------------------------------------------------
+
+pub fn tensor_transpose(
+    t: Tensor,
+    d0: u64,
+    d1: u64,
+) -> Tensor fails { bloodspark.layout.AxisOutOfBounds } {
+    let layout = bloodspark.layout.layout_transpose(t.layout, d0, d1)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_slice(
+    t: Tensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+    step: u64,
+) -> Tensor fails { bloodspark.layout.AxisOutOfBounds, bloodspark.layout.SliceOutOfBounds } {
+    let layout = bloodspark.layout.layout_slice(t.layout, axis, start, len, step)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_broadcast_to(
+    t: Tensor,
+    target: [u64],
+) -> Tensor fails { bloodspark.layout.RankOverflow, bloodspark.layout.BroadcastIncompatible } {
+    let layout = bloodspark.layout.layout_broadcast_to(t.layout, target)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_view(
+    t: Tensor,
+    new_dims: [u64],
+) -> Tensor fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    let layout = bloodspark.layout.layout_view(t.layout, new_dims)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_permute(
+    t: Tensor,
+    order: [u64],
+) -> Tensor fails { bloodspark.layout.InvalidPermute } {
+    let layout = bloodspark.layout.layout_permute(t.layout, order)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_unsqueeze(
+    t: Tensor,
+    axis: u64,
+) -> Tensor fails { bloodspark.layout.RankOverflow, bloodspark.layout.AxisOutOfBounds } {
+    let layout = bloodspark.layout.layout_unsqueeze(t.layout, axis)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+pub fn tensor_squeeze(
+    t: Tensor,
+    axis: u64,
+) -> Tensor fails { bloodspark.layout.AxisOutOfBounds, bloodspark.layout.CannotSqueezeNonUnitDim } {
+    let layout = bloodspark.layout.layout_squeeze(t.layout, axis)?
+    Tensor { id: t.id, dtype: t.dtype, layout }
+}
+
+// Direct zero-copy slice of a contiguous tensor respecting `layout.offset`.
+pub fn tensor_data_f32(
+    pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> [f32] fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    if !t.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: t.layout.numel }
+    }
+    let raw = bloodspark.storage.pool_slice_f32(pool, t.id)?
+    raw[t.layout.offset..t.layout.offset + t.layout.numel]
+}
+
+pub fn tensor_data_f64(
+    pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> [f64] fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    if !t.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: t.layout.numel }
+    }
+    let raw = bloodspark.storage.pool_slice_f64(pool, t.id)?
+    raw[t.layout.offset..t.layout.offset + t.layout.numel]
+}
+
+priv fn make_packed_layout_from_shape(rank: u64, shape: [u64; 8], numel: u64) -> bloodspark.layout.Layout {
+    let strides: [u64; 8] = [0; 8]
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    bloodspark.layout.Layout {
+        rank,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+// Pack a non-contiguous tensor into tight row-major storage in `pool`.
+// Matches PyTorch semantics: if already contiguous (even with offset > 0), returns
+// a zero-copy handle sharing the exact same StorageId without touching the slab.
+pub fn tensor_contiguous(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    if t.layout.contiguous {
+        let same_layout = bloodspark.layout.Layout {
+            rank: t.layout.rank,
+            offset: t.layout.offset,
+            numel: t.layout.numel,
+            shape: t.layout.shape,
+            strides: t.layout.strides,
+            contiguous: true,
+        }
+        return Tensor { id: t.id, dtype: t.dtype, layout: same_layout }
+    }
+    let new_id = match t.dtype {
+        .F32 => bloodspark.storage.pool_materialize_strided_f32(mut pool, t.id, t.layout)?,
+        .F64 => bloodspark.storage.pool_materialize_strided_f64(mut pool, t.id, t.layout)?,
+    }
+    let new_layout = make_packed_layout_from_shape(t.layout.rank, t.layout.shape, t.layout.numel)
+    Tensor { id: new_id, dtype: t.dtype, layout: new_layout }
+}
+
+// Forgiving reshape (PyTorch `x.reshape(new_dims)`):
+//   - Validates `new_dims` BEFORE allocating so failed reshapes waste 0 slab bytes.
+//   - Zero-copy `view` when `t` is already contiguous (preserving `offset`).
+//   - Materializes via `tensor_contiguous` then reinterprets when non-contiguous.
+pub fn tensor_reshape(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+    new_dims: [u64],
+) -> Tensor fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let packed_target = bloodspark.layout.layout_contiguous(new_dims)?
+    if packed_target.numel != t.layout.numel {
+        fail bloodspark.layout.ShapeMismatch {
+            expected_numel: t.layout.numel,
+            got_numel: packed_target.numel,
+        }
+    }
+    if t.layout.contiguous {
+        let view_layout = bloodspark.layout.Layout {
+            rank: packed_target.rank,
+            offset: t.layout.offset,
+            numel: packed_target.numel,
+            shape: packed_target.shape,
+            strides: packed_target.strides,
+            contiguous: true,
+        }
+        return Tensor { id: t.id, dtype: t.dtype, layout: view_layout }
+    }
+    let contig = tensor_contiguous(mut pool, t)?
+    Tensor { id: contig.id, dtype: contig.dtype, layout: packed_target }
+}
+
 // Deterministic seeded Random layer for reproducible tests
 priv layer TestSeededRandom(seed: u64): std.sys.Random {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
@@ -247,4 +433,173 @@ test "S1.1.3: tensor_randn is bit-identical per seed and matches N(0, 1) mean/va
     assert var > 0.85 && var < 1.15
 
     let _ = dbg("randn_4096: seed42_bit_exact=true mean=$mean var=$var f64_sample0=${sd[0]}")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_views_and_contig_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    base: Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f32 fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let acc: f32 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let t = tensor_transpose(base, 0, 2)?
+        let sl = tensor_slice(t, 1, 1, 2, 1)?
+        let r = tensor_reshape(mut pool, sl, [4, 4])?
+        let raw = tensor_data_f32(pool, r)?
+        acc += raw[0] + raw[15]
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
+test "S1.1.4: PyTorch golden oracle for chained views, contiguous (f32/f64), broadcast, and offset-preserving reshape" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 512, 256)
+
+    // 1. Chained 4-op f32 view: arange(24).reshape(2,3,4).transpose(0,2)[:,1:3,:].permute(2,0,1)
+    let init24: [f32; 24] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+        8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
+    ]
+    let x = tensor_from_slice_f32(mut pool, [2, 3, 4], init24)?
+    let v0 = tensor_transpose(x, 0, 2)?
+    let v1 = tensor_slice(v0, 1, 1, 2, 1)?
+    let v = tensor_permute(v1, [2, 0, 1])?
+    assert v.id == x.id
+    assert !v.layout.contiguous
+    assert v.layout.shape[0] == 2 && v.layout.shape[1] == 4 && v.layout.shape[2] == 2
+
+    let c = tensor_contiguous(mut pool, v)?
+    assert c.id != v.id
+    assert c.layout.contiguous && c.layout.offset == 0
+    let c_data = tensor_data_f32(pool, c)?
+    let expected_chained: [f32; 16] = [
+        4.0, 8.0, 5.0, 9.0, 6.0, 10.0, 7.0, 11.0,
+        16.0, 20.0, 17.0, 21.0, 18.0, 22.0, 19.0, 23.0,
+    ]
+    let i: u64 = 0
+    while i < 16 {
+        assert c_data[i] == expected_chained[i]
+        i += 1
+    }
+
+    let r = tensor_reshape(mut pool, v, [4, 4])?
+    assert r.id != v.id
+    assert r.layout.shape[0] == 4 && r.layout.shape[1] == 4
+    let r_data = tensor_data_f32(pool, r)?
+    let j: u64 = 0
+    while j < 16 {
+        assert r_data[j] == expected_chained[j]
+        j += 1
+    }
+
+    // 2. f64 broadcast with stride-0 on BOTH outer (axis 0) and inner (axis 2) dims
+    let b_base = tensor_from_slice_f64(mut pool, [3, 1], [1.5, -2.25, 3.75])?
+    let b = tensor_broadcast_to(b_base, [2, 3, 4])?
+    assert b.id == b_base.id
+    let bc = tensor_contiguous(mut pool, b)?
+    let bc_data = tensor_data_f64(pool, bc)?
+    let expected_bcast: [f64; 24] = [
+        1.5, 1.5, 1.5, 1.5, -2.25, -2.25, -2.25, -2.25, 3.75, 3.75, 3.75, 3.75,
+        1.5, 1.5, 1.5, 1.5, -2.25, -2.25, -2.25, -2.25, 3.75, 3.75, 3.75, 3.75,
+    ]
+    let k: u64 = 0
+    while k < 24 {
+        assert bc_data[k] == expected_bcast[k]
+        k += 1
+    }
+
+    // 3. Contiguous slice with offset > 0: contiguous() AND reshape() are BOTH zero-copy!
+    let x12 = tensor_from_slice_f32(
+        mut pool,
+        [3, 4],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
+    )?
+    let s = tensor_slice(x12, 0, 1, 2, 1)?
+    assert s.layout.contiguous && s.layout.offset == 4
+    let sc = tensor_contiguous(mut pool, s)?
+    let sr = tensor_reshape(mut pool, s, [4, 2])?
+    assert sc.id == x12.id && sc.layout.offset == 4
+    assert sr.id == x12.id && sr.layout.offset == 4
+    let sr_data = tensor_data_f32(pool, sr)?
+    assert sr_data.len() == 8 && sr_data[0] == 4.0 && sr_data[7] == 11.0
+
+    // 4. Unit-stride inner-dim non-contiguous slice (step=2 on rows -> strides=[8, 1])
+    let row_skip = tensor_slice(x12, 0, 0, 2, 2)?
+    assert !row_skip.layout.contiguous && row_skip.layout.strides[1] == 1
+    let row_skip_c = tensor_contiguous(mut pool, row_skip)?
+    let rs_data = tensor_data_f32(pool, row_skip_c)?
+    assert rs_data[0] == 0.0 && rs_data[3] == 3.0 && rs_data[4] == 8.0 && rs_data[7] == 11.0
+
+    let _ = dbg("s1_1_4_oracle: chained_16=exact bcast_f64_24=exact offset_zero_copy=true unit_inner_fastpath=exact")
+}
+
+test "S1.1.4: zero-alloc views + warmed contiguous/reshape loop, unsqueeze/squeeze, and typed fails" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 512, 64)
+    let init24: [f32; 24] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+        8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
+    ]
+    let base = tensor_from_slice_f32(mut pool, [2, 3, 4], init24)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up 1 step so slab backing Vec is populated
+    let _ = zero_alloc_views_and_contig_loop(mut pool, base, mark, 1)?
+
+    // 25 steps under @budget(max_heap_allocs: 0)
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_views_and_contig_loop(mut pool, base, mark, 25)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert total == 25.0 * (4.0 + 23.0)
+
+    // unsqueeze -> squeeze -> view roundtrip (all zero-copy)
+    let u = tensor_unsqueeze(base, 1)?
+    assert u.id == base.id && u.layout.rank == 4 && u.layout.shape[1] == 1
+    let sq = tensor_squeeze(u, 1)?
+    assert sq.id == base.id && sq.layout.rank == 3
+    let vw = tensor_view(sq, [6, 4])?
+    assert vw.id == base.id && vw.layout.shape[0] == 6 && vw.layout.shape[1] == 4
+
+    // Failed reshape on non-contiguous tensor must NOT waste any slab bytes
+    let t = tensor_transpose(base, 0, 2)?
+    let before_bad = bloodspark.storage.pool_mark(pool)
+    let bad_reshape: bool = try {
+        let _ = tensor_reshape(mut pool, t, [5, 5])?
+        false
+    } catch {
+        bloodspark.layout.ShapeMismatch { .. } => true
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    let after_bad = bloodspark.storage.pool_mark(pool)
+    assert bad_reshape == true
+    assert before_bad == after_bad
+
+    // tensor_data_f32 rejects non-contiguous tensor cleanly
+    let bad_data: bool = try {
+        let _ = tensor_data_f32(pool, t)?
+        false
+    } catch {
+        bloodspark.layout.NonContiguousView { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_data == true
+
+    let _ = dbg("s1_1_4_budget: 25_steps_total=$total heap_allocs=$allocs_delta bad_reshape_zero_waste=true non_contig_caught=$bad_data")
 }
