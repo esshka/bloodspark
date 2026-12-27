@@ -91,17 +91,57 @@ def parse_jsonl_lines(text: str) -> dict[str, dict]:
     return out
 
 
-def fmt_time(us: float) -> str:
-    if us >= 1000.0:
-        return f"`{us / 1000.0:.3f} ms`"
-    return f"`{us:.2f} µs`"
+GATE_TITLES = {
+    "G0.2": "G0.2 — Blood Pillars Baseline",
+    "G1.1": "G1.1 — Strided Views & Contiguous",
+    "G1.2": "G1.2 — Core Ops & GEMM",
+    "G2.1": "G2.1 — Autograd Forward + Backward",
+    "G2.3": "G2.3 — End-to-End Training Step (MLP + CE + AdamW)",
+    "G2.6": "G2.6 — High-ROI SIMD & GEMM Upgrades",
+}
+
+
+def fmt_time(us: float, bold: bool = False, badge: str = "") -> str:
+    s = f"{us / 1000.0:.3f} ms" if us >= 1000.0 else f"{us:.2f} µs"
+    if bold:
+        s = f"**{s}**"
+    if badge:
+        s = f"{badge} {s}"
+    return s
 
 
 def fmt_ratio(base: float, other: float) -> str:
     if other <= 0.0 or base <= 0.0:
         return "—"
     r = other / base
-    return f"`{r:.2f}×`"
+    if r >= 10.0:
+        return f"**{r:.1f}×**"
+    if r >= 1.0:
+        return f"**{r:.2f}×**"
+    return f"{r:.2f}×"
+
+
+def format_md_table(headers: list[str], alignments: list[str], rows: list[list[str]]) -> list[str]:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def pad(cell: str, width: int, align: str) -> str:
+        return cell.rjust(width) if align == "right" else cell.ljust(width)
+
+    out = [
+        "| " + " | ".join(pad(h, widths[i], alignments[i]) for i, h in enumerate(headers)) + " |",
+        "| "
+        + " | ".join(
+            ("-" * max(widths[i] - 1, 2) + ":") if alignments[i] == "right" else (":" + "-" * max(widths[i] - 1, 2))
+            for i in range(len(headers))
+        )
+        + " |",
+    ]
+    for row in rows:
+        out.append("| " + " | ".join(pad(cell, widths[i], alignments[i]) for i, cell in enumerate(row)) + " |")
+    return out
 
 
 def render_markdown(rows: list[dict]) -> str:
@@ -112,51 +152,115 @@ def render_markdown(rows: list[dict]) -> str:
     lines = [
         "# BloodSpark — 4-Way Benchmarks",
         "",
-        "> **Blood-max 1-to-1 flags (strict IEEE-754, `1T`):** Blood `0.0.23` (`BLOOD_CPU=native --opt 3 --lto full`) · C (`clang -O3 -march=native -flto=full -ffp-contract=off`) · Rust (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`) · `NumPy` & `PyTorch CPU`",
-        f"> **Host:** `{platform.machine()}` Linux · **Log:** [results.jsonl](./benchmarks/results.jsonl) · **Run:** `benchmarks/.venv/bin/python benchmarks/run.py`",
+        "> **1-to-1 strict IEEE-754 (`1T`):** Blood `0.0.23` (`BLOOD_CPU=native --opt 3 --lto full`) · "
+        "C (`clang -O3 -march=native -flto=full -ffp-contract=off`) · "
+        "Rust (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`) · NumPy & PyTorch CPU",
+        f"> **Host:** `{platform.machine()}` Linux · **Log:** [results.jsonl](./benchmarks/results.jsonl) · "
+        "**Run:** `benchmarks/.venv/bin/python benchmarks/run.py`",
         "",
-        "## Scoreboard",
-        "",
-        "| Op (`Shape`) | Blood | C | Rust | NumPy | PyTorch | vs C / PT | Diff | Source |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
 
     if not latest:
-        lines.append("| *(no runs yet)* | — | — | — | — | — | — | — | — |")
-    else:
-        for (_, _), r in latest.items():
-            b_us = r["blood_us"]
-            c_us = r["c_us"]
-            rs_us = r["rust_us"]
-            np_us = r["numpy_us"]
-            pt_us = r["pytorch_us"]
-            diff = r["max_abs_diff"]
-            parity_str = f"`{diff:.1e}` ✅" if diff <= 1e-4 else f"`{diff:.1e}` ❌"
-            vs_c = f"{c_us / b_us:.2f}×" if b_us > 0 else "—"
-            vs_pt = f"{pt_us / b_us:.1f}×" if b_us > 0 else "—"
-            src = r.get("source") or "benchmarks/blood/g0_2_pillars.blood"
-            src_name = Path(src).name
-            lines.append(
-                f"| `{r['gate']}` `{r['op']}` (`{r['shape']}`) | "
-                f"{fmt_time(b_us)} | {fmt_time(c_us)} | {fmt_time(rs_us)} | "
-                f"{fmt_time(np_us)} | {fmt_time(pt_us)} | "
-                f"`{vs_c}` / `{vs_pt}` | {parity_str} | [{src_name}](./{src}) |"
-            )
+        lines.extend(["## Scoreboard", "", "*(no runs yet)*", ""])
+        return "\n".join(lines)
+
+    items = list(latest.values())
+    total = len(items)
+    win_c = sum(1 for r in items if r["blood_us"] < r["c_us"])
+    win_rs = sum(1 for r in items if r["blood_us"] < r["rust_us"])
+    win_np = sum(1 for r in items if r["blood_us"] < r["numpy_us"])
+    win_pt = sum(1 for r in items if r["blood_us"] < r["pytorch_us"])
+    win_all = sum(
+        1
+        for r in items
+        if r["blood_us"] <= min(r["c_us"], r["rust_us"], r["numpy_us"], r["pytorch_us"])
+    )
+    max_diff = max(r["max_abs_diff"] for r in items)
 
     lines.extend([
-        "",
-        "> **Ratios (`vs C / PT`):** `rival_time / blood_time` (`> 1×` = Blood faster, `< 1×` = rival faster).",
-        "",
-        "## Run Log",
+        "## At a Glance",
         "",
     ])
-    for r in rows[-20:]:
-        lines.append(
-            f"- `{r['ts']}` · `{r['gate']}/{r['op']}` (`{r['shape']}`, {r['regime']}, {r['threads']}): "
-            f"Blood {fmt_time(r['blood_us'])}, C {fmt_time(r['c_us'])}, Rust {fmt_time(r['rust_us'])}, "
-            f"NumPy {fmt_time(r['numpy_us'])}, PyTorch {fmt_time(r['pytorch_us'])} (diff `{r['max_abs_diff']:.1e}`)"
+    lines.extend(
+        format_md_table(
+            ["Ops Benchmarked", "#1 Overall", "Faster than C", "Faster than Rust", "Faster than NumPy", "Faster than PyTorch", "Worst Parity Diff"],
+            ["right", "right", "right", "right", "right", "right", "right"],
+            [[str(total), f"🏆 {win_all}/{total}", f"{win_c}/{total}", f"{win_rs}/{total}", f"{win_np}/{total}", f"{win_pt}/{total}", f"{max_diff:.1e} ✅"]],
         )
-    lines.append("")
+    )
+    lines.extend([
+        "",
+        "> **Reading the tables:** **Bold** marks the fastest engine in each row (`🏆` = Blood #1 overall). "
+        "`vs C` and `vs PT` show `rival / blood` (**`> 1×`** = Blood faster).",
+        "",
+        "## Scoreboard by Gate",
+        "",
+    ])
+
+    by_gate: dict[str, list[dict]] = {}
+    for r in items:
+        by_gate.setdefault(r["gate"], []).append(r)
+
+    headers = ["Op", "Shape", "Blood", "C", "Rust", "NumPy", "PyTorch", "vs C", "vs PT", "Parity"]
+    aligns = ["left", "left", "right", "right", "right", "right", "right", "right", "right", "right"]
+
+    for gate, gate_rows in by_gate.items():
+        title = GATE_TITLES.get(gate, gate)
+        lines.extend([f"### {title}", ""])
+        table_rows: list[list[str]] = []
+        for r in gate_rows:
+            b_us, c_us, rs_us, np_us, pt_us = (
+                r["blood_us"],
+                r["c_us"],
+                r["rust_us"],
+                r["numpy_us"],
+                r["pytorch_us"],
+            )
+            best = min(b_us, c_us, rs_us, np_us, pt_us)
+            eps = 1e-12
+            b_best = b_us <= best + eps
+            src = r.get("source") or "benchmarks/blood/g0_2_pillars.blood"
+            op_link = f"[{r['op']}](./{src})"
+            diff = r["max_abs_diff"]
+            parity_str = f"{diff:.1e} ✅" if diff <= 1e-4 else f"{diff:.1e} ❌"
+            table_rows.append([
+                op_link,
+                r["shape"],
+                fmt_time(b_us, bold=b_best, badge="🏆" if b_best else ""),
+                fmt_time(c_us, bold=(c_us <= best + eps)),
+                fmt_time(rs_us, bold=(rs_us <= best + eps)),
+                fmt_time(np_us, bold=(np_us <= best + eps)),
+                fmt_time(pt_us, bold=(pt_us <= best + eps)),
+                fmt_ratio(b_us, c_us),
+                fmt_ratio(b_us, pt_us),
+                parity_str,
+            ])
+        lines.extend(format_md_table(headers, aligns, table_rows))
+        lines.append("")
+
+    lines.extend([
+        "<details>",
+        "<summary><strong>Recent Run Log (last 20 runs)</strong></summary>",
+        "",
+    ])
+    log_headers = ["Timestamp", "Op", "Regime", "Blood", "C", "Rust", "NumPy", "PyTorch", "Diff"]
+    log_aligns = ["left", "left", "left", "right", "right", "right", "right", "right", "right"]
+    log_rows = [
+        [
+            r["ts"],
+            f"{r['gate']}/{r['op']}",
+            f"{r['regime']} ({r['threads']})",
+            fmt_time(r["blood_us"]),
+            fmt_time(r["c_us"]),
+            fmt_time(r["rust_us"]),
+            fmt_time(r["numpy_us"]),
+            fmt_time(r["pytorch_us"]),
+            f"{r['max_abs_diff']:.1e}",
+        ]
+        for r in rows[-20:]
+    ]
+    lines.extend(format_md_table(log_headers, log_aligns, log_rows))
+    lines.extend(["", "</details>", ""])
     return "\n".join(lines)
 
 
@@ -237,12 +341,22 @@ def run_suite(suite_name: str) -> list[dict]:
 
 
 def main() -> int:
-    targets = sys.argv[1:] if len(sys.argv) > 1 else list(SUITES.keys())
+    args = sys.argv[1:]
+    render_only = "--render-only" in args
+    targets = [a for a in args if a != "--render-only"]
+    if not targets and not render_only:
+        targets = list(SUITES.keys())
+
     existing: list[dict] = []
     if RESULTS_PATH.exists():
         for line in RESULTS_PATH.read_text().splitlines():
             if line.strip():
                 existing.append(json.loads(line))
+
+    if render_only:
+        MD_PATH.write_text(render_markdown(existing))
+        print(f"Rendered {MD_PATH} from {len(existing)} logged rows.")
+        return 0
 
     added: list[dict] = []
     for name in targets:

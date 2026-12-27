@@ -50,13 +50,16 @@ flowchart LR
   A1 --> G1_2["G1.2: CPU Backend & Core Ops"]
   G1_2 --> S1_2_1["S1.2.1: Binary elemwise + N-D broadcast + [Bench]"]
   S1_2_1 -.-> U1_2_1["Upgrade: 4x unrolled / split-slab SIMD add/bias"]
+  S1_2_1 -.-> UPR1["Blood PR: std.slice.split_at_mut"]
   G1_2 --> S1_2_2["S1.2.2: Unary & scalar ops + [Bench]"]
   S1_2_2 -.-> U1_2_2["Upgrade: 8-wide AVX2 f32x8 polynomial exp"]
+  S1_2_2 -.-> UPR3["Blood PR: f32x8<->i32x8 in-reg bitcast & ldexp"]
+  S1_2_2 -.-> UPR4["Blood PR: Optimize std.f32.exp scalar poly"]
   G1_2 --> S1_2_3["S1.2.3: Reductions (sum/mean/max) + [Bench]"]
   S1_2_3 -.-> U1_2_3["Upgrade: SIMD sum_axis0 tuning"]
   G1_2 --> S1_2_4["S1.2.4: Activations & stable softmax + [Bench]"]
   S1_2_4 -.-> U1_2_4["Upgrade: SIMD softmax & relu unroll"]
-  U1_2_2 -.-> U1_2_4
+  U1_2_2 --> U1_2_4
   G1_2 --> S1_2_5["S1.2.5: 2D + batched N-D GEMM (SIMD) + [Bench]"]
   S1_2_5 -.-> U1_2_5["Upgrade: BLIS B-panel packing + 6x16 FMA"]
   G1_2 --> S1_2_6["S1.2.6: [Test] 2-layer MLP forward parity (T1-T4)"]
@@ -65,13 +68,15 @@ flowchart LR
   G1_3 --> S1_3_1["S1.3.1: [Test] PT/NP differential golden suite"]
   G1_3 --> S1_3_2["S1.3.2: [Test] pkg/verify 250-trial & 0-alloc stress"]
   G1_3 --> S1_3_3["S1.3.3: [Test] Arc 1 closing regression & lock"]
+  G1_3 --> MS1["MS1: Arc 1 Milestone + Sweep"]
 
-  %% ===== Arc 2: Arena Autograd, nn, optim & io =====
-  A2["Arc 2: Arena Autograd, nn, optim & io (v0.1)"]
+  %% ===== Arc 2: Arena Autograd, nn, optim, io & Hardening =====
+  A2["Arc 2: Arena Autograd, nn, optim & Hardening (v0.1)"]
   A2 --> G2_0["G2.0: [Learn] Reverse-Mode Autograd Primer"]
 
   A2 --> G2_1["G2.1: Arena Wengert Tape & VJPs + [Bench]"]
   G2_1 --> S2_1_1["S2.1.1: Wengert Tape, GradStore & elemwise VJPs"]
+  S2_1_1 -.-> UPR5["Blood PR: Two-phase mut borrows for nested calls"]
   G2_1 --> S2_1_2["S2.1.2: Reduction, activation & softmax VJPs"]
   S2_1_2 -.-> U2_1_2["Upgrade: Fused 1-pass SIMD softmax/log_softmax VJP"]
   G2_1 --> S2_1_3["S2.1.3: Batched MatMul & zero-copy view VJPs"]
@@ -80,6 +85,8 @@ flowchart LR
 
   A2 --> G2_2["G2.2: [Test] f64 Finite-Diff Grad-Checker (T3)"]
   G2_2 --> S2_2_1["S2.2.1: Reusable f64 central finite-diff harness"]
+  S2_2_1 -.-> UPR6["Blood PR: Effect-polymorphic fn params"]
+  S2_2_1 -.-> UPR7["Blood PR: Named fails-row aliases"]
   G2_2 --> S2_2_2["S2.2.2: [Test] Exhaustive 29-op pkg/verify grad-checks"]
 
   A2 --> G2_3["G2.3: nn, Losses & SGD/AdamW (needs Rng) + [Bench]"]
@@ -89,66 +96,57 @@ flowchart LR
   S2_3_2 -.-> U2_3_2["Upgrade: Fused Linear GEMM + bias epilogue"]
   G2_3 --> S2_3_3["S2.3.3: In-place SIMD SGD & AdamW + [Bench]"]
   S2_3_3 -.-> U2_3_3["Upgrade: 2x-unrolled AdamW + wd==0 fast-path"]
+  S2_3_3 -.-> UPR8["Blood PR: std.f64.powi & generic float/SIMD traits"]
   G2_3 --> S2_3_4["S2.3.4: [Test] 0-alloc 30-step MLP train seam (T1-T4)"]
 
   A2 --> G2_4["G2.4: Checkpoint io (needs Fs) & Arc 2 Regression"]
   G2_4 --> S2_4_1["S2.4.1: Binary BSPK v1 + SHA-256 + atomic Fs"]
   S2_4_1 -.-> U2_4_1["Upgrade: Bulk byte-slice memcpy & Fs.mmap_ro"]
+  S2_4_1 -.-> UPR9["Blood PR: errdefer / wildcard fail rethrow"]
   G2_4 --> S2_4_2["S2.4.2: [Test] Train->Save->Load->Resume bit-exact"]
+  G2_4 --> MS2["MS2: Arc 2 Milestone + Sweep"]
 
-  %% ===== Arc 2.5: Pre-Launch Hardening & High-ROI Perf Sprint (Path A) =====
-  A2_5["Arc 2.5: Pre-Launch Hardening & Perf Sprint (Path A)"]
-  A2_5 --> G2_5["G2.5: Correctness Traps, Symmetry & Public UX"]
-  G2_5 --> S2_5_1["S2.5.1: Leaf dedup, SeededRandom, validated/no-bias Linear & eval"]
-  G2_5 --> S2_5_2["S2.5.2: var_permute, var_slice, argmax_axis, 1D matmul & N-D CE"]
-  S2_5_2 -.-> U2_5_2["Upgrade: AVX2 8-wide index-tracking SIMD argmax (C>=1024)"]
+  A2 --> G2_5["G2.5: Correctness Traps, Symmetry & Public UX"]
+  G2_5 --> S2_5_1["S2.5.1: Leaf dedup, SeededRandom & no-bias/eval Linear"]
+  G2_5 --> S2_5_2["S2.5.2: var_permute, var_slice, argmax, 1D matmul & CE"]
+  S2_5_2 -.-> U2_5_2["Upgrade: AVX2 8-wide index-tracking argmax (C>=1024)"]
   G2_5 --> S2_5_3["S2.5.3: Flat lib.blood surface & multi-param AdamW/Sgd"]
-  G2_5 --> S2_5_4["S2.5.4: [Test] G2.5 weight-tied seq + flat-API seam (T1-T4)"]
+  S2_5_3 -.-> UPR10["Blood PR: pub use re-exports & type aliases"]
+  G2_5 --> S2_5_4["S2.5.4: [Test] G2.5 weight-tied seq + flat-API seam"]
 
-  A2_5 --> G2_6["G2.6: [Bench] Top-3 High-ROI Performance Upgrades"]
-  G2_6 --> S2_6_1["S2.6.1: [Bench] Pure-Blood AVX2 f32x8 exp + fast softmax/silu"]
-  G2_6 --> S2_6_2["S2.6.2: [Bench] 4x unrolled elemwise/bias-add + fused gather-NLL CE"]
-  G2_6 --> S2_6_3["S2.6.3: [Bench] Zero-copy transposed GEMM (nt/tn) + BLIS B-packing"]
-  G2_6 --> S2_6_4["S2.6.4: [Test] G2.6 parity & full 4-way scoreboard refresh"]
+  A2 --> G2_6["G2.6: [Bench] Top-3 High-ROI Performance Upgrades"]
+  G2_6 --> S2_6_1["S2.6.1: [Bench] AVX2 f32x8 exp + fast softmax/silu"]
+  G2_6 --> S2_6_2["S2.6.2: [Bench] 4x unrolled elemwise/bias + fused CE"]
+  G2_6 --> S2_6_3["S2.6.3: [Bench] Zero-copy GEMM (nt/tn) + BLIS B-pack"]
+  G2_6 --> S2_6_4["S2.6.4: [Test] G2.6 parity & scoreboard refresh"]
+  G2_6 --> MS3["MS3: Pre-Launch Perf Milestone + Sweep"]
 
   %% ===== Arc 3: End-to-End Proofs, Benchmarks & v0.1 Ship =====
   A3["Arc 3: End-to-End Proofs & v0.1 Ship"]
   A3 --> G3_1["G3.1: Pure-Blood Regression & MNIST Proofs"]
   A3 --> G3_2["G3.2: [Bench] Suite vs NumPy, PyTorch, candle"]
   A3 --> G3_3["G3.3: [Deploy] v0.1 Release (README, MIT, public)"]
+  G3_3 --> MS4["MS4: v0.1 Release Milestone + Sweep"]
   G3_3 -.-> N1["Next?: Conv2d & CIFAR-10 CNN"]
   G3_3 -.-> N2["Next?: Small Transformer (LayerNorm + Attention)"]
   G3_3 -.-> N3["Next?: Multi-thread CPU & GPU backend"]
   G3_3 -.-> N4["Next?: f16/bf16 & int8 quantization"]
   G3_3 -.-> N5["Next?: Lazy graph fusion & safetensors/GGUF"]
 
-  %% ===== Upstream Upgrade: Blood PRs (anomalyco/blood) =====
-  UPR["Upgrade: Blood PRs (anomalyco/blood)"]
-  UPR -.-> UPR1["UPR1: std.slice.split_at_mut (disjoint slab borrows)"]
-  UPR -.-> UPR2
-  UPR -.-> UPR3["UPR3: std.simd f32x8<->i32x8 in-reg bitcast & ldexp"]
-  UPR -.-> UPR4["UPR4: Optimize std.f32.exp scalar polynomial"]
-  UPR -.-> UPR5["UPR5: Two-phase mut borrows for nested calls"]
-  UPR -.-> UPR6["UPR6: Effect-polymorphic higher-order fn params"]
-  UPR -.-> UPR7["UPR7: Named fails-row aliases"]
-  UPR -.-> UPR8["UPR8: std.f64.powi & generic float/SIMD traits"]
-  UPR -.-> UPR9["UPR9: errdefer / wildcard fail rethrow"]
-  UPR -.-> UPR10["UPR10: pub use re-exports & unconstrained type aliases"]
-
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,A2,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4 locked;
-  class A2_5,G2_6,S2_6_1 active;
-  class S2_6_2,S2_6_3,S2_6_4,A3,G3_1,G3_2,G3_3 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4 locked;
+  class A2,G2_6,S2_6_1,U1_2_2,U1_2_4 active;
+  class S2_6_2,S2_6_3,S2_6_4,MS3,A3,G3_1,G3_2,G3_3,MS4 pending;
   class U1_1_4 blocked;
-  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
+  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_3,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
 ```
 
 ## Parked Upgrades & Benchmark Targets
 
 | Node | Status | Target / Context | Scheduled / Blocker |
 | :--- | :--- | :--- | :--- |
-| `U1_2_2` | `scheduled -> S2.6.1` | 8-wide AVX2 `f32x8` polynomial `exp` (via SROA stack `[u8; 32]` bitcast) — beat PyTorch SLEEF `91.1 µs` | `G2.6 / S2.6.1` |
-| `U1_2_4` | `scheduled -> S2.6.1` | SIMD `softmax` / `log_softmax` / `silu` + `relu` unroll — beat PyTorch `330 µs` / `41.8 µs` | `G2.6 / S2.6.1` |
+| `U1_2_2` | `active` | 8-wide AVX2 `f32x8` polynomial `exp` (via SROA stack `[u8; 32]` bitcast) — beat PyTorch SLEEF `91.1 µs` | `G2.6 / S2.6.1` |
+| `U1_2_4` | `active` | SIMD `softmax` / `log_softmax` / `silu` + `relu` unroll — beat PyTorch `330 µs` / `41.8 µs` | `G2.6 / S2.6.1` |
 | `U1_2_1` | `scheduled -> S2.6.2` | `4×` register-unrolled SIMD `add` & `add_bias` — beat Rust `74.7 µs` / PyTorch `37.1 µs` | `G2.6 / S2.6.2` |
 | `U2_3_1` | `scheduled -> S2.6.2` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab alloc) & 1-pass `mse_loss` | `G2.6 / S2.6.2` |
 | `U1_2_5` | `scheduled -> S2.6.3` | BLIS B-panel packing + `6×16` FMA micro-kernel — close `2.1×` gap to PyTorch MKL `4.19 ms` | `G2.6 / S2.6.3` |
@@ -162,3 +160,18 @@ flowchart LR
 | `U2_3_3` | `parked` | `2×`-unrolled `AdamW` kernel + `weight_decay == 0.0` fast-path — beat NumPy `228 µs` on `B64 H128` | — |
 | `U2_4_1` | `parked` | Bulk byte-slice memcpy & `Fs.mmap_ro` zero-copy `BSPK` checkpoint reader | — |
 | `U2_5_2` | `parked` | AVX2 8-wide index-tracking SIMD `argmax_axis` for large-vocab (`C >= 1024`) logits | — |
+
+## Upstream Blood PRs (`anomalyco/blood`)
+
+| Node | Discovered In | Proposal |
+| :--- | :--- | :--- |
+| `UPR1` | `S1.2.1` | `std.slice.split_at_mut` for disjoint `StoragePool` slab borrows |
+| `UPR2` | `S1.1.4` | `Vec.resize_uninit` / `extend_zeroed` (unblocks `U1_1_4`) |
+| `UPR3` | `S1.2.2` | `std.simd` `f32x8 <-> i32x8` in-register bitcast & `ldexp` |
+| `UPR4` | `S1.2.2` | Optimize `std.f32.exp` scalar polynomial |
+| `UPR5` | `S2.1.1` | Two-phase `mut` borrows for nested call arguments |
+| `UPR6` | `S2.2.1` | Effect-polymorphic higher-order `fn` parameters |
+| `UPR7` | `S2.2.1` | Named `fails`-row aliases |
+| `UPR8` | `S2.3.3` | `std.f64.powi` & generic float/SIMD traits |
+| `UPR9` | `S2.4.1` | `errdefer` / wildcard `fail` rethrow for 1-line Arena rollback |
+| `UPR10` | `S2.5.3` | `pub use` namespace re-exports & unconstrained `type Foo = Bar` aliases |
