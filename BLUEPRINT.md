@@ -37,8 +37,9 @@ flowchart LR
   A1 --> G1_1["G1.1: Unified N-D Strided Tensor & Storage Seam (f32 + f64, zero-copy views)"]
   G1_1 --> S1_1_1["S1.1.1: Layout core (contiguous shape, strides, flat_index)"]
   G1_1 --> S1_1_2["S1.1.2: Layout zero-copy views (transpose, slice, broadcast_to, view)"]
-  G1_1 --> S1_1_3["S1.1.3: StoragePool seam (f32/f64 via needs) + Tensor constructors"]
+  G1_1 --> S1_1_3["S1.1.3: Flat-slab StoragePool (f32/f64) + Tensor constructors"]
   G1_1 --> S1_1_4["S1.1.4: Tensor views + contiguous()/reshape() materialization"]
+  S1_1_4 -.-> U1_1_4["Upgrade: Direct-slab tensor_randn (zero temp Vec via pool_alloc_uninit)"]
   G1_1 --> S1_1_5["S1.1.5: [Test] Seam + Regression (T1-T4 NumPy parity + pkg/verify)"]
   A1 --> G1_2["G1.2: CPU Backend & Core Ops (elemwise, reductions, activations, tiled matmul)"]
   A1 --> G1_3["G1.3: [Test] NumPy Parity & pkg/verify Stress Suite (T1-T4)"]
@@ -66,10 +67,10 @@ flowchart LR
   A4 -.-> G4_5["G4.5: [?] Graph, Compiler & Ecosystem (Lazy graph/fusion, static refinement shapes, DataLoader, safetensors/GGUF/ONNX)"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,G1_0,S1_1_1,S1_1_2 locked;
-  class A1,G1_1,S1_1_3 active;
-  class S1_1_4,S1_1_5,G1_2,G1_3 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,G1_0,S1_1_1,S1_1_2,S1_1_3 locked;
+  class A1,G1_1,S1_1_4 active;
+  class S1_1_5,G1_2,G1_3 pending;
   class A2,G2_0,G2_1,G2_2,G2_3 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
+  class U1_1_4,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
 ```
