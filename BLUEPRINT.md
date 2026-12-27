@@ -41,6 +41,7 @@ flowchart LR
   G1_1 --> S1_1_4["S1.1.4: Tensor views + contiguous()/reshape() materialization"]
   S1_1_4 -.-> U1_1_4["Upgrade: Direct-slab tensor_randn (zero temp Vec via pool_alloc_uninit)"]
   S1_1_4 -.-> U1_1_4b["Upgrade: 2D cache-blocked tiled transpose fast-path in contiguous() (beat PT 249us)"]
+  S1_1_4 -.-> U1_1_4c["Upgrade: SIMD/memcpy bulk copy & splat in contiguous() (beat NP 20.4us / PT 32.7us)"]
   G1_1 --> S1_1_4b["S1.1.4b: [Bench] 4-way contiguous() (512x512 transpose/slice/bcast + pool reset)"]
   G1_1 --> S1_1_5["S1.1.5: [Test] Seam + Regression (T1-T4 NumPy parity + pkg/verify)"]
   A1 --> G1_2["G1.2: CPU Backend & Core Ops (elemwise, reductions, activations, tiled matmul)"]
@@ -74,5 +75,5 @@ flowchart LR
   class G1_2,G1_3 pending;
   class A2,G2_0,G2_1,G2_2,G2_3 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class U1_1_4,U1_1_4b,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
+  class U1_1_4,U1_1_4b,U1_1_4c,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5 parked;
 ```
