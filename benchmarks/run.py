@@ -49,6 +49,14 @@ SUITES = {
         "rust_src": BENCH_DIR / "rust/g1_2_ops.rs",
         "py_src": BENCH_DIR / "python/g1_2_ops.py",
     },
+    "g2_1": {
+        "gate": "G2.1",
+        "blood_entry": "bloodspark_bench.g2_1.main",
+        "blood_src": "benchmarks/blood/g2_1_autograd.blood",
+        "c_src": BENCH_DIR / "c/g2_1_autograd.c",
+        "rust_src": BENCH_DIR / "rust/g2_1_autograd.rs",
+        "py_src": BENCH_DIR / "python/g2_1_autograd.py",
+    },
 }
 
 
