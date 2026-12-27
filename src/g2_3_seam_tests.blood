@@ -1,0 +1,809 @@
+namespace bloodspark.g2_3_seam_tests
+
+// ---------------------------------------------------------------------------
+// S2.3.4: Gate 2.3 Seam + Regression Suite (T1-T4)
+//
+// Wires ALL Gate 2.3 neural-network training modules end-to-end with zero mocks:
+//   - `bloodspark.nn` (Linear layer, Kaiming Uniform init via `needs Random`, bind/forward)
+//   - `bloodspark.losses` (MSE loss, integer-target Cross-Entropy)
+//   - `bloodspark.optim` (in-place SIMD SGD with momentum/wd + decoupled AdamW)
+//   - `bloodspark.autograd` + `bloodspark.autograd.reduce_act` (SiLU, Tape, GradStore)
+//   - `bloodspark.storage` (O(1) `StoragePool` arena mark/reset)
+//
+// Tests:
+//   - T1: Zero-alloc 30-step full 2-layer MLP training loop (f32 & f64) under
+//         `@budget(max_heap_allocs: 0)` verifying strict loss decrease.
+//   - T2: PyTorch golden oracle for 3 consecutive steps of 2-layer MLP +
+//         CrossEntropy + AdamW (`f64` tol `1e-12`, `f32` tol `1e-5`).
+//   - T3: Nonlinear XOR classification convergence with seeded `needs Random`
+//         `linear_init_f32` (`2 -> 8 -> 2`) + SiLU + CrossEntropy + AdamW.
+//   - T4: End-to-end `SGD(momentum=0.9, weight_decay=0.01)` + MSE linear
+//         regression seam recovering `y = 2*x0 - 3*x1 + 0.5`.
+// ---------------------------------------------------------------------------
+
+priv layer TestSeededRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct TrainProgressF32 {
+    first_loss: f32
+    last_loss: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct TrainProgressF64 {
+    first_loss: f64
+    last_loss: f64
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn mlp_ce_adamw_step_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    x_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    mut sw1: bloodspark.optim.AdamWParamState,
+    mut sb1: bloodspark.optim.AdamWParamState,
+    mut sw2: bloodspark.optim.AdamWParamState,
+    mut sb2: bloodspark.optim.AdamWParamState,
+    cfg: bloodspark.optim.AdamWConfig,
+) -> f32 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let x = bloodspark.autograd.tape_const(mut tape, x_t)
+    let lv1 = bloodspark.nn.linear_bind(mut tape, l1)
+    let lv2 = bloodspark.nn.linear_bind(mut tape, l2)
+
+    let z1 = bloodspark.nn.linear_forward(mut pool, mut tape, lv1, x)?
+    let h1 = bloodspark.autograd.reduce_act.var_silu(mut pool, mut tape, z1)?
+    let logits = bloodspark.nn.linear_forward(mut pool, mut tape, lv2, h1)?
+    let loss = bloodspark.losses.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let loss_slice = bloodspark.tensor.tensor_data_f32(pool, loss.tensor)?
+    let loss_val = loss_slice[0]
+
+    let gw1 = bloodspark.autograd.grad_of(grads, lv1.w)?
+    let gb1 = bloodspark.autograd.grad_of(grads, lv1.b)?
+    let gw2 = bloodspark.autograd.grad_of(grads, lv2.w)?
+    let gb2 = bloodspark.autograd.grad_of(grads, lv2.b)?
+
+    bloodspark.optim.adamw_step_param(mut pool, l1.weight, gw1, mut sw1, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l1.bias, gb1, mut sb1, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l2.weight, gw2, mut sw2, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l2.bias, gb2, mut sb2, cfg)?
+
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    loss_val
+}
+
+priv fn mlp_ce_adamw_step_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    x_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    mut sw1: bloodspark.optim.AdamWParamState,
+    mut sb1: bloodspark.optim.AdamWParamState,
+    mut sw2: bloodspark.optim.AdamWParamState,
+    mut sb2: bloodspark.optim.AdamWParamState,
+    cfg: bloodspark.optim.AdamWConfig,
+) -> f64 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let x = bloodspark.autograd.tape_const(mut tape, x_t)
+    let lv1 = bloodspark.nn.linear_bind(mut tape, l1)
+    let lv2 = bloodspark.nn.linear_bind(mut tape, l2)
+
+    let z1 = bloodspark.nn.linear_forward(mut pool, mut tape, lv1, x)?
+    let h1 = bloodspark.autograd.reduce_act.var_silu(mut pool, mut tape, z1)?
+    let logits = bloodspark.nn.linear_forward(mut pool, mut tape, lv2, h1)?
+    let loss = bloodspark.losses.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let loss_slice = bloodspark.tensor.tensor_data_f64(pool, loss.tensor)?
+    let loss_val = loss_slice[0]
+
+    let gw1 = bloodspark.autograd.grad_of(grads, lv1.w)?
+    let gb1 = bloodspark.autograd.grad_of(grads, lv1.b)?
+    let gw2 = bloodspark.autograd.grad_of(grads, lv2.w)?
+    let gb2 = bloodspark.autograd.grad_of(grads, lv2.b)?
+
+    bloodspark.optim.adamw_step_param(mut pool, l1.weight, gw1, mut sw1, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l1.bias, gb1, mut sb1, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l2.weight, gw2, mut sw2, cfg)?
+    bloodspark.optim.adamw_step_param(mut pool, l2.bias, gb2, mut sb2, cfg)?
+
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    loss_val
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mlp_train_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    x_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    mut sw1: bloodspark.optim.AdamWParamState,
+    mut sb1: bloodspark.optim.AdamWParamState,
+    mut sw2: bloodspark.optim.AdamWParamState,
+    mut sb2: bloodspark.optim.AdamWParamState,
+    cfg: bloodspark.optim.AdamWConfig,
+    steps: u64,
+) -> TrainProgressF32 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    let first_loss: f32 = 0.0
+    let last_loss: f32 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let loss_val = mlp_ce_adamw_step_f32(
+            mut pool,
+            mut tape,
+            mut grads,
+            step_mark,
+            x_t,
+            targets,
+            l1,
+            l2,
+            mut sw1,
+            mut sb1,
+            mut sw2,
+            mut sb2,
+            cfg,
+        )?
+        if s == 0 {
+            first_loss = loss_val
+        }
+        last_loss = loss_val
+        s += 1
+    }
+    TrainProgressF32 { first_loss, last_loss }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mlp_train_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    x_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    mut sw1: bloodspark.optim.AdamWParamState,
+    mut sb1: bloodspark.optim.AdamWParamState,
+    mut sw2: bloodspark.optim.AdamWParamState,
+    mut sb2: bloodspark.optim.AdamWParamState,
+    cfg: bloodspark.optim.AdamWConfig,
+    steps: u64,
+) -> TrainProgressF64 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    let first_loss: f64 = 0.0
+    let last_loss: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let loss_val = mlp_ce_adamw_step_f64(
+            mut pool,
+            mut tape,
+            mut grads,
+            step_mark,
+            x_t,
+            targets,
+            l1,
+            l2,
+            mut sw1,
+            mut sb1,
+            mut sw2,
+            mut sb2,
+            cfg,
+        )?
+        if s == 0 {
+            first_loss = loss_val
+        }
+        last_loss = loss_val
+        s += 1
+    }
+    TrainProgressF64 { first_loss, last_loss }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1 (T1): Zero-alloc 30-step full 2-layer MLP training loop (f32 & f64)
+// ---------------------------------------------------------------------------
+
+test "S2.3.4 (T1): Zero-alloc 30-step full 2-layer MLP training loop (Linear+SiLU+CrossEntropy+AdamW, f32 & f64)" {
+    let targets: [u64; 4] = [0, 1, 0, 1]
+    let cfg = bloodspark.optim.AdamWConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+    }
+
+    // --- f32 zero-alloc training loop ---
+    let pool32 = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let tape32 = bloodspark.autograd.tape_with_capacity(128)
+    let grads32 = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let l1_32 = provide { TestSeededRandom(77) } {
+        bloodspark.nn.linear_init_f32(mut pool32, 3, 4)?
+    }
+    let l2_32 = provide { TestSeededRandom(78) } {
+        bloodspark.nn.linear_init_f32(mut pool32, 4, 2)?
+    }
+    let sw1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.weight)?
+    let sb1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.bias)?
+    let sw2_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l2_32.weight)?
+    let sb2_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l2_32.bias)?
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [4, 3],
+        [
+            1.0, -0.5, 0.25,
+            -0.75, 1.25, 0.5,
+            0.2, 0.4, -1.1,
+            -0.3, -0.8, 0.9,
+        ],
+    )?
+    let mark32 = bloodspark.storage.pool_mark(pool32)
+
+    // Warm up once before entering the strict zero-alloc budget region.
+    let _warm32 = mlp_ce_adamw_step_f32(
+        mut pool32,
+        mut tape32,
+        mut grads32,
+        mark32,
+        x32,
+        targets,
+        l1_32,
+        l2_32,
+        mut sw1_32,
+        mut sb1_32,
+        mut sw2_32,
+        mut sb2_32,
+        cfg,
+    )?
+    let prog32 = zero_alloc_mlp_train_f32(
+        mut pool32,
+        mut tape32,
+        mut grads32,
+        mark32,
+        x32,
+        targets,
+        l1_32,
+        l2_32,
+        mut sw1_32,
+        mut sb1_32,
+        mut sw2_32,
+        mut sb2_32,
+        cfg,
+        30,
+    )?
+    assert prog32.last_loss < prog32.first_loss
+
+    // --- f64 zero-alloc training loop ---
+    let pool64 = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let tape64 = bloodspark.autograd.tape_with_capacity(128)
+    let grads64 = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let l1_64 = provide { TestSeededRandom(77) } {
+        bloodspark.nn.linear_init_f64(mut pool64, 3, 4)?
+    }
+    let l2_64 = provide { TestSeededRandom(78) } {
+        bloodspark.nn.linear_init_f64(mut pool64, 4, 2)?
+    }
+    let sw1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.weight)?
+    let sb1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.bias)?
+    let sw2_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l2_64.weight)?
+    let sb2_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l2_64.bias)?
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [4, 3],
+        [
+            1.0, -0.5, 0.25,
+            -0.75, 1.25, 0.5,
+            0.2, 0.4, -1.1,
+            -0.3, -0.8, 0.9,
+        ],
+    )?
+    let mark64 = bloodspark.storage.pool_mark(pool64)
+
+    let _warm64 = mlp_ce_adamw_step_f64(
+        mut pool64,
+        mut tape64,
+        mut grads64,
+        mark64,
+        x64,
+        targets,
+        l1_64,
+        l2_64,
+        mut sw1_64,
+        mut sb1_64,
+        mut sw2_64,
+        mut sb2_64,
+        cfg,
+    )?
+    let prog64 = zero_alloc_mlp_train_f64(
+        mut pool64,
+        mut tape64,
+        mut grads64,
+        mark64,
+        x64,
+        targets,
+        l1_64,
+        l2_64,
+        mut sw1_64,
+        mut sb1_64,
+        mut sw2_64,
+        mut sb2_64,
+        cfg,
+        30,
+    )?
+    assert prog64.last_loss < prog64.first_loss
+}
+
+// ---------------------------------------------------------------------------
+// Test 2 (T2): PyTorch golden oracle for 3-step 2-layer MLP + CE + AdamW
+// ---------------------------------------------------------------------------
+
+test "S2.3.4 (T2): PyTorch golden oracle for 3-step 2-layer MLP + CrossEntropy + AdamW (f64 + f32)" {
+    let targets: [u64; 4] = [0, 1, 0, 1]
+    let cfg = bloodspark.optim.AdamWConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+    }
+
+    let exp_losses: [f64; 3] = [
+        0.58258351063224,
+        0.5129749757424,
+        0.44440199882556,
+    ]
+    let exp_w1: [f64; 12] = [
+        0.54763400190082, -0.34948089933289, 0.74620678420947, -0.64939051787511,
+        -0.15104953566897, 0.56570315433875, 0.04789804610043, 0.24926052179405,
+        0.35042759064851, 0.24945749626854, -0.54644150248195, 0.34981012665557,
+    ]
+    let exp_b2: [f64; 2] = [
+        0.04669236503195,
+        0.05315770995555,
+    ]
+
+    // --- f64 golden parity (tol = 1e-12) ---
+    let pool64 = bloodspark.storage.pool_with_capacity(512, 8192, 8192)
+    let tape64 = bloodspark.autograd.tape_with_capacity(128)
+    let grads64 = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [4, 3],
+        [
+            1.0, -0.5, 0.25,
+            -0.75, 1.25, 0.5,
+            0.2, 0.4, -1.1,
+            -0.3, -0.8, 0.9,
+        ],
+    )?
+    let w1_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [3, 4],
+        [
+            0.4, -0.2, 0.6, -0.5,
+            -0.3, 0.7, -0.1, 0.4,
+            0.5, 0.1, -0.4, 0.2,
+        ],
+    )?
+    let b1_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [4],
+        [0.1, -0.2, 0.05, 0.3],
+    )?
+    let w2_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [4, 2],
+        [
+            0.5, -0.4,
+            -0.2, 0.6,
+            0.3, 0.2,
+            -0.7, 0.1,
+        ],
+    )?
+    let b2_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool64,
+        [2],
+        [-0.1, 0.2],
+    )?
+    let l1_64 = bloodspark.nn.linear_from_tensors(w1_64, b1_64)
+    let l2_64 = bloodspark.nn.linear_from_tensors(w2_64, b2_64)
+    let sw1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.weight)?
+    let sb1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.bias)?
+    let sw2_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l2_64.weight)?
+    let sb2_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l2_64.bias)?
+    let mark64 = bloodspark.storage.pool_mark(pool64)
+
+    let s64: u64 = 0
+    while s64 < 3 {
+        let loss64 = mlp_ce_adamw_step_f64(
+            mut pool64,
+            mut tape64,
+            mut grads64,
+            mark64,
+            x64,
+            targets,
+            l1_64,
+            l2_64,
+            mut sw1_64,
+            mut sb1_64,
+            mut sw2_64,
+            mut sb2_64,
+            cfg,
+        )?
+        assert abs_diff_f64(loss64, exp_losses[s64]) < 1e-12
+        s64 += 1
+    }
+
+    let got_w1_64 = bloodspark.tensor.tensor_data_f64(pool64, l1_64.weight)?
+    let i64: u64 = 0
+    while i64 < 12 {
+        assert abs_diff_f64(got_w1_64[i64], exp_w1[i64]) < 1e-12
+        i64 += 1
+    }
+    let got_b2_64 = bloodspark.tensor.tensor_data_f64(pool64, l2_64.bias)?
+    let j64: u64 = 0
+    while j64 < 2 {
+        assert abs_diff_f64(got_b2_64[j64], exp_b2[j64]) < 1e-12
+        j64 += 1
+    }
+
+    // --- f32 golden parity (tol = 1e-5) ---
+    let pool32 = bloodspark.storage.pool_with_capacity(512, 8192, 8192)
+    let tape32 = bloodspark.autograd.tape_with_capacity(128)
+    let grads32 = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [4, 3],
+        [
+            1.0, -0.5, 0.25,
+            -0.75, 1.25, 0.5,
+            0.2, 0.4, -1.1,
+            -0.3, -0.8, 0.9,
+        ],
+    )?
+    let w1_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [3, 4],
+        [
+            0.4, -0.2, 0.6, -0.5,
+            -0.3, 0.7, -0.1, 0.4,
+            0.5, 0.1, -0.4, 0.2,
+        ],
+    )?
+    let b1_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [4],
+        [0.1, -0.2, 0.05, 0.3],
+    )?
+    let w2_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [4, 2],
+        [
+            0.5, -0.4,
+            -0.2, 0.6,
+            0.3, 0.2,
+            -0.7, 0.1,
+        ],
+    )?
+    let b2_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool32,
+        [2],
+        [-0.1, 0.2],
+    )?
+    let l1_32 = bloodspark.nn.linear_from_tensors(w1_32, b1_32)
+    let l2_32 = bloodspark.nn.linear_from_tensors(w2_32, b2_32)
+    let sw1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.weight)?
+    let sb1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.bias)?
+    let sw2_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l2_32.weight)?
+    let sb2_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l2_32.bias)?
+    let mark32 = bloodspark.storage.pool_mark(pool32)
+
+    let s32: u64 = 0
+    while s32 < 3 {
+        let loss32 = mlp_ce_adamw_step_f32(
+            mut pool32,
+            mut tape32,
+            mut grads32,
+            mark32,
+            x32,
+            targets,
+            l1_32,
+            l2_32,
+            mut sw1_32,
+            mut sb1_32,
+            mut sw2_32,
+            mut sb2_32,
+            cfg,
+        )?
+        assert abs_diff_f32(loss32, exp_losses[s32].to_f32()) < 1e-5
+        s32 += 1
+    }
+
+    let got_w1_32 = bloodspark.tensor.tensor_data_f32(pool32, l1_32.weight)?
+    let i32: u64 = 0
+    while i32 < 12 {
+        assert abs_diff_f32(got_w1_32[i32], exp_w1[i32].to_f32()) < 1e-5
+        i32 += 1
+    }
+    let got_b2_32 = bloodspark.tensor.tensor_data_f32(pool32, l2_32.bias)?
+    let j32: u64 = 0
+    while j32 < 2 {
+        assert abs_diff_f32(got_b2_32[j32], exp_b2[j32].to_f32()) < 1e-5
+        j32 += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 (T3): Nonlinear XOR classification convergence (seeded Random + AdamW)
+// ---------------------------------------------------------------------------
+
+test "S2.3.4 (T3): Pure-Blood 2-layer MLP converges on nonlinear XOR classification (seeded needs Random + AdamW)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let l1 = provide { TestSeededRandom(1234) } {
+        bloodspark.nn.linear_init_f32(mut pool, 2, 8)?
+    }
+    let l2 = provide { TestSeededRandom(1234) } {
+        bloodspark.nn.linear_init_f32(mut pool, 8, 2)?
+    }
+    let sw1 = bloodspark.optim.adamw_param_state_new(mut pool, l1.weight)?
+    let sb1 = bloodspark.optim.adamw_param_state_new(mut pool, l1.bias)?
+    let sw2 = bloodspark.optim.adamw_param_state_new(mut pool, l2.weight)?
+    let sb2 = bloodspark.optim.adamw_param_state_new(mut pool, l2.bias)?
+
+    let x_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 2],
+        [
+            -1.0, -1.0,
+            -1.0, 1.0,
+            1.0, -1.0,
+            1.0, 1.0,
+        ],
+    )?
+    let targets: [u64; 4] = [0, 1, 1, 0]
+    let cfg = bloodspark.optim.AdamWConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+    }
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    let final_loss: f32 = 1.0
+    let step: u64 = 0
+    while step < 150 {
+        final_loss = mlp_ce_adamw_step_f32(
+            mut pool,
+            mut tape,
+            mut grads,
+            step_mark,
+            x_t,
+            targets,
+            l1,
+            l2,
+            mut sw1,
+            mut sb1,
+            mut sw2,
+            mut sb2,
+            cfg,
+        )?
+        step += 1
+    }
+    assert final_loss < 0.10
+
+    // Evaluate final trained logits and assert 4/4 exact argmax accuracy.
+    bloodspark.autograd.tape_reset(mut tape)
+    let x_eval = bloodspark.autograd.tape_const(mut tape, x_t)
+    let lv1_eval = bloodspark.nn.linear_bind(mut tape, l1)
+    let lv2_eval = bloodspark.nn.linear_bind(mut tape, l2)
+    let z1_eval = bloodspark.nn.linear_forward(mut pool, mut tape, lv1_eval, x_eval)?
+    let h1_eval = bloodspark.autograd.reduce_act.var_silu(mut pool, mut tape, z1_eval)?
+    let logits_eval = bloodspark.nn.linear_forward(mut pool, mut tape, lv2_eval, h1_eval)?
+    let logits_c = bloodspark.tensor.tensor_contiguous(mut pool, logits_eval.tensor)?
+    let logits_data = bloodspark.tensor.tensor_data_f32(pool, logits_c)?
+
+    let correct: u64 = 0
+    let sample: u64 = 0
+    while sample < 4 {
+        let c0 = logits_data[sample * 2]
+        let c1 = logits_data[sample * 2 + 1]
+        let pred_cls: u64 = if c1 > c0 { 1 } else { 0 }
+        assert pred_cls == targets[sample]
+        if pred_cls == targets[sample] {
+            correct += 1
+        }
+        sample += 1
+    }
+    assert correct == 4
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 (T4): End-to-end SGD(momentum=0.9, wd=0.01) + MSE regression seam
+// ---------------------------------------------------------------------------
+
+test "S2.3.4 (T4): End-to-end SGD(momentum=0.9, wd=0.01) + MSE regression convergence seam" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 4096, 16384)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+
+    // Orthogonal design matrix X [8, 2] and exact targets y = 2*x0 - 3*x1 + 0.5
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [8, 2],
+        [
+            -3.0, -3.0,
+            -3.0, 3.0,
+            3.0, -3.0,
+            3.0, 3.0,
+            -1.0, 0.0,
+            1.0, 0.0,
+            0.0, -1.0,
+            0.0, 1.0,
+        ],
+    )?
+    let y_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [8, 1],
+        [
+            3.5,
+            -14.5,
+            15.5,
+            -2.5,
+            -1.5,
+            2.5,
+            3.5,
+            -2.5,
+        ],
+    )?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1], [0.5, -0.5])?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1], [0.0])?
+    let layer = bloodspark.nn.linear_from_tensors(w_t, b_t)
+
+    let sw = bloodspark.optim.sgd_param_state_new(mut pool, layer.weight)?
+    let sb = bloodspark.optim.sgd_param_state_new(mut pool, layer.bias)?
+    let cfg = bloodspark.optim.SgdConfig {
+        lr: 0.06,
+        momentum: 0.9,
+        weight_decay: 0.01,
+    }
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    let step: u64 = 0
+    while step < 100 {
+        bloodspark.autograd.tape_reset(mut tape)
+        let x = bloodspark.autograd.tape_const(mut tape, x_t)
+        let y = bloodspark.autograd.tape_const(mut tape, y_t)
+        let lv = bloodspark.nn.linear_bind(mut tape, layer)
+        let pred = bloodspark.nn.linear_forward(mut pool, mut tape, lv, x)?
+        let loss = bloodspark.losses.mse_loss(mut pool, mut tape, pred, y)?
+        bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+        let gw = bloodspark.autograd.grad_of(grads, lv.w)?
+        let gb = bloodspark.autograd.grad_of(grads, lv.b)?
+        bloodspark.optim.sgd_step_param(mut pool, layer.weight, gw, mut sw, cfg)?
+        bloodspark.optim.sgd_step_param(mut pool, layer.bias, gb, mut sb, cfg)?
+
+        bloodspark.storage.pool_reset(mut pool, step_mark)
+        step += 1
+    }
+
+    // Evaluate final MSE after 100 SGD steps.
+    bloodspark.autograd.tape_reset(mut tape)
+    let x_eval = bloodspark.autograd.tape_const(mut tape, x_t)
+    let y_eval = bloodspark.autograd.tape_const(mut tape, y_t)
+    let lv_eval = bloodspark.nn.linear_bind(mut tape, layer)
+    let pred_eval = bloodspark.nn.linear_forward(mut pool, mut tape, lv_eval, x_eval)?
+    let final_loss = bloodspark.losses.mse_loss(mut pool, mut tape, pred_eval, y_eval)?
+    let final_mse_slice = bloodspark.tensor.tensor_data_f64(pool, final_loss.tensor)?
+    assert final_mse_slice[0] < 1e-4
+
+    let w_data = bloodspark.tensor.tensor_data_f64(pool, layer.weight)?
+    let b_data = bloodspark.tensor.tensor_data_f64(pool, layer.bias)?
+    assert abs_diff_f64(w_data[0], 2.0) < 0.05
+    assert abs_diff_f64(w_data[1], -3.0) < 0.05
+    assert abs_diff_f64(b_data[0], 0.5) < 0.05
+}

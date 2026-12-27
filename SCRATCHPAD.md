@@ -149,3 +149,16 @@
     - `U2_1_3`: Zero-copy transposed GEMM in `vjp_matmul` + BLIS packing (beat NumPy `53.28 µs` / PyTorch MKL `178.05 µs`).
     - `UPR5` (`anomalyco/blood`): Two-phase `mut` borrows for nested call arguments (allows `var_relu(mut pool, mut tape, var_add(mut pool, mut tape, a, b)?)` without `live_view` errors).
     - `UPR6` (`anomalyco/blood`): Effect-polymorphic higher-order `fn` parameters (allows generic `gradcheck(f)` over arbitrary user `fails` rows instead of op-enum dispatch).
+
+## Gate 2.1 & 2.2 Locked + Gate 2.3 Build & 4-Way Benchmark (Dec 27, 2026)
+- **`G2.1` & `G2.2` LOCKED** and graduated to KG hub `[[AI-CS/dev/BloodSpark]]` (`71d401a`).
+- **`G2.3` (`S2.3.1`–`S2.3.4`) Built, Critic-Audited & Benchmarked (awaiting user lock):**
+  - `S2.3.1` (`src/losses.blood`): `mse_loss`, `cross_entropy_loss` (soft targets, strict shape match), `cross_entropy_indices` (0-heap-alloc slab one-hot, empty-batch guard). PyTorch `f64`/`f32` golden parity + shift-invariance `pkg/verify`.
+  - `S2.3.2` (`src/nn.blood`): `Linear`, `LinearVars`, direct-to-slab Kaiming Uniform `linear_init_{f32,f64}` via `needs { std.sys.Random }`, `linear_from_tensors`, `linear_bind`, `linear_forward`.
+  - `S2.3.3` (`src/optim.blood`): Zero-alloc in-place SIMD (`f32x8`/`f64x4`) `SGD` (momentum + weight decay) & `AdamW` (decoupled weight decay, `pow_u64` bias correction, hoisted `inv_sqrt_bc2`). Exact 3-step PyTorch `f64`/`f32` golden parity + 20-step `@budget(max_heap_allocs: 0)`.
+  - `S2.3.4` (`src/g2_3_seam_tests.blood`): `T1–T4` seam — 30-step `@budget(max_heap_allocs: 0)` full 2-layer MLP training loop (`f32` + `f64`), 3-step PyTorch golden MLP+CE+AdamW parity, 150-step nonlinear XOR `4/4` (100%) convergence in pure Blood, and 100-step SGD+MSE regression convergence.
+  - **`G23Critic` Audit Caught & Fixed:** `cross_entropy_loss` silent wrong-axis broadcast on mismatched shapes, `cross_entropy_indices` empty-batch mutation before fail, and `sgd_step_param`/`adamw_step_param` shape (not just `numel`) validation.
+  - **4-Way Full Training Step Benchmark (`benchmarks/run.py g2_3`, `1T`, `max_diff <= 2.74e-10` ✅):**
+    - `mlp_train_b32_h64` (`32x64->64->16`): **BloodSpark `84.24 µs` — #1 FASTEST OVERALL!** (**`3.43×` faster than PyTorch `288.86 µs`**, **`1.48×` faster than C `125.06 µs`**, **`1.27×` faster than Rust `106.71 µs`**, **beats NumPy `86.29 µs` (`1.02×`)**).
+    - `mlp_train_b64_h128` (`64x128->128->32`): **BloodSpark `391.60 µs`** (**beats PyTorch `404.98 µs` (`1.03×`)**, **`1.46×` faster than C `572.37 µs`**, **`1.44×` faster than Rust `563.10 µs`**; NumPy `228.72 µs`).
+  - **Parked `Upgrade` & `Upgrade: Blood PRs` logged:** `U2_3_1` (fused gather-NLL CE & MSE), `U2_3_2` (fused Linear GEMM+bias & strict `linear_from_tensors`), `U2_3_3` (multi-param 2x-unrolled AdamW + `wd==0` fast-path), `UPR7` (named `fails`-row aliases), `UPR8` (`std.f64.powi` + generic float/SIMD traits).

@@ -75,6 +75,13 @@ flowchart LR
   G2_2 --> S2_2_1["S2.2.1: Reusable f64 Central Finite-Diff Grad-Checker + All-28-VJP pkg/verify Suite"]
   G2_2 --> S2_2_2["S2.2.2: [Test] G2.2 Closing Seam, Mutant-VJP Catch & Regression (T1-T4)"]
   A2 --> G2_3["G2.3: Minimal nn, Losses & Optimizers (Linear, MSE/CE, SGD/AdamW, needs Rng) + [Bench]"]
+  G2_3 --> S2_3_1["S2.3.1: Losses (mse_loss, cross_entropy_loss, cross_entropy_indices)"]
+  S2_3_1 -.-> U2_3_1["Upgrade: Fused gather-NLL cross_entropy_indices & fused mse_loss (avoid O(B*C) one-hot slab)"]
+  G2_3 --> S2_3_2["S2.3.2: nn.Linear + Kaiming Uniform Init (needs Random) & LinearVars"]
+  S2_3_2 -.-> U2_3_2["Upgrade: Fused Linear GEMM+bias epilogue & strict linear_from_tensors shape validation"]
+  G2_3 --> S2_3_3["S2.3.3: Optimizers (in-place SIMD SGD + AdamW) + [Bench] 4-way Train Step"]
+  S2_3_3 -.-> U2_3_3["Upgrade: Multi-param 2x-unrolled AdamW + wd==0 fast-path (beat NumPy 228us on B64 H128)"]
+  G2_3 --> S2_3_4["S2.3.4: [Test] Seam + Regression (T1-T4 0-alloc 30-step MLP train & convergence)"]
   A2 --> G2_4["G2.4: Checkpoint io (needs Fs) + Arc 2 Closing Seam & Regression (T1-T4)"]
   G2_4 -.-> M_MIRAGE["📍 Milestone: Ready for external MLPs + Post-Arc-2 Upgrade & Blood PR Triage"]
 
@@ -100,11 +107,13 @@ flowchart LR
   UPR -.-> UPR4["PR: Optimize std.f32.exp scalar polynomial (currently 1.62ms vs glibc expf 0.75ms)"]
   UPR -.-> UPR5["PR: Two-phase mut borrows for nested calls (var_relu(mut pool, mut tape, var_add(mut pool, mut tape, a, b)?))"]
   UPR -.-> UPR6["PR: Effect-polymorphic higher-order fn params (generic gradcheck(f) over arbitrary fails rows)"]
+  UPR -.-> UPR7["PR: Named fails-row aliases (type TrainError = fails { ... }) to cut 16-variant fails boilerplate"]
+  UPR -.-> UPR8["PR: std.f64.powi integer power helper & generic float/SIMD traits (avoid f32/f64 duplication)"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,G2_0,S2_1_1,S2_1_2,S2_1_3 locked;
-  class A2,G2_1,S2_1_4,G2_2,S2_2_1,S2_2_2 active;
-  class G2_3,G2_4 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,G2_0,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_1,S2_2_1,S2_2_2,G2_2 locked;
+  class A2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4 active;
+  class G2_4 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6 parked;
+  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8 parked;
 ```
