@@ -492,7 +492,247 @@ priv fn fill_batch_strides(
     bstrides
 }
 
-pub fn tensor_matmul(
+// 4x-unrolled AVX2 FMA contiguous 1D dot product (32 floats / iter).
+pub fn cpu_dot_contiguous_f32(
+    slab: [f32],
+    a_start: u64,
+    b_start: u64,
+    n: u64,
+) -> f32 {
+    let i: u64 = 0
+    let v0 = std.simd.f32x8.splat(0.0)
+    let v1 = std.simd.f32x8.splat(0.0)
+    let v2 = std.simd.f32x8.splat(0.0)
+    let v3 = std.simd.f32x8.splat(0.0)
+    while i + 32 <= n {
+        let pa = a_start + i
+        let pb = b_start + i
+        v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(slab, pa), std.simd.f32x8.load_slice(slab, pb), v0)
+        v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(slab, pa + 8), std.simd.f32x8.load_slice(slab, pb + 8), v1)
+        v2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(slab, pa + 16), std.simd.f32x8.load_slice(slab, pb + 16), v2)
+        v3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(slab, pa + 24), std.simd.f32x8.load_slice(slab, pb + 24), v3)
+        i += 32
+    }
+    let acc = std.simd.f32x8.add(std.simd.f32x8.add(v0, v1), std.simd.f32x8.add(v2, v3))
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(slab, a_start + i),
+            std.simd.f32x8.load_slice(slab, b_start + i),
+            acc,
+        )
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        total += slab[a_start + i] * slab[b_start + i]
+        i += 1
+    }
+    total
+}
+
+// 4x-unrolled AVX2 FMA contiguous 1D dot product (16 doubles / iter).
+pub fn cpu_dot_contiguous_f64(
+    slab: [f64],
+    a_start: u64,
+    b_start: u64,
+    n: u64,
+) -> f64 {
+    let i: u64 = 0
+    let v0 = std.simd.f64x4.splat(0.0)
+    let v1 = std.simd.f64x4.splat(0.0)
+    let v2 = std.simd.f64x4.splat(0.0)
+    let v3 = std.simd.f64x4.splat(0.0)
+    while i + 16 <= n {
+        let pa = a_start + i
+        let pb = b_start + i
+        v0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(slab, pa), std.simd.f64x4.load_slice(slab, pb), v0)
+        v1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(slab, pa + 4), std.simd.f64x4.load_slice(slab, pb + 4), v1)
+        v2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(slab, pa + 8), std.simd.f64x4.load_slice(slab, pb + 8), v2)
+        v3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(slab, pa + 12), std.simd.f64x4.load_slice(slab, pb + 12), v3)
+        i += 16
+    }
+    let acc = std.simd.f64x4.add(std.simd.f64x4.add(v0, v1), std.simd.f64x4.add(v2, v3))
+    while i + 4 <= n {
+        acc = std.simd.f64x4.fma(
+            std.simd.f64x4.load_slice(slab, a_start + i),
+            std.simd.f64x4.load_slice(slab, b_start + i),
+            acc,
+        )
+        i += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        total += slab[a_start + i] * slab[b_start + i]
+        i += 1
+    }
+    total
+}
+
+priv fn scalar_0d_layout() -> bloodspark.layout.Layout {
+    bloodspark.layout.Layout {
+        rank: 0,
+        offset: 0,
+        numel: 1,
+        shape: [0; 8],
+        strides: [0; 8],
+        contiguous: true,
+    }
+}
+
+priv fn unsqueeze_1d_row_view(v: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    let k = v.layout.shape[0]
+    let st = v.layout.strides[0]
+    let shape: [u64; 8] = [1, k, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [st * k, st, 0, 0, 0, 0, 0, 0]
+    bloodspark.tensor.Tensor {
+        id: v.id,
+        dtype: v.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: 2,
+            offset: v.layout.offset,
+            numel: v.layout.numel,
+            shape,
+            strides,
+            contiguous: v.layout.contiguous,
+        },
+    }
+}
+
+priv fn unsqueeze_1d_col_view(v: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    let k = v.layout.shape[0]
+    let st = v.layout.strides[0]
+    let shape: [u64; 8] = [k, 1, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [st, 1, 0, 0, 0, 0, 0, 0]
+    bloodspark.tensor.Tensor {
+        id: v.id,
+        dtype: v.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: 2,
+            offset: v.layout.offset,
+            numel: v.layout.numel,
+            shape,
+            strides,
+            contiguous: v.layout.contiguous,
+        },
+    }
+}
+
+priv fn drop_packed_axis_view(
+    t: bloodspark.tensor.Tensor,
+    drop_axis: u64,
+) -> bloodspark.tensor.Tensor {
+    let new_rank = t.layout.rank - 1
+    let shape: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < new_rank {
+        if i < drop_axis {
+            shape[i] = t.layout.shape[i]
+        } else {
+            shape[i] = t.layout.shape[i + 1]
+        }
+        i += 1
+    }
+    let packed = bloodspark.layout.layout_from_shape_arr(new_rank, shape)
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: packed.rank,
+            offset: t.layout.offset,
+            numel: packed.numel,
+            shape: packed.shape,
+            strides: packed.strides,
+            contiguous: true,
+        },
+    }
+}
+
+priv fn matmul_dot_1d(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    MatmulShapeMismatch,
+} {
+    let n = a.layout.shape[0]
+    let nb = b.layout.shape[0]
+    if n != nb {
+        fail MatmulShapeMismatch {
+            a_rank: 1,
+            b_rank: 1,
+            a_k: n,
+            b_k: nb,
+        }
+    }
+    match a.dtype {
+        .F32 => {
+            let a_span = bloodspark.storage.pool_resolve_f32(pool, a.id)?
+            let b_span = bloodspark.storage.pool_resolve_f32(pool, b.id)?
+            let val: f32 = if n == 0 {
+                0.0
+            } else if a.layout.contiguous && b.layout.contiguous {
+                cpu_dot_contiguous_f32(
+                    pool.f32_slab,
+                    a_span.base + a.layout.offset,
+                    b_span.base + b.layout.offset,
+                    n,
+                )
+            } else {
+                let pa = a_span.base + a.layout.offset
+                let pb = b_span.base + b.layout.offset
+                let sa = a.layout.strides[0]
+                let sb = b.layout.strides[0]
+                let acc: f32 = 0.0
+                let i: u64 = 0
+                while i < n {
+                    acc += pool.f32_slab[pa] * pool.f32_slab[pb]
+                    pa += sa
+                    pb += sb
+                    i += 1
+                }
+                acc
+            }
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
+            pool.f32_slab[dst.base] = val
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_0d_layout() }
+        },
+        .F64 => {
+            let a_span = bloodspark.storage.pool_resolve_f64(pool, a.id)?
+            let b_span = bloodspark.storage.pool_resolve_f64(pool, b.id)?
+            let val: f64 = if n == 0 {
+                0.0
+            } else if a.layout.contiguous && b.layout.contiguous {
+                cpu_dot_contiguous_f64(
+                    pool.f64_slab,
+                    a_span.base + a.layout.offset,
+                    b_span.base + b.layout.offset,
+                    n,
+                )
+            } else {
+                let pa = a_span.base + a.layout.offset
+                let pb = b_span.base + b.layout.offset
+                let sa = a.layout.strides[0]
+                let sb = b.layout.strides[0]
+                let acc: f64 = 0.0
+                let i: u64 = 0
+                while i < n {
+                    acc += pool.f64_slab[pa] * pool.f64_slab[pb]
+                    pa += sa
+                    pb += sb
+                    i += 1
+                }
+                acc
+            }
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
+            pool.f64_slab[dst.base] = val
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_0d_layout() }
+        },
+    }
+}
+
+priv fn matmul_nd_ge2(
     mut pool: bloodspark.storage.StoragePool,
     a: bloodspark.tensor.Tensor,
     b: bloodspark.tensor.Tensor,
@@ -502,17 +742,6 @@ pub fn tensor_matmul(
     MatmulShapeMismatch,
     bloodspark.layout.BroadcastIncompatible,
 } {
-    if a.dtype != b.dtype {
-        fail bloodspark.storage.DtypeMismatch { expected: a.dtype, got: b.dtype }
-    }
-    if a.layout.rank < 2 || b.layout.rank < 2 {
-        fail MatmulShapeMismatch {
-            a_rank: a.layout.rank,
-            b_rank: b.layout.rank,
-            a_k: 0,
-            b_k: 0,
-        }
-    }
 
     let m = a.layout.shape[a.layout.rank - 2]
     let k_a = a.layout.shape[a.layout.rank - 1]
@@ -670,6 +899,68 @@ pub fn tensor_matmul(
             bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F64, layout: out_layout }
         }
     }
+}
+
+// Full PyTorch `torch.matmul` dispatch for 1D, 2D, and batched N-D tensors:
+//   - [K] @ [K]             -> [] (0-D scalar dot product, SIMD FMA / zero-copy strided)
+//   - [..., M, K] @ [K]     -> [..., M] (matrix-vector / batched matrix-vector)
+//   - [K] @ [..., K, N]     -> [..., N] (vector-matrix / batched vector-matrix)
+//   - [..., M, K] @ [..., K, N] -> [..., M, N] (2D / batched N-D GEMM)
+pub fn tensor_matmul(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if a.dtype != b.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: a.dtype, got: b.dtype }
+    }
+    if a.layout.rank == 0 || b.layout.rank == 0 {
+        fail MatmulShapeMismatch {
+            a_rank: a.layout.rank,
+            b_rank: b.layout.rank,
+            a_k: 0,
+            b_k: 0,
+        }
+    }
+    if a.layout.rank == 1 && b.layout.rank == 1 {
+        return matmul_dot_1d(mut pool, a, b)?
+    }
+    if a.layout.rank >= 2 && b.layout.rank == 1 {
+        let k_a = a.layout.shape[a.layout.rank - 1]
+        let k_b = b.layout.shape[0]
+        if k_a != k_b {
+            fail MatmulShapeMismatch {
+                a_rank: a.layout.rank,
+                b_rank: 1,
+                a_k: k_a,
+                b_k: k_b,
+            }
+        }
+        let b_2d = unsqueeze_1d_col_view(b)
+        let c_2d = matmul_nd_ge2(mut pool, a, b_2d)?
+        return drop_packed_axis_view(c_2d, c_2d.layout.rank - 1)
+    }
+    if a.layout.rank == 1 && b.layout.rank >= 2 {
+        let k_a = a.layout.shape[0]
+        let k_b = b.layout.shape[b.layout.rank - 2]
+        if k_a != k_b {
+            fail MatmulShapeMismatch {
+                a_rank: 1,
+                b_rank: b.layout.rank,
+                a_k: k_a,
+                b_k: k_b,
+            }
+        }
+        let a_2d = unsqueeze_1d_row_view(a)
+        let c_2d = matmul_nd_ge2(mut pool, a_2d, b)?
+        return drop_packed_axis_view(c_2d, c_2d.layout.rank - 2)
+    }
+    matmul_nd_ge2(mut pool, a, b)?
 }
 
 // ---------------------------------------------------------------------------
@@ -990,19 +1281,19 @@ test "S1.2.5: batched 3D & 4D matmul with broadcasting" {
 test "S1.2.5: typed fails for MatmulShapeMismatch, DtypeMismatch, and BroadcastIncompatible" {
     let pool = bloodspark.storage.pool_new()
 
-    // 1. Rank < 2 -> MatmulShapeMismatch
-    let v1d = bloodspark.tensor.tensor_ones_f32(mut pool, [4])?
+    // 1. Rank == 0 (0-D scalar) -> MatmulShapeMismatch
+    let s0d = bloodspark.tensor.tensor_ones_f32(mut pool, [])?
     let m2d = bloodspark.tensor.tensor_ones_f32(mut pool, [4, 3])?
     let bad_rank: u64 = try {
-        let _ = tensor_matmul(mut pool, v1d, m2d)?
-        0
+        let _ = tensor_matmul(mut pool, s0d, m2d)?
+        99
     } catch {
         MatmulShapeMismatch { a_rank, .. } => a_rank
         bloodspark.storage.InvalidStorageId { .. } => 99
         bloodspark.storage.DtypeMismatch { .. } => 98
         bloodspark.layout.BroadcastIncompatible { .. } => 97
     }
-    assert bad_rank == 1
+    assert bad_rank == 0
 
     // 2. Inner K mismatch -> MatmulShapeMismatch
     let a_k5 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 5])?
@@ -1161,4 +1452,89 @@ test "S1.2.5: pkg/verify proves matmul associativity (A @ B) @ C == A @ (B @ C)"
     }
     assert trials_done == 50
     let _ = dbg("pkg/verify matmul_associativity passed across $trials_done random 2D shapes")
+}
+
+test "S2.5.2 (T1/T2/T3): 1D matmul (dot, matrix-vec, vec-matrix, batched & strided) + pkg/verify" {
+    let pool = bloodspark.storage.pool_new()
+
+    // 1. 1D @ 1D -> 0-D scalar dot product (contiguous + strided slice!)
+    let u = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [1.5, -2.0, 0.75, 3.0])?
+    let v = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [-0.5, 1.25, 2.0, -1.5])?
+    let dot = tensor_matmul(mut pool, u, v)?
+    assert dot.layout.rank == 0 && dot.layout.numel == 1
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, dot, [])? - (-6.25)) < 1e-12
+
+    // Strided 1D slice (`step = 2`) dot product
+    let u_step = bloodspark.tensor.tensor_slice(u, 0, 0, 2, 2)?
+    let v_step = bloodspark.tensor.tensor_slice(v, 0, 1, 2, 2)?
+    assert !u_step.layout.contiguous && !v_step.layout.contiguous
+    // u_step = [1.5, 0.75], v_step = [1.25, -1.5] -> 1.875 - 1.125 = 0.75
+    let dot_strided = tensor_matmul(mut pool, u_step, v_step)?
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, dot_strided, [])? - 0.75) < 1e-12
+
+    // 2. Batched 3D @ 1D: [2, 2, 3] @ [3] -> [2, 2]
+    let a3 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 2, 3],
+        [1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25],
+    )?
+    let v3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [0.5, -1.25, 1.5])?
+    let mv = tensor_matmul(mut pool, a3, v3)?
+    assert mv.layout.rank == 2 && mv.layout.shape[0] == 2 && mv.layout.shape[1] == 2
+    let mv_d = bloodspark.tensor.tensor_data_f64(pool, mv)?
+    let exp_mv: [f64; 4] = [4.125, -3.25, -0.6875, 3.1875]
+    let i: u64 = 0
+    while i < 4 {
+        assert std.f64.abs(mv_d[i] - exp_mv[i]) < 1e-12
+        i += 1
+    }
+
+    // 3. 1D @ Batched 3D: [2] @ [2, 2, 3] -> [2, 3]
+    let u2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [1.5, -0.75])?
+    let vm = tensor_matmul(mut pool, u2, a3)?
+    assert vm.layout.rank == 2 && vm.layout.shape[0] == 2 && vm.layout.shape[1] == 3
+    let vm_d = bloodspark.tensor.tensor_data_f64(pool, vm)?
+    let exp_vm: [f64; 6] = [1.3125, -1.875, 3.75, -3.0, 1.3125, -0.1875]
+    let j: u64 = 0
+    while j < 6 {
+        assert std.f64.abs(vm_d[j] - exp_vm[j]) < 1e-12
+        j += 1
+    }
+
+    // 4. T3: pkg/verify property across SIMD lengths 1..80 (including >=32 unrolled dot loop)
+    let mark = bloodspark.storage.pool_mark(pool)
+    verify.property(verify.TrialOptions { trials: 40, name: "s2_5_2_1d_matmul_simd_equivalence" }) { mut t =>
+        let m = t.uint_span(1, 9)
+        let k = t.uint_span(1, 75)
+        let av = gen_pattern_f32(k, t.uint_span(1, 20))
+        let bv = gen_pattern_f32(k, t.uint_span(21, 40))
+        let matv = gen_pattern_f32(m * k, t.uint_span(41, 60))
+
+        let ua = bloodspark.tensor.tensor_from_slice_f32(mut pool, [k], av)?
+        let ub = bloodspark.tensor.tensor_from_slice_f32(mut pool, [k], bv)?
+        let dot32 = bloodspark.tensor.tensor_get_f32(pool, tensor_matmul(mut pool, ua, ub)?, [])?
+        let ref_dot: f32 = 0.0
+        let p: u64 = 0
+        while p < k {
+            ref_dot += av[p] * bv[p]
+            p += 1
+        }
+
+        let mat = bloodspark.tensor.tensor_from_slice_f32(mut pool, [m, k], matv)?
+        let mv1 = tensor_matmul(mut pool, mat, ub)?
+        let ub_col = bloodspark.tensor.tensor_unsqueeze(ub, 1)?
+        let mv2 = bloodspark.tensor.tensor_squeeze(tensor_matmul(mut pool, mat, ub_col)?, 1)?
+        let d1 = bloodspark.tensor.tensor_data_f32(pool, mv1)?
+        let d2 = bloodspark.tensor.tensor_data_f32(pool, mv2)?
+        let ok = std.f32.abs(dot32 - ref_dot) < 1e-3
+        let r: u64 = 0
+        while r < m {
+            if std.f32.abs(d1[r] - d2[r]) > 1e-4 {
+                ok = false
+            }
+            r += 1
+        }
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
 }
