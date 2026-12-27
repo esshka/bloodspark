@@ -250,6 +250,192 @@ pub fn pool_slice_f64(
     pool.f64_slab[meta.base..meta.base + meta.len]
 }
 
+// ---------------------------------------------------------------------------
+// S1.1.4: Direct Slab Strided Materialization (f32 + f64)
+//
+// Packs any N-D strided/broadcast/sliced Layout directly into the slab without
+// an intermediate Vec. Uses 3 fast inner loops + a division-free outer odometer:
+//   - inner_stride == 1: linear unit-stride copy (AVX2 auto-vectorizable)
+//   - inner_stride == 0: scalar splat fill (broadcast innermost dim)
+//   - inner_stride >  1: simple stride addition (0 divisions, 0 multiplies)
+// ---------------------------------------------------------------------------
+
+pub fn pool_materialize_strided_f32(
+    mut pool: StoragePool,
+    src_id: StorageId,
+    layout: bloodspark.layout.Layout,
+) -> StorageId fails { InvalidStorageId, DtypeMismatch } {
+    let meta = resolve_meta(pool, src_id)?
+    if meta.dtype != .F32 {
+        fail DtypeMismatch { expected: .F32, got: meta.dtype }
+    }
+    let len = layout.numel
+    let dst_base = pool.f32_used
+    let dst_end = dst_base + len
+    if pool.f32_slab.len() < dst_end {
+        pool.f32_slab.reserve(dst_end - pool.f32_slab.len())
+        while pool.f32_slab.len() < dst_end {
+            pool.f32_slab.push(0.0)
+        }
+    }
+    pool.f32_used = dst_end
+
+    if len == 0 {
+        return push_entry(mut pool, .F32, dst_base, 0)
+    }
+    let src_base = meta.base
+    if layout.rank == 0 {
+        pool.f32_slab[dst_base] = pool.f32_slab[src_base + layout.offset]
+        return push_entry(mut pool, .F32, dst_base, 1)
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let src_off = layout.offset
+    let dst_pos = dst_base
+
+    loop {
+        if inner_stride == 1 {
+            let s_start = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f32_slab[dst_pos + j] = pool.f32_slab[s_start + j]
+                j += 1
+            }
+        } else if inner_stride == 0 {
+            let v = pool.f32_slab[src_base + src_off]
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f32_slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f32_slab[dst_pos + j] = pool.f32_slab[s_pos]
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < layout.shape[idx] {
+                coords[idx] += 1
+                src_off += layout.strides[idx]
+                advanced = true
+                break
+            } else {
+                src_off -= coords[idx] * layout.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+
+    push_entry(mut pool, .F32, dst_base, len)
+}
+
+pub fn pool_materialize_strided_f64(
+    mut pool: StoragePool,
+    src_id: StorageId,
+    layout: bloodspark.layout.Layout,
+) -> StorageId fails { InvalidStorageId, DtypeMismatch } {
+    let meta = resolve_meta(pool, src_id)?
+    if meta.dtype != .F64 {
+        fail DtypeMismatch { expected: .F64, got: meta.dtype }
+    }
+    let len = layout.numel
+    let dst_base = pool.f64_used
+    let dst_end = dst_base + len
+    if pool.f64_slab.len() < dst_end {
+        pool.f64_slab.reserve(dst_end - pool.f64_slab.len())
+        while pool.f64_slab.len() < dst_end {
+            pool.f64_slab.push(0.0)
+        }
+    }
+    pool.f64_used = dst_end
+
+    if len == 0 {
+        return push_entry(mut pool, .F64, dst_base, 0)
+    }
+    let src_base = meta.base
+    if layout.rank == 0 {
+        pool.f64_slab[dst_base] = pool.f64_slab[src_base + layout.offset]
+        return push_entry(mut pool, .F64, dst_base, 1)
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let coords: [u64; 8] = [0; 8]
+    let src_off = layout.offset
+    let dst_pos = dst_base
+
+    loop {
+        if inner_stride == 1 {
+            let s_start = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f64_slab[dst_pos + j] = pool.f64_slab[s_start + j]
+                j += 1
+            }
+        } else if inner_stride == 0 {
+            let v = pool.f64_slab[src_base + src_off]
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f64_slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                pool.f64_slab[dst_pos + j] = pool.f64_slab[s_pos]
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        dst_pos += inner_len
+
+        if last == 0 {
+            break
+        }
+        let advanced = false
+        let ax = last
+        while ax > 0 {
+            let idx = ax - 1
+            if coords[idx] + 1 < layout.shape[idx] {
+                coords[idx] += 1
+                src_off += layout.strides[idx]
+                advanced = true
+                break
+            } else {
+                src_off -= coords[idx] * layout.strides[idx]
+                coords[idx] = 0
+            }
+            ax -= 1
+        }
+        if !advanced {
+            break
+        }
+    }
+
+    push_entry(mut pool, .F64, dst_base, len)
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_step_loop(mut pool: StoragePool, mark: StorageMark, steps: u64) -> f32 fails {
     InvalidStorageId,
