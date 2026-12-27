@@ -1065,6 +1065,82 @@ pub fn mse_loss(
     bloodspark.losses.mse_loss(mut pool, mut tape, pred, target)?
 }
 
+pub fn l1_loss(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    bloodspark.losses.l1_loss(mut pool, mut tape, pred, target)?
+}
+
+pub fn huber_loss_elementwise(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+    delta: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.losses.huber_loss_elementwise(mut pool, mut tape, pred, target, delta)?
+}
+
+pub fn huber_loss(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+    delta: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    bloodspark.losses.huber_loss(mut pool, mut tape, pred, target, delta)?
+}
+
+pub fn smooth_l1_loss_elementwise(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+    beta: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.losses.smooth_l1_loss_elementwise(mut pool, mut tape, pred, target, beta)?
+}
+
+pub fn smooth_l1_loss(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+    beta: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    bloodspark.losses.smooth_l1_loss(mut pool, mut tape, pred, target, beta)?
+}
+
 pub fn cross_entropy_loss(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,

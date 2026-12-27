@@ -2,7 +2,7 @@
 
 Interactive pan/zoom view: [BLUEPRINT.html](./BLUEPRINT.html)
 
-> **Legend:** `locked` (green) · `active` (amber) · `pending` (gray) · `blocked` (red) · `parked` (purple dashed)
+> **Legend:** `locked` (green) · `active` (amber) · `pending` (gray) · `blocked` (red) · `parked` (purple dashed) · `milestone` (cyan pill)
 > **Test Tags (`AGENTS.md`):** `T1` Compile/PL · `T2` Golden Oracle · `T3` `pkg/verify` Property/Grad-Check · `T4` Seam & Regression
 
 ```mermaid
@@ -13,6 +13,7 @@ flowchart LR
   classDef pending fill:#2b2d42,stroke:#8d99ae,color:#edf2f4,stroke-width:1.5px;
   classDef blocked fill:#4a1d24,stroke:#e5686d,color:#ffe3e3,stroke-width:2px;
   classDef parked fill:#2d1e40,stroke:#b388eb,color:#ede7f6,stroke-width:1.5px,stroke-dasharray: 5 5;
+  classDef milestone fill:#0c2d3e,stroke:#38bdf8,color:#e0f2fe,stroke-width:2.5px;
 
   %% ===== Arc 0: Blood Onboarding & Feasibility =====
   A0["Arc 0: Blood Onboarding & Feasibility"]
@@ -68,7 +69,7 @@ flowchart LR
   G1_3 --> S1_3_1["S1.3.1: [Test] PT/NP differential golden suite"]
   G1_3 --> S1_3_2["S1.3.2: [Test] pkg/verify 250-trial & 0-alloc stress"]
   G1_3 --> S1_3_3["S1.3.3: [Test] Arc 1 closing regression & lock"]
-  G1_3 --> MS1["MS1: Arc 1 Milestone + Sweep"]
+  G1_3 --> MS1(["MS1: Arc 1 Milestone + Sweep"])
 
   %% ===== Arc 2: Arena Autograd, nn, optim, io & Hardening =====
   A2["Arc 2: Arena Autograd, nn, optim & Hardening (v0.1)"]
@@ -104,7 +105,7 @@ flowchart LR
   S2_4_1 -.-> U2_4_1["Upgrade: Bulk byte-slice memcpy & Fs.mmap_ro"]
   S2_4_1 -.-> UPR9["Blood PR: errdefer / wildcard fail rethrow"]
   G2_4 --> S2_4_2["S2.4.2: [Test] Train->Save->Load->Resume bit-exact"]
-  G2_4 --> MS2["MS2: Arc 2 Milestone + Sweep"]
+  G2_4 --> MS2(["MS2: Arc 2 Milestone + Sweep"])
 
   A2 --> G2_5["G2.5: Correctness Traps, Symmetry & Public UX"]
   G2_5 --> S2_5_1["S2.5.1: Leaf dedup, SeededRandom & no-bias/eval Linear"]
@@ -114,19 +115,24 @@ flowchart LR
   S2_5_3 -.-> UPR10["Blood PR: pub use re-exports & type aliases"]
   G2_5 --> S2_5_4["S2.5.4: [Test] G2.5 weight-tied seq + flat-API seam"]
 
-  A2 --> G2_6["G2.6: [Bench] Top-3 High-ROI Performance Upgrades"]
-  G2_6 --> S2_6_1["S2.6.1: [Bench] AVX2 f32x8 exp + fast softmax/silu"]
-  G2_6 --> S2_6_2["S2.6.2: [Bench] 4x unrolled elemwise/bias + fused CE"]
-  G2_6 --> S2_6_3["S2.6.3: [Bench] Zero-copy GEMM (nt/tn) + BLIS B-pack"]
-  G2_6 --> S2_6_4["S2.6.4: [Test] G2.6 parity & scoreboard refresh"]
-  G2_6 --> MS3["MS3: Pre-Launch Perf Milestone + Sweep"]
+  A2 --> G2_6["G2.6: [Bench] Mirage MLP Retrain Baseline"]
+  G2_6 --> S2_6_1["S2.6.1: L1/Huber losses & Mirage BSPK data export"]
+  G2_6 --> S2_6_2["S2.6.2: [Bench] SkyNet/CloudNet/TerrainNet vs PyTorch"]
+  G2_6 --> S2_6_3["S2.6.3: [Test] Mirage checkpoint & parity seam (T1-T4)"]
+
+  A2 --> G2_7["G2.7: [Bench] Top-3 High-ROI Performance Upgrades"]
+  G2_7 --> S2_7_1["S2.7.1: [Bench] AVX2 f32x8 exp + fast softmax/silu"]
+  G2_7 --> S2_7_2["S2.7.2: [Bench] 4x unrolled elemwise/bias + fused CE"]
+  G2_7 --> S2_7_3["S2.7.3: [Bench] Zero-copy GEMM (nt/tn) + BLIS B-pack"]
+  G2_7 --> S2_7_4["S2.7.4: [Test] G2.7 parity, Mirage re-bench & scoreboard"]
+  G2_7 --> MS3(["MS3: Pre-Launch Perf Milestone + Sweep"])
 
   %% ===== Arc 3: End-to-End Proofs, Benchmarks & v0.1 Ship =====
   A3["Arc 3: End-to-End Proofs & v0.1 Ship"]
   A3 --> G3_1["G3.1: Pure-Blood Regression & MNIST Proofs"]
   A3 --> G3_2["G3.2: [Bench] Suite vs NumPy, PyTorch, candle"]
   A3 --> G3_3["G3.3: [Deploy] v0.1 Release (README, MIT, public)"]
-  G3_3 --> MS4["MS4: v0.1 Release Milestone + Sweep"]
+  G3_3 --> MS4(["MS4: v0.1 Release Milestone + Sweep"])
   G3_3 -.-> N1["Next?: Conv2d & CIFAR-10 CNN"]
   G3_3 -.-> N2["Next?: Small Transformer (LayerNorm + Attention)"]
   G3_3 -.-> N3["Next?: Multi-thread CPU & GPU backend"]
@@ -134,23 +140,24 @@ flowchart LR
   G3_3 -.-> N5["Next?: Lazy graph fusion & safetensors/GGUF"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4 locked;
-  class A2,G2_6,S2_6_1,U1_2_2,U1_2_4 active;
-  class S2_6_2,S2_6_3,S2_6_4,MS3,A3,G3_1,G3_2,G3_3,MS4 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,S2_6_1 locked;
+  class A2,G2_6,S2_6_2 active;
+  class S2_6_3,G2_7,S2_7_1,S2_7_2,S2_7_3,S2_7_4,A3,G3_1,G3_2,G3_3 pending;
+  class MS3,MS4 milestone;
   class U1_1_4 blocked;
-  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_3,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
+  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
 ```
 
 ## Parked Upgrades & Benchmark Targets
 
 | Node | Status | Target / Context | Scheduled / Blocker |
 | :--- | :--- | :--- | :--- |
-| `U1_2_2` | `active` | 8-wide AVX2 `f32x8` polynomial `exp` (via SROA stack `[u8; 32]` bitcast) — beat PyTorch SLEEF `91.1 µs` | `G2.6 / S2.6.1` |
-| `U1_2_4` | `active` | SIMD `softmax` / `log_softmax` / `silu` + `relu` unroll — beat PyTorch `330 µs` / `41.8 µs` | `G2.6 / S2.6.1` |
-| `U1_2_1` | `scheduled -> S2.6.2` | `4×` register-unrolled SIMD `add` & `add_bias` — beat Rust `74.7 µs` / PyTorch `37.1 µs` | `G2.6 / S2.6.2` |
-| `U2_3_1` | `scheduled -> S2.6.2` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab alloc) & 1-pass `mse_loss` | `G2.6 / S2.6.2` |
-| `U1_2_5` | `scheduled -> S2.6.3` | BLIS B-panel packing + `6×16` FMA micro-kernel — close `2.1×` gap to PyTorch MKL `4.19 ms` | `G2.6 / S2.6.3` |
-| `U2_1_3` | `scheduled -> S2.6.3` | Zero-copy transposed GEMM (`gemm_nt` / `gemm_tn`) in `vjp_matmul_a`/`b` — beat NumPy `141 µs` | `G2.6 / S2.6.3` |
+| `U1_2_2` | `scheduled -> S2.7.1` | 8-wide AVX2 `f32x8` polynomial `exp` (via SROA stack `[u8; 32]` bitcast) — beat PyTorch SLEEF `91.1 µs` | `G2.7 / S2.7.1` |
+| `U1_2_4` | `scheduled -> S2.7.1` | SIMD `softmax` / `log_softmax` / `silu` + `relu` unroll — beat PyTorch `330 µs` / `41.8 µs` | `G2.7 / S2.7.1` |
+| `U1_2_1` | `scheduled -> S2.7.2` | `4×` register-unrolled SIMD `add` & `add_bias` — beat Rust `74.7 µs` / PyTorch `37.1 µs` | `G2.7 / S2.7.2` |
+| `U2_3_1` | `scheduled -> S2.7.2` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab alloc) & 1-pass `mse_loss` | `G2.7 / S2.7.2` |
+| `U1_2_5` | `scheduled -> S2.7.3` | BLIS B-panel packing + `6×16` FMA micro-kernel — close `2.1×` gap to PyTorch MKL `4.19 ms` | `G2.7 / S2.7.3` |
+| `U2_1_3` | `scheduled -> S2.7.3` | Zero-copy transposed GEMM (`gemm_nt` / `gemm_tn`) in `vjp_matmul_a`/`b` — beat NumPy `141 µs` | `G2.7 / S2.7.3` |
 | `U1_1_4` | `blocked` | Direct-slab `tensor_randn` (zero temp `Vec` via `pool_alloc_uninit`) | `UPR2` (`Vec.resize_uninit`) |
 | `U1_1_4b` | `parked` | 2D cache-blocked tiled transpose fast-path in `contiguous()` — beat PyTorch `249 µs` | — |
 | `U1_1_4c` | `parked` | SIMD/memcpy bulk copy & splat in `contiguous()` — beat NumPy `20.4 µs` / PyTorch `32.7 µs` | — |
