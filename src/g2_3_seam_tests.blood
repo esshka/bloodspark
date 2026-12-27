@@ -504,8 +504,8 @@ test "S2.3.4 (T2): PyTorch golden oracle for 3-step 2-layer MLP + CrossEntropy +
         [2],
         [-0.1, 0.2],
     )?
-    let l1_64 = bloodspark.nn.linear_from_tensors(w1_64, b1_64)
-    let l2_64 = bloodspark.nn.linear_from_tensors(w2_64, b2_64)
+    let l1_64 = bloodspark.nn.linear_from_tensors(w1_64, b1_64)?
+    let l2_64 = bloodspark.nn.linear_from_tensors(w2_64, b2_64)?
     let sw1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.weight)?
     let sb1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.bias)?
     let sw2_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l2_64.weight)?
@@ -590,8 +590,8 @@ test "S2.3.4 (T2): PyTorch golden oracle for 3-step 2-layer MLP + CrossEntropy +
         [2],
         [-0.1, 0.2],
     )?
-    let l1_32 = bloodspark.nn.linear_from_tensors(w1_32, b1_32)
-    let l2_32 = bloodspark.nn.linear_from_tensors(w2_32, b2_32)
+    let l1_32 = bloodspark.nn.linear_from_tensors(w1_32, b1_32)?
+    let l2_32 = bloodspark.nn.linear_from_tensors(w2_32, b2_32)?
     let sw1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.weight)?
     let sb1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.bias)?
     let sw2_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l2_32.weight)?
@@ -761,7 +761,7 @@ test "S2.3.4 (T4): End-to-end SGD(momentum=0.9, wd=0.01) + MSE regression conver
     )?
     let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1], [0.5, -0.5])?
     let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1], [0.0])?
-    let layer = bloodspark.nn.linear_from_tensors(w_t, b_t)
+    let layer = bloodspark.nn.linear_from_tensors(w_t, b_t)?
 
     let sw = bloodspark.optim.sgd_param_state_new(mut pool, layer.weight)?
     let sb = bloodspark.optim.sgd_param_state_new(mut pool, layer.bias)?

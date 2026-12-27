@@ -62,6 +62,8 @@ priv fn run_train_bench(
     bloodspark.autograd.InvalidNodeId,
     bloodspark.autograd.MissingGrad,
     bloodspark.optim.ParamGradMismatch,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.nn.InvalidLinearShape,
 } {
     let pool = bloodspark.storage.pool_with_capacity(256, 524288, 64)
     let tape = bloodspark.autograd.tape_with_capacity(64)
@@ -82,8 +84,8 @@ priv fn run_train_bench(
     let w2_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [h_dim, d_out], w2_vec)?
     let b2_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [d_out], b2_vec)?
 
-    let l1 = bloodspark.nn.linear_from_tensors(w1_t, b1_t)
-    let l2 = bloodspark.nn.linear_from_tensors(w2_t, b2_t)
+    let l1 = bloodspark.nn.linear_from_tensors(w1_t, b1_t)?
+    let l2 = bloodspark.nn.linear_from_tensors(w2_t, b2_t)?
 
     let st_w1 = bloodspark.optim.adamw_param_state_new(mut pool, l1.weight)?
     let st_b1 = bloodspark.optim.adamw_param_state_new(mut pool, l1.bias)?
@@ -179,6 +181,8 @@ pub fn main() -> u8 fails {
     bloodspark.autograd.InvalidNodeId,
     bloodspark.autograd.MissingGrad,
     bloodspark.optim.ParamGradMismatch,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.nn.InvalidLinearShape,
 } {
     provide { std.sys.Host } {
         run_train_bench("mlp_train_b32_h64", "32x64->64->16", "L1/L2", 32, 64, 64, 16, 25, 20)?
