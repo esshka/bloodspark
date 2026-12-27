@@ -1,0 +1,522 @@
+namespace bloodspark.g2_5_seam_tests
+
+// ---------------------------------------------------------------------------
+// S2.5.4: Gate 2.5 Seam + Regression Suite (T1–T4)
+//
+// End-to-end integration of ALL Gate 2.5 hardening, Arc 1<->2 symmetry, and
+// flat public UX slices (`S2.5.1`–`S2.5.3`) with zero mocks, driven purely
+// through the root `bloodspark.*` surface (`lib.blood`):
+//   - `S2.5.1`: `tape_param` / `linear_bind` O(leaves) weight-tying dedup,
+//               stateful `bloodspark.rng.SeededRandom`, validated `Linear`,
+//               bias-free `linear_init_no_bias_*` / `linear_from_weight`, and
+//               tape-free `linear_eval`.
+//   - `S2.5.2`: `var_permute`, `var_slice` (step=1 & step=2), 1D `var_matmul`
+//               (`3D @ 1D`), `argmax_axis`, and 3D `[B, T, C]`
+//               `cross_entropy_indices`.
+//   - `S2.5.3`: Flat `bloodspark.*` API + multi-parameter `AdamW`
+//               (`adamw_add_linear`, `adamw_add_param`, `adamw_step_tape`) +
+//               zero-waste `checkpoint_add_adamw` / `checkpoint_restore_adamw_*`.
+// ---------------------------------------------------------------------------
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+// Forward pass of a weight-tied 2-step sequence classifier using ONLY flat `bloodspark.*`:
+//   x_raw [T=4, B=2, D=3]
+//     -> var_permute([1, 0, 2])               [B=2, T=4, D=3]
+//     -> var_slice(axis=1, 0, len=2, step=2)  [B=2, T_sub=2, D=3]
+//     -> h1 = tanh(linear_forward(w_rec, x))  (1st bind of bias-free w_rec)
+//     -> h2 = silu(linear_forward(w_rec, h1)) (2nd SEPARATE bind of SAME w_rec -> deduplicated!)
+//     -> gate = unsqueeze(matmul(h2, g_vec) + 1.0, 2)  (3D @ 1D matmul -> [2, 2, 1])
+//     -> logits = linear_forward(head, h2 * gate)      ([2, 2, 3])
+priv fn weight_tied_seq_forward_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    x_raw_t: bloodspark.tensor.Tensor,
+    w_rec: bloodspark.nn.Linear,
+    head: bloodspark.nn.Linear,
+    g_vec_t: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let x0 = bloodspark.tape_const(mut tape, x_raw_t)
+    let xp = bloodspark.var_permute(mut tape, x0, [1, 0, 2])?
+    let xs = bloodspark.var_slice(mut tape, xp, 1, 0, 2, 2)?
+
+    // Bind bias-free `w_rec` TWICE across recurrent steps to exercise S2.5.1 leaf dedup!
+    let rec_step1 = bloodspark.linear_bind(mut tape, w_rec)
+    let z1 = bloodspark.linear_forward(mut pool, mut tape, rec_step1, xs)?
+    let h1 = bloodspark.var_tanh(mut pool, mut tape, z1)?
+
+    let rec_step2 = bloodspark.linear_bind(mut tape, w_rec)
+    assert rec_step1.w.node == rec_step2.w.node
+    let z2 = bloodspark.linear_forward(mut pool, mut tape, rec_step2, h1)?
+    let h2 = bloodspark.var_silu(mut pool, mut tape, z2)?
+
+    let gv = bloodspark.tape_param(mut tape, g_vec_t)
+    let g_proj = bloodspark.var_matmul(mut pool, mut tape, h2, gv)?
+    let g_shift = bloodspark.var_add_scalar_f64(mut pool, mut tape, g_proj, 1.0)?
+    let gate = bloodspark.var_unsqueeze(mut tape, g_shift, 2)?
+    let h2_gated = bloodspark.var_mul(mut pool, mut tape, h2, gate)?
+
+    let head_vars = bloodspark.linear_bind(mut tape, head)
+    bloodspark.linear_forward(mut pool, mut tape, head_vars, h2_gated)?
+}
+
+priv fn weight_tied_seq_forward_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    x_raw_t: bloodspark.tensor.Tensor,
+    w_rec: bloodspark.nn.Linear,
+    head: bloodspark.nn.Linear,
+    g_vec_t: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let x0 = bloodspark.tape_const(mut tape, x_raw_t)
+    let xp = bloodspark.var_permute(mut tape, x0, [1, 0, 2])?
+    let xs = bloodspark.var_slice(mut tape, xp, 1, 0, 2, 2)?
+
+    let rec_step1 = bloodspark.linear_bind(mut tape, w_rec)
+    let z1 = bloodspark.linear_forward(mut pool, mut tape, rec_step1, xs)?
+    let h1 = bloodspark.var_tanh(mut pool, mut tape, z1)?
+
+    let rec_step2 = bloodspark.linear_bind(mut tape, w_rec)
+    assert rec_step1.w.node == rec_step2.w.node
+    let z2 = bloodspark.linear_forward(mut pool, mut tape, rec_step2, h1)?
+    let h2 = bloodspark.var_silu(mut pool, mut tape, z2)?
+
+    let gv = bloodspark.tape_param(mut tape, g_vec_t)
+    let g_proj = bloodspark.var_matmul(mut pool, mut tape, h2, gv)?
+    let g_shift = bloodspark.var_add_scalar_f32(mut pool, mut tape, g_proj, 1.0)?
+    let gate = bloodspark.var_unsqueeze(mut tape, g_shift, 2)?
+    let h2_gated = bloodspark.var_mul(mut pool, mut tape, h2, gate)?
+
+    let head_vars = bloodspark.linear_bind(mut tape, head)
+    bloodspark.linear_forward(mut pool, mut tape, head_vars, h2_gated)?
+}
+
+// Tape-free inference mirror using `linear_eval`, `permute`, `slice`, 1D `matmul`, and `argmax_axis`.
+priv fn weight_tied_seq_eval_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x_raw_t: bloodspark.tensor.Tensor,
+    w_rec: bloodspark.nn.Linear,
+    head: bloodspark.nn.Linear,
+    g_vec_t: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let xp = bloodspark.permute(x_raw_t, [1, 0, 2])?
+    let xs = bloodspark.slice(xp, 1, 0, 2, 2)?
+    let z1 = bloodspark.linear_eval(mut pool, w_rec, xs)?
+    let h1 = bloodspark.tanh(mut pool, z1)?
+    let z2 = bloodspark.linear_eval(mut pool, w_rec, h1)?
+    let h2 = bloodspark.silu(mut pool, z2)?
+    let g_proj = bloodspark.matmul(mut pool, h2, g_vec_t)?
+    let g_shift = bloodspark.add_scalar_f32(mut pool, g_proj, 1.0)?
+    let gate = bloodspark.unsqueeze(g_shift, 2)?
+    let h2_gated = bloodspark.mul(mut pool, h2, gate)?
+    bloodspark.linear_eval(mut pool, head, h2_gated)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_g2_5_train_step_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    mark: bloodspark.storage.StorageMark,
+    x_raw_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    w_rec: bloodspark.nn.Linear,
+    head: bloodspark.nn.Linear,
+    g_vec_t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let logits = weight_tied_seq_forward_f32(mut pool, mut tape, x_raw_t, w_rec, head, g_vec_t)?
+    // Only 4 unique leaves (w_rec.weight [deduped!], g_vec, head.weight, head.bias), NOT 5!
+    assert tape.leaf_used == 4
+    let loss = bloodspark.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let stepped = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 4
+    bloodspark.pool_reset(mut pool, mark)
+    loss_val
+}
+
+test "S2.5.4 (T2): PyTorch golden oracle for 2-step weight-tied permute + slice(step=2) + 3D@1D matmul + 3D CE + multi-param AdamW (f64 & f32)" {
+    let pool = bloodspark.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+
+    let x_raw_vals: [f64; 24] = [
+        0.5, -0.4, 0.8, -0.3, 0.7, -0.2,
+        0.9, 0.1, -0.6, 0.2, -0.8, 0.4,
+        -0.7, 0.6, 0.3, 0.4, 0.5, -0.9,
+        0.1, -0.2, 0.5, -0.6, 0.3, 0.7,
+    ]
+    let w_rec_vals: [f64; 9] = [
+        0.35, -0.20, 0.15,
+        -0.10, 0.45, 0.25,
+        0.30, 0.05, -0.40,
+    ]
+    let w_head_vals: [f64; 9] = [
+        0.40, -0.30, 0.20,
+        -0.25, 0.50, 0.10,
+        0.15, -0.15, 0.45,
+    ]
+    let b_head_vals: [f64; 3] = [0.05, -0.10, 0.02]
+    let g_vec_vals: [f64; 3] = [0.2, -0.3, 0.4]
+    let targets: [u64; 4] = [0, 2, 1, 0]
+
+    // --- f64 Golden Run (tol = 1e-12) ---
+    let x64 = bloodspark.from_slice_f64(mut pool, [4, 2, 3], x_raw_vals)?
+    let w_rec64 = bloodspark.linear_from_weight(bloodspark.from_slice_f64(mut pool, [3, 3], w_rec_vals)?)?
+    let head64 = bloodspark.linear_from_tensors(
+        bloodspark.from_slice_f64(mut pool, [3, 3], w_head_vals)?,
+        bloodspark.from_slice_f64(mut pool, [3], b_head_vals)?,
+    )?
+    let g_vec64 = bloodspark.from_slice_f64(mut pool, [3], g_vec_vals)?
+
+    let opt64 = bloodspark.adamw_new(bloodspark.adamw_default(0.05))
+    bloodspark.adamw_add_linear(mut pool, mut opt64, w_rec64)?
+    bloodspark.adamw_add_linear(mut pool, mut opt64, head64)?
+    bloodspark.adamw_add_param(mut pool, mut opt64, g_vec64)?
+    assert opt64.params.len() == 4
+
+    let mark64 = bloodspark.pool_mark(pool)
+
+    // Step 0: check forward loss + exact weight-tied & 1D-gate gradients + AdamW step
+    bloodspark.tape_reset(mut tape)
+    let logits0 = weight_tied_seq_forward_f64(mut pool, mut tape, x64, w_rec64, head64, g_vec64)?
+    assert tape.leaf_used == 4
+    let loss0 = bloodspark.cross_entropy_indices(mut pool, mut tape, logits0, targets)?
+    let l0_val = bloodspark.get_f64(pool, loss0.tensor, [])?
+    assert abs_diff_f64(l0_val, 1.059611642981153) < 1e-12
+    bloodspark.tape_backward_into(mut pool, tape, loss0, mut grads)?
+
+    let rec_v_check = bloodspark.linear_bind(mut tape, w_rec64)
+    let gw_rec0_c = bloodspark.contiguous(mut pool, bloodspark.grad_of(grads, rec_v_check.w)?)?
+    let gg0_c = bloodspark.contiguous(mut pool, bloodspark.grad_of(grads, bloodspark.tape_param(mut tape, g_vec64))?)?
+    {
+        let gw_rec0 = bloodspark.data_f64(pool, gw_rec0_c)?
+        let gg0 = bloodspark.data_f64(pool, gg0_c)?
+        let exp_gw_rec0: [f64; 9] = [
+            -0.037453526539328486, 0.048584951698274044, -0.014462061299629752,
+            0.028129267524491165, -0.033769480098513265, 0.001731333135041738,
+            0.0014848461345224571, -0.005230035896336794, 0.012859625391228459,
+        ]
+        let exp_gg0: [f64; 3] = [0.00022138500689517735, -0.0010150097827645174, -0.0007701593011014353]
+        let i: u64 = 0
+        while i < 9 {
+            assert abs_diff_f64(gw_rec0[i], exp_gw_rec0[i]) < 1e-12
+            i += 1
+        }
+        assert abs_diff_f64(gg0[0], exp_gg0[0]) < 1e-12
+        assert abs_diff_f64(gg0[1], exp_gg0[1]) < 1e-12
+        assert abs_diff_f64(gg0[2], exp_gg0[2]) < 1e-12
+    }
+    let st0 = bloodspark.adamw_step_tape(mut pool, mut opt64, tape, grads)?
+    assert st0 == 4
+    bloodspark.pool_reset(mut pool, mark64)
+
+    // Step 1
+    bloodspark.tape_reset(mut tape)
+    let logits1 = weight_tied_seq_forward_f64(mut pool, mut tape, x64, w_rec64, head64, g_vec64)?
+    let loss1 = bloodspark.cross_entropy_indices(mut pool, mut tape, logits1, targets)?
+    let l1_val = bloodspark.get_f64(pool, loss1.tensor, [])?
+    assert abs_diff_f64(l1_val, 1.0284161266110852) < 1e-12
+    bloodspark.tape_backward_into(mut pool, tape, loss1, mut grads)?
+    let st1 = bloodspark.adamw_step_tape(mut pool, mut opt64, tape, grads)?
+    assert st1 == 4
+    bloodspark.pool_reset(mut pool, mark64)
+
+    // Post-step-2 parameters & post-train loss parity vs PyTorch
+    bloodspark.tape_reset(mut tape)
+    let logits2 = weight_tied_seq_forward_f64(mut pool, mut tape, x64, w_rec64, head64, g_vec64)?
+    let loss2 = bloodspark.cross_entropy_indices(mut pool, mut tape, logits2, targets)?
+    let l2_val = bloodspark.get_f64(pool, loss2.tensor, [])?
+    assert abs_diff_f64(l2_val, 0.9941600289429979) < 1e-12
+    {
+        let wr_after = bloodspark.data_f64(pool, w_rec64.weight)?
+        let gv_after = bloodspark.data_f64(pool, g_vec64)?
+        let exp_wr_after: [f64; 9] = [
+            0.4494295449894097, -0.2995939235352472, 0.24879497474022355,
+            -0.19978210391201734, 0.5492738397698824, 0.22397235072810187,
+            0.23809853311812984, 0.13966308793879223, -0.49937479802608364,
+        ]
+        let exp_gv_after: [f64; 3] = [0.10642731704822772, -0.20365438167978495, 0.4986651482107116]
+        let k: u64 = 0
+        while k < 9 {
+            assert abs_diff_f64(wr_after[k], exp_wr_after[k]) < 1e-12
+            k += 1
+        }
+        assert abs_diff_f64(gv_after[0], exp_gv_after[0]) < 1e-12
+        assert abs_diff_f64(gv_after[1], exp_gv_after[1]) < 1e-12
+        assert abs_diff_f64(gv_after[2], exp_gv_after[2]) < 1e-12
+    }
+    bloodspark.pool_reset(mut pool, mark64)
+
+    // --- f32 Golden Run (tol = 1e-5) + Tape-Free `linear_eval` + `argmax_axis` ---
+    let x_raw32 = Vec.with_capacity<f32>(24)
+    let xi: u64 = 0
+    while xi < 24 { x_raw32.push(x_raw_vals[xi].to_f32()); xi += 1 }
+    let w_rec32_v = Vec.with_capacity<f32>(9)
+    let w_head32_v = Vec.with_capacity<f32>(9)
+    let wi: u64 = 0
+    while wi < 9 {
+        w_rec32_v.push(w_rec_vals[wi].to_f32())
+        w_head32_v.push(w_head_vals[wi].to_f32())
+        wi += 1
+    }
+    let x32 = bloodspark.from_slice_f32(mut pool, [4, 2, 3], x_raw32)?
+    let w_rec32 = bloodspark.linear_from_weight(bloodspark.from_slice_f32(mut pool, [3, 3], w_rec32_v)?)?
+    let head32 = bloodspark.linear_from_tensors(
+        bloodspark.from_slice_f32(mut pool, [3, 3], w_head32_v)?,
+        bloodspark.from_slice_f32(mut pool, [3], [0.05, -0.10, 0.02])?,
+    )?
+    let g_vec32 = bloodspark.from_slice_f32(mut pool, [3], [0.2, -0.3, 0.4])?
+    let opt32 = bloodspark.adamw_new(bloodspark.adamw_default(0.05))
+    bloodspark.adamw_add_linear(mut pool, mut opt32, w_rec32)?
+    bloodspark.adamw_add_linear(mut pool, mut opt32, head32)?
+    bloodspark.adamw_add_param(mut pool, mut opt32, g_vec32)?
+    let mark32 = bloodspark.pool_mark(pool)
+
+    let l32_0 = warmed_g2_5_train_step_f32(mut pool, mut tape, mut grads, mut opt32, mark32, x32, targets, w_rec32, head32, g_vec32)?
+    let l32_1 = warmed_g2_5_train_step_f32(mut pool, mut tape, mut grads, mut opt32, mark32, x32, targets, w_rec32, head32, g_vec32)?
+    assert abs_diff_f32(l32_0, 1.0596116) < 1e-5
+    assert abs_diff_f32(l32_1, 1.0284161) < 1e-5
+
+    let eval_logits = weight_tied_seq_eval_f32(mut pool, x32, w_rec32, head32, g_vec32)?
+    let preds = bloodspark.argmax_axis(pool, eval_logits, 2)?
+    assert preds.len() == 4 && preds[0] == 0 && preds[1] == 0 && preds[2] == 0 && preds[3] == 0
+    let _ = dbg("S2.5.4 T2 PyTorch golden: l0=$l0_val l1=$l1_val l2=$l2_val")
+}
+
+test "S2.5.4 (T1/T4): 25-step 0-alloc weight-tied sequence training -> MemFs checkpoint save/load -> bit-exact resume & eval" {
+    let pool = bloodspark.pool_with_capacity(256, 16384, 2048)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+
+    let (x_raw, w_rec, head, g_vec) = provide { bloodspark.rng.SeededRandom(2026) } {
+        let x = bloodspark.randn_f32(mut pool, [4, 2, 3])?
+        let r = bloodspark.linear_init_no_bias_f32(mut pool, 3, 3)?
+        let h = bloodspark.linear_init_f32(mut pool, 3, 3)?
+        let g = bloodspark.randn_f32(mut pool, [3])?
+        (x, r, h, g)
+    }
+
+    let opt = bloodspark.adamw_new(bloodspark.adamw_default(0.04))
+    bloodspark.adamw_add_linear(mut pool, mut opt, w_rec)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, head)?
+    bloodspark.adamw_add_param(mut pool, mut opt, g_vec)?
+    let targets: [u64; 4] = [2, 0, 1, 2]
+    let mark = bloodspark.pool_mark(pool)
+
+    // Warm once, then run 25 steps under strict @budget(max_heap_allocs: 0)
+    let first_loss = warmed_g2_5_train_step_f32(mut pool, mut tape, mut grads, mut opt, mark, x_raw, targets, w_rec, head, g_vec)?
+    let mid_loss = first_loss
+    let s: u64 = 0
+    while s < 25 {
+        mid_loss = warmed_g2_5_train_step_f32(mut pool, mut tape, mut grads, mut opt, mark, x_raw, targets, w_rec, head, g_vec)?
+        s += 1
+    }
+    assert mid_loss < first_loss
+
+    // Save entire weight-tied model + 1D vector + multi-param AdamW via `needs { std.sys.Fs }` (`MemFs`)
+    let pool2 = bloodspark.pool_with_capacity(256, 16384, 2048)
+    let dec = provide { std.sys.MemFs } {
+        let ckpt = bloodspark.checkpoint_new()
+        bloodspark.checkpoint_add_tensor(mut ckpt, "x_raw", x_raw)
+        bloodspark.checkpoint_add_linear(mut ckpt, "w_rec", w_rec)
+        bloodspark.checkpoint_add_linear(mut ckpt, "head", head)
+        bloodspark.checkpoint_add_tensor(mut ckpt, "g_vec", g_vec)
+        bloodspark.checkpoint_add_adamw(mut ckpt, "opt", opt)
+        bloodspark.save_checkpoint(pool, "g2_5_tied.bspk", ckpt)?
+        bloodspark.load_checkpoint(mut pool2, "g2_5_tied.bspk")?
+    }
+
+    let x2 = bloodspark.checkpoint_get_tensor(dec, "x_raw")?
+    let w_rec2 = bloodspark.checkpoint_get_linear(dec, "w_rec")?
+    let head2 = bloodspark.checkpoint_get_linear(dec, "head")?
+    let g_vec2 = bloodspark.checkpoint_get_tensor(dec, "g_vec")?
+    assert !w_rec2.has_bias && head2.has_bias
+
+    let opt2 = bloodspark.adamw_new(bloodspark.adamw_default(0.04))
+    bloodspark.checkpoint_restore_adamw_linear(dec, "opt", mut opt2, w_rec2)?
+    bloodspark.checkpoint_restore_adamw_linear(dec, "opt", mut opt2, head2)?
+    bloodspark.checkpoint_restore_adamw_param(dec, "opt", mut opt2, g_vec2)?
+    let mark2 = bloodspark.pool_mark(pool2)
+    let tape2 = bloodspark.tape_with_capacity(128)
+    let grads2 = bloodspark.grad_store_with_capacity(128)
+
+    // Step 27 on original pool vs reloaded pool2: must be IEEE-754 BIT-FOR-BIT IDENTICAL!
+    let orig_27 = warmed_g2_5_train_step_f32(mut pool, mut tape, mut grads, mut opt, mark, x_raw, targets, w_rec, head, g_vec)?
+    let res_27 = warmed_g2_5_train_step_f32(mut pool2, mut tape2, mut grads2, mut opt2, mark2, x2, targets, w_rec2, head2, g_vec2)?
+    assert std.f32.to_bits(orig_27) == std.f32.to_bits(res_27)
+
+    // Verify tape-free `linear_eval` matches autograd forward bit-for-bit!
+    bloodspark.tape_reset(mut tape2)
+    let fwd_logits = weight_tied_seq_forward_f32(mut pool2, mut tape2, x2, w_rec2, head2, g_vec2)?
+    let eval_logits = weight_tied_seq_eval_f32(mut pool2, x2, w_rec2, head2, g_vec2)?
+    let fd = bloodspark.data_f32(pool2, fwd_logits.tensor)?
+    let ed = bloodspark.data_f32(pool2, eval_logits)?
+    let k: u64 = 0
+    while k < 12 {
+        assert std.f32.to_bits(fd[k]) == std.f32.to_bits(ed[k])
+        k += 1
+    }
+    let preds = bloodspark.argmax_axis(pool2, eval_logits, 2)?
+    assert preds.len() == 4
+    let _ = dbg("S2.5.4 T1/T4 seam: first=$first_loss mid=$mid_loss step27_bit_exact=$res_27")
+}
+
+test "S2.5.4 (T3): pkg/verify central finite-difference gradcheck on randomized weight-tied + permute + slice + 1D matmul + 3D CE" {
+    let pool = bloodspark.pool_with_capacity(256, 512, 16384)
+    let mark = bloodspark.pool_mark(pool)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+    let eps: f64 = 1e-6
+
+    verify.property(verify.TrialOptions { trials: 20, name: "s2_5_4_weight_tied_seq_fd" }) { mut t =>
+        let x_vals = Vec.with_capacity<f64>(24)
+        let i: u64 = 0
+        while i < 24 {
+            x_vals.push((t.uint_span(0, 30).to_f64() - 15.0) * 0.1)
+            i += 1
+        }
+        let wr_vals = Vec.with_capacity<f64>(9)
+        let wh_vals = Vec.with_capacity<f64>(9)
+        let j: u64 = 0
+        while j < 9 {
+            wr_vals.push((t.uint_span(0, 20).to_f64() - 10.0) * 0.05)
+            wh_vals.push((t.uint_span(0, 20).to_f64() - 10.0) * 0.05)
+            j += 1
+        }
+        let bh_vals: [f64; 3] = [0.05, -0.05, 0.02]
+        let gv_vals: [f64; 3] = [
+            (t.uint_span(0, 16).to_f64() - 8.0) * 0.05,
+            (t.uint_span(0, 16).to_f64() - 8.0) * 0.05,
+            (t.uint_span(0, 16).to_f64() - 8.0) * 0.05,
+        ]
+        let targets: [u64; 4] = [
+            t.uint_span(0, 2),
+            t.uint_span(0, 2),
+            t.uint_span(0, 2),
+            t.uint_span(0, 2),
+        ]
+
+        // Analytic reverse-mode gradient for weight-tied `w_rec`
+        bloodspark.tape_reset(mut tape)
+        let xt = bloodspark.from_slice_f64(mut pool, [4, 2, 3], x_vals)?
+        let w_rec = bloodspark.linear_from_weight(bloodspark.from_slice_f64(mut pool, [3, 3], wr_vals)?)?
+        let head = bloodspark.linear_from_tensors(
+            bloodspark.from_slice_f64(mut pool, [3, 3], wh_vals)?,
+            bloodspark.from_slice_f64(mut pool, [3], bh_vals)?,
+        )?
+        let gvt = bloodspark.from_slice_f64(mut pool, [3], gv_vals)?
+        let logits = weight_tied_seq_forward_f64(mut pool, mut tape, xt, w_rec, head, gvt)?
+        let loss = bloodspark.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+        bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+        let rec_v = bloodspark.linear_bind(mut tape, w_rec)
+        let gwr_c = bloodspark.contiguous(mut pool, bloodspark.grad_of(grads, rec_v.w)?)?
+        let ana = Vec.with_capacity<f64>(9)
+        {
+            let s = bloodspark.data_f64(pool, gwr_c)?
+            let c: u64 = 0
+            while c < 9 { ana.push(s[c]); c += 1 }
+        }
+        bloodspark.pool_reset(mut pool, mark)
+
+        let ok = true
+        let p: u64 = 0
+        while p < 9 {
+            let work = Vec.with_capacity<f64>(9)
+            let q: u64 = 0
+            while q < 9 { work.push(wr_vals[q]); q += 1 }
+
+            work[p] = wr_vals[p] + eps
+            bloodspark.tape_reset(mut tape)
+            let xtp = bloodspark.from_slice_f64(mut pool, [4, 2, 3], x_vals)?
+            let wrp = bloodspark.linear_from_weight(bloodspark.from_slice_f64(mut pool, [3, 3], work)?)?
+            let hdp = bloodspark.linear_from_tensors(
+                bloodspark.from_slice_f64(mut pool, [3, 3], wh_vals)?,
+                bloodspark.from_slice_f64(mut pool, [3], bh_vals)?,
+            )?
+            let gvp = bloodspark.from_slice_f64(mut pool, [3], gv_vals)?
+            let lgp = weight_tied_seq_forward_f64(mut pool, mut tape, xtp, wrp, hdp, gvp)?
+            let lsp = bloodspark.cross_entropy_indices(mut pool, mut tape, lgp, targets)?
+            let fp = bloodspark.get_f64(pool, lsp.tensor, [])?
+            bloodspark.pool_reset(mut pool, mark)
+
+            work[p] = wr_vals[p] - eps
+            bloodspark.tape_reset(mut tape)
+            let xtm = bloodspark.from_slice_f64(mut pool, [4, 2, 3], x_vals)?
+            let wrm = bloodspark.linear_from_weight(bloodspark.from_slice_f64(mut pool, [3, 3], work)?)?
+            let hdm = bloodspark.linear_from_tensors(
+                bloodspark.from_slice_f64(mut pool, [3, 3], wh_vals)?,
+                bloodspark.from_slice_f64(mut pool, [3], bh_vals)?,
+            )?
+            let gvm = bloodspark.from_slice_f64(mut pool, [3], gv_vals)?
+            let lgm = weight_tied_seq_forward_f64(mut pool, mut tape, xtm, wrm, hdm, gvm)?
+            let lsm = bloodspark.cross_entropy_indices(mut pool, mut tape, lgm, targets)?
+            let fm = bloodspark.get_f64(pool, lsm.tensor, [])?
+            bloodspark.pool_reset(mut pool, mark)
+
+            let num = (fp - fm) / (2.0 * eps)
+            if abs_diff_f64(ana[p], num) >= 1e-7 {
+                ok = false
+            }
+            p += 1
+        }
+        ok
+    }
+}
