@@ -836,18 +836,20 @@ pub fn cpu_log_softmax_inner_f32(
             j += 1
         }
 
-        // Pass 3: SIMD x - (row_max + ln(sum))
-        let lse: f32 = row_max + std.f32.ln(sum)
-        let vlse = std.simd.f32x8.splat(lse)
+        // Pass 3: SIMD (x - row_max) - ln(sum) to avoid catastrophic cancellation at large |row_max|
+        let log_sum: f32 = std.f32.ln(sum)
+        let vmax_splat = std.simd.f32x8.splat(row_max)
+        let vls = std.simd.f32x8.splat(log_sum)
         let k: u64 = 0
         while k + 8 <= cols {
             let v = std.simd.f32x8.load_slice(slab, row_src + k)
-            let out = std.simd.f32x8.sub(v, vlse)
+            let shifted = std.simd.f32x8.sub(v, vmax_splat)
+            let out = std.simd.f32x8.sub(shifted, vls)
             std.simd.f32x8.store_slice(out, mut slab, row_dst + k)
             k += 8
         }
         while k < cols {
-            slab[row_dst + k] = slab[row_src + k] - lse
+            slab[row_dst + k] = (slab[row_src + k] - row_max) - log_sum
             k += 1
         }
 
@@ -896,18 +898,20 @@ pub fn cpu_log_softmax_inner_f64(
             j += 1
         }
 
-        // Pass 3: SIMD x - (row_max + ln(sum))
-        let lse: f64 = row_max + std.f64.ln(sum)
-        let vlse = std.simd.f64x4.splat(lse)
+        // Pass 3: SIMD (x - row_max) - ln(sum) to avoid catastrophic cancellation at large |row_max|
+        let log_sum: f64 = std.f64.ln(sum)
+        let vmax_splat = std.simd.f64x4.splat(row_max)
+        let vls = std.simd.f64x4.splat(log_sum)
         let k: u64 = 0
         while k + 4 <= cols {
             let v = std.simd.f64x4.load_slice(slab, row_src + k)
-            let out = std.simd.f64x4.sub(v, vlse)
+            let shifted = std.simd.f64x4.sub(v, vmax_splat)
+            let out = std.simd.f64x4.sub(shifted, vls)
             std.simd.f64x4.store_slice(out, mut slab, row_dst + k)
             k += 4
         }
         while k < cols {
-            slab[row_dst + k] = slab[row_src + k] - lse
+            slab[row_dst + k] = (slab[row_src + k] - row_max) - log_sum
             k += 1
         }
 
@@ -1121,13 +1125,13 @@ pub fn cpu_log_softmax_strided_f32(
             j += 1
         }
 
-        // Pass 3: x - (row_max + ln(sum))
-        let lse: f32 = row_max + std.f32.ln(sum)
+        // Pass 3: (x - row_max) - ln(sum) to avoid catastrophic cancellation at large |row_max|
+        let log_sum: f32 = std.f32.ln(sum)
         s_pos = src_base + src_off
         let d_pos = dst_base + dst_off
         let k: u64 = 0
         while k < axis_len {
-            slab[d_pos] = slab[s_pos] - lse
+            slab[d_pos] = (slab[s_pos] - row_max) - log_sum
             s_pos += src_axis_stride
             d_pos += dst_axis_stride
             k += 1
@@ -1201,13 +1205,13 @@ pub fn cpu_log_softmax_strided_f64(
             j += 1
         }
 
-        // Pass 3: x - (row_max + ln(sum))
-        let lse: f64 = row_max + std.f64.ln(sum)
+        // Pass 3: (x - row_max) - ln(sum) to avoid catastrophic cancellation at large |row_max|
+        let log_sum: f64 = std.f64.ln(sum)
         s_pos = src_base + src_off
         let d_pos = dst_base + dst_off
         let k: u64 = 0
         while k < axis_len {
-            slab[d_pos] = slab[s_pos] - lse
+            slab[d_pos] = (slab[s_pos] - row_max) - log_sum
             s_pos += src_axis_stride
             d_pos += dst_axis_stride
             k += 1
