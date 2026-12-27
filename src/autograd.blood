@@ -1,0 +1,1126 @@
+namespace bloodspark.autograd
+
+// ---------------------------------------------------------------------------
+// S2.1.1: Arena-Scoped Wengert Tape, Var, GradStore, sum_to_shape & Core VJPs
+//
+// Blood-native reverse-mode autograd architecture:
+//   - Flat Wengert tape (`Vec<TapeNode>`) is topologically sorted by construction:
+//     backward is a single reverse loop with 0 graph pointers, 0 refcounts, and
+//     0 dependency queues.
+//   - Single `StoragePool` + `step_mark` separates persistent parameters (below
+//     `step_mark`) from ephemeral activations and gradients (above `step_mark`).
+//     `pool_reset(mut pool, step_mark)` + `tape_reset(mut tape)` wipes the entire
+//     step in O(1) with 0 heap allocations once warmed.
+//   - Reusable `GradStore` (`tape_backward_into`) eliminates even the gradient
+//     vector allocation in warmed training loops (`@budget(max_heap_allocs: 0)`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct NonScalarBackward {
+    pub numel: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidNodeId {
+    pub node: u64
+    pub tape_len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MissingGrad {
+    pub node: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    Leaf
+    // S2.1.1: Binary elemwise, unary, scalar, full sum
+    Add
+    Sub
+    Mul
+    Div
+    Neg
+    Abs
+    Sqrt
+    Exp
+    Log
+    AddScalar
+    MulScalar
+    Sum
+    // S2.1.2: Reductions, activations, softmax
+    Mean
+    Max
+    SumAxis
+    MeanAxis
+    MaxAxis
+    Relu
+    Sigmoid
+    Tanh
+    Silu
+    Softmax
+    LogSoftmax
+    // S2.1.3: MatMul & views
+    MatMul
+    Transpose
+    Reshape
+    BroadcastTo
+    Unsqueeze
+    Squeeze
+}
+
+@derive(Eq, Show)
+pub struct Var {
+    pub tensor: bloodspark.tensor.Tensor
+    pub node: u64
+    pub requires_grad: bool
+}
+
+pub struct TapeNode {
+    pub op: OpKind
+    pub in0: u64
+    pub has_in0: bool
+    pub in0_rg: bool
+    pub in1: u64
+    pub has_in1: bool
+    pub in1_rg: bool
+    pub saved0: bloodspark.tensor.Tensor
+    pub saved1: bloodspark.tensor.Tensor
+    pub out: bloodspark.tensor.Tensor
+    pub axis0: u64
+    pub axis1: u64
+    pub keepdim: bool
+    pub scalar_f64: f64
+}
+
+pub struct Tape {
+    pub nodes: Vec<TapeNode>
+    pub used: u64
+}
+
+pub struct GradStore {
+    pub grads: Vec<bloodspark.tensor.Tensor>
+    pub present: Vec<bool>
+    pub len: u64
+}
+
+// ---------------------------------------------------------------------------
+// Stack-copy helpers (Tensor/Layout are intentionally non-Copy for borrow perf)
+// ---------------------------------------------------------------------------
+
+pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
+    bloodspark.layout.Layout {
+        rank: l.rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape: l.shape,
+        strides: l.strides,
+        contiguous: l.contiguous,
+    }
+}
+
+pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: layout_clone(t.layout),
+    }
+}
+
+pub fn var_clone(v: Var) -> Var {
+    Var {
+        tensor: tensor_clone(v.tensor),
+        node: v.node,
+        requires_grad: v.requires_grad,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tape & GradStore lifecycle (O(1) reset, 0 heap allocs once warmed)
+// ---------------------------------------------------------------------------
+
+pub fn tape_new() -> Tape {
+    Tape {
+        nodes: Vec.new<TapeNode>(),
+        used: 0,
+    }
+}
+
+pub fn tape_with_capacity(cap: u64) -> Tape {
+    Tape {
+        nodes: Vec.with_capacity<TapeNode>(cap),
+        used: 0,
+    }
+}
+
+pub fn tape_len(tape: Tape) -> u64 {
+    tape.used
+}
+
+pub fn tape_reset(mut tape: Tape) {
+    tape.used = 0
+}
+
+priv fn tape_push_raw(mut tape: Tape, move node: TapeNode) -> u64 {
+    let idx = tape.used
+    if idx < tape.nodes.len() {
+        tape.nodes[idx] = move node
+    } else {
+        tape.nodes.push(move node)
+    }
+    tape.used = idx + 1
+    idx
+}
+
+pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool) -> Var {
+    if !requires_grad {
+        return Var {
+            tensor: tensor_clone(t),
+            node: 0,
+            requires_grad: false,
+        }
+    }
+    let node = TapeNode {
+        op: .Leaf,
+        in0: 0,
+        has_in0: false,
+        in0_rg: false,
+        in1: 0,
+        has_in1: false,
+        in1_rg: false,
+        saved0: tensor_clone(t),
+        saved1: tensor_clone(t),
+        out: tensor_clone(t),
+        axis0: 0,
+        axis1: 0,
+        keepdim: false,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(t),
+        node: id,
+        requires_grad: true,
+    }
+}
+
+pub fn tape_param(mut tape: Tape, t: bloodspark.tensor.Tensor) -> Var {
+    tape_var(mut tape, t, true)
+}
+
+pub fn tape_const(mut tape: Tape, t: bloodspark.tensor.Tensor) -> Var {
+    tape_var(mut tape, t, false)
+}
+
+pub fn tape_push_unary(
+    mut tape: Tape,
+    op: OpKind,
+    a: Var,
+    out: bloodspark.tensor.Tensor,
+    axis0: u64,
+    axis1: u64,
+    keepdim: bool,
+    scalar_f64: f64,
+) -> Var {
+    if !a.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+        }
+    }
+    let node = TapeNode {
+        op,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: true,
+        in1: 0,
+        has_in1: false,
+        in1_rg: false,
+        saved0: tensor_clone(a.tensor),
+        saved1: tensor_clone(out),
+        out: tensor_clone(out),
+        axis0,
+        axis1,
+        keepdim,
+        scalar_f64,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+    }
+}
+
+pub fn tape_push_binary(
+    mut tape: Tape,
+    op: OpKind,
+    a: Var,
+    b: Var,
+    out: bloodspark.tensor.Tensor,
+) -> Var {
+    if !a.requires_grad && !b.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+        }
+    }
+    let node = TapeNode {
+        op,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: a.requires_grad,
+        in1: b.node,
+        has_in1: true,
+        in1_rg: b.requires_grad,
+        saved0: tensor_clone(a.tensor),
+        saved1: tensor_clone(b.tensor),
+        out: tensor_clone(out),
+        axis0: 0,
+        axis1: 0,
+        keepdim: false,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+    }
+}
+
+pub fn grad_store_new() -> GradStore {
+    GradStore {
+        grads: Vec.new<bloodspark.tensor.Tensor>(),
+        present: Vec.new<bool>(),
+        len: 0,
+    }
+}
+
+pub fn grad_store_with_capacity(cap: u64) -> GradStore {
+    GradStore {
+        grads: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
+        present: Vec.with_capacity<bool>(cap),
+        len: 0,
+    }
+}
+
+pub fn grad_has(store: GradStore, v: Var) -> bool {
+    if !v.requires_grad || v.node >= store.len {
+        return false
+    }
+    store.present[v.node]
+}
+
+pub fn grad_of(store: GradStore, v: Var) -> bloodspark.tensor.Tensor fails { MissingGrad } {
+    if !v.requires_grad || v.node >= store.len || !store.present[v.node] {
+        fail MissingGrad { node: v.node }
+    }
+    tensor_clone(store.grads[v.node])
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast Un-broadcasting (`sum_to_shape`) & Zero-Copy Scalar Broadcast
+// ---------------------------------------------------------------------------
+
+priv fn shapes_equal(a: bloodspark.layout.Layout, b: bloodspark.layout.Layout) -> bool {
+    if a.rank != b.rank {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.rank {
+        if a.shape[i] != b.shape[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Zero-copy broadcast of a 0-D scalar tensor to match `target` shape (stride-0 view).
+pub fn broadcast_scalar_to_layout(
+    scalar: bloodspark.tensor.Tensor,
+    target: bloodspark.layout.Layout,
+) -> bloodspark.tensor.Tensor {
+    let layout = bloodspark.layout.Layout {
+        rank: target.rank,
+        offset: scalar.layout.offset,
+        numel: target.numel,
+        shape: target.shape,
+        strides: [0; 8],
+        contiguous: target.numel <= 1,
+    }
+    bloodspark.tensor.Tensor {
+        id: scalar.id,
+        dtype: scalar.dtype,
+        layout,
+    }
+}
+
+// Collapse a gradient tensor back to `target`'s shape by summing over all axes
+// that were broadcast in the forward pass (leading prepended axes + unit dims).
+pub fn sum_to_shape(
+    mut pool: bloodspark.storage.StoragePool,
+    grad: bloodspark.tensor.Tensor,
+    target: bloodspark.layout.Layout,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if shapes_equal(grad.layout, target) {
+        return tensor_clone(grad)
+    }
+    if target.rank == 0 {
+        return bloodspark.ops.reduce.tensor_sum(mut pool, grad)?
+    }
+    let cur = tensor_clone(grad)
+    while cur.layout.rank > target.rank {
+        cur = bloodspark.ops.reduce.tensor_sum_axis(mut pool, cur, 0, false)?
+    }
+    let ax: u64 = 0
+    while ax < target.rank {
+        if target.shape[ax] == 1 && cur.layout.shape[ax] > 1 {
+            cur = bloodspark.ops.reduce.tensor_sum_axis(mut pool, cur, ax, true)?
+        }
+        ax += 1
+    }
+    cur
+}
+
+pub fn accumulate_grad(
+    mut pool: bloodspark.storage.StoragePool,
+    mut store: GradStore,
+    node_id: u64,
+    grad: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if !store.present[node_id] {
+        store.grads[node_id] = tensor_clone(grad)
+        store.present[node_id] = true
+    } else {
+        let existing = tensor_clone(store.grads[node_id])
+        let summed = bloodspark.ops.elemwise.tensor_add(mut pool, existing, grad)?
+        store.grads[node_id] = move summed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal VJP kernel for Abs: dout * sign(x) (0 at x == 0, matching PyTorch)
+// ---------------------------------------------------------------------------
+
+priv fn abs_vjp_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f32(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f32(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f32_slab[xb + i]
+        let dv = pool.f32_slab[db + i]
+        if xv > 0.0 {
+            pool.f32_slab[dst.base + i] = dv
+        } else if xv < 0.0 {
+            pool.f32_slab[dst.base + i] = -dv
+        } else {
+            pool.f32_slab[dst.base + i] = 0.0
+        }
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn abs_vjp_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f64(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f64(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f64_slab[xb + i]
+        let dv = pool.f64_slab[db + i]
+        if xv > 0.0 {
+            pool.f64_slab[dst.base + i] = dv
+        } else if xv < 0.0 {
+            pool.f64_slab[dst.base + i] = -dv
+        } else {
+            pool.f64_slab[dst.base + i] = 0.0
+        }
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
+// ---------------------------------------------------------------------------
+// S2.1.1 Differentiable Forward Ops: Binary Elemwise, Unary, Scalar, Full Sum
+// ---------------------------------------------------------------------------
+
+pub fn var_add(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    b: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let out = bloodspark.ops.elemwise.tensor_add(mut pool, a.tensor, b.tensor)?
+    tape_push_binary(mut tape, .Add, a, b, out)
+}
+
+pub fn var_sub(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    b: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let out = bloodspark.ops.elemwise.tensor_sub(mut pool, a.tensor, b.tensor)?
+    tape_push_binary(mut tape, .Sub, a, b, out)
+}
+
+pub fn var_mul(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    b: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let out = bloodspark.ops.elemwise.tensor_mul(mut pool, a.tensor, b.tensor)?
+    tape_push_binary(mut tape, .Mul, a, b, out)
+}
+
+pub fn var_div(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    b: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let out = bloodspark.ops.elemwise.tensor_div(mut pool, a.tensor, b.tensor)?
+    tape_push_binary(mut tape, .Div, a, b, out)
+}
+
+pub fn var_neg(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_neg(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Neg, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_abs(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_abs(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Abs, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_sqrt(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_sqrt(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Sqrt, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_exp(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_exp(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Exp, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_log(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_log(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Log, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_add_scalar_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    s: f32,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_add_scalar_f32(mut pool, a.tensor, s)?
+    tape_push_unary(mut tape, .AddScalar, a, out, 0, 0, false, s.to_f64())
+}
+
+pub fn var_add_scalar_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    s: f64,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_add_scalar_f64(mut pool, a.tensor, s)?
+    tape_push_unary(mut tape, .AddScalar, a, out, 0, 0, false, s)
+}
+
+pub fn var_mul_scalar_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    s: f32,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, a.tensor, s)?
+    tape_push_unary(mut tape, .MulScalar, a, out, 0, 0, false, s.to_f64())
+}
+
+pub fn var_mul_scalar_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    s: f64,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, a.tensor, s)?
+    tape_push_unary(mut tape, .MulScalar, a, out, 0, 0, false, s)
+}
+
+pub fn var_sum(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.reduce.tensor_sum(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Sum, a, out, 0, 0, false, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reverse-Mode Backward Engine (Single Reverse Loop, Zero Graph Overhead)
+// ---------------------------------------------------------------------------
+
+pub fn tape_backward_into(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: Tape,
+    loss: Var,
+    mut store: GradStore,
+) fails {
+    NonScalarBackward,
+    InvalidNodeId,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if loss.tensor.layout.numel != 1 {
+        fail NonScalarBackward { numel: loss.tensor.layout.numel }
+    }
+    if !loss.requires_grad {
+        store.len = 0
+        return
+    }
+    if loss.node >= tape.used {
+        fail InvalidNodeId { node: loss.node, tape_len: tape.used }
+    }
+
+    let n = tape.used
+    store.len = n
+    let i: u64 = 0
+    while i < n {
+        if i < store.present.len() {
+            store.present[i] = false
+        } else {
+            store.grads.push(tensor_clone(loss.tensor))
+            store.present.push(false)
+        }
+        i += 1
+    }
+
+    // Seed d(loss)/d(loss) = 1.0 with matching shape & dtype
+    let seed = match loss.tensor.dtype {
+        .F32 => {
+            let one = bloodspark.tensor.tensor_ones_f32(mut pool, [])?
+            broadcast_scalar_to_layout(one, loss.tensor.layout)
+        },
+        .F64 => {
+            let one = bloodspark.tensor.tensor_ones_f64(mut pool, [])?
+            broadcast_scalar_to_layout(one, loss.tensor.layout)
+        },
+    }
+    store.grads[loss.node] = move seed
+    store.present[loss.node] = true
+
+    // Walk backwards from loss.node down to 0
+    let idx = loss.node
+    loop {
+        if store.present[idx] {
+            let dout = tensor_clone(store.grads[idx])
+            let op = tape.nodes[idx].op
+            let in0 = tape.nodes[idx].in0
+            let in0_rg = tape.nodes[idx].in0_rg
+            let in1 = tape.nodes[idx].in1
+            let in1_rg = tape.nodes[idx].in1_rg
+
+            match op {
+                .Leaf => {},
+                .Add => {
+                    if in0_rg {
+                        let g0 = sum_to_shape(mut pool, dout, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = sum_to_shape(mut pool, dout, tape.nodes[idx].saved1.layout)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .Sub => {
+                    if in0_rg {
+                        let g0 = sum_to_shape(mut pool, dout, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let nd = bloodspark.ops.unary.tensor_neg(mut pool, dout)?
+                        let g1 = sum_to_shape(mut pool, nd, tape.nodes[idx].saved1.layout)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .Mul => {
+                    if in0_rg {
+                        let raw0 = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, tape.nodes[idx].saved1)?
+                        let g0 = sum_to_shape(mut pool, raw0, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let raw1 = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, tape.nodes[idx].saved0)?
+                        let g1 = sum_to_shape(mut pool, raw1, tape.nodes[idx].saved1.layout)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .Div => {
+                    if in0_rg {
+                        let raw0 = bloodspark.ops.elemwise.tensor_div(mut pool, dout, tape.nodes[idx].saved1)?
+                        let g0 = sum_to_shape(mut pool, raw0, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let num = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, tape.nodes[idx].saved0)?
+                        let neg_num = bloodspark.ops.unary.tensor_neg(mut pool, num)?
+                        let b2 = bloodspark.ops.elemwise.tensor_mul(mut pool, tape.nodes[idx].saved1, tape.nodes[idx].saved1)?
+                        let raw1 = bloodspark.ops.elemwise.tensor_div(mut pool, neg_num, b2)?
+                        let g1 = sum_to_shape(mut pool, raw1, tape.nodes[idx].saved1.layout)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .Neg => {
+                    if in0_rg {
+                        let g0 = bloodspark.ops.unary.tensor_neg(mut pool, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Abs => {
+                    if in0_rg {
+                        let g0 = match dout.dtype {
+                            .F32 => abs_vjp_f32(mut pool, tape.nodes[idx].saved0, dout)?,
+                            .F64 => abs_vjp_f64(mut pool, tape.nodes[idx].saved0, dout)?,
+                        }
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Sqrt => {
+                    if in0_rg {
+                        let two_out = match dout.dtype {
+                            .F32 => bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, tape.nodes[idx].out, 2.0)?,
+                            .F64 => bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, tape.nodes[idx].out, 2.0)?,
+                        }
+                        let g0 = bloodspark.ops.elemwise.tensor_div(mut pool, dout, two_out)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Exp => {
+                    if in0_rg {
+                        let g0 = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, tape.nodes[idx].out)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Log => {
+                    if in0_rg {
+                        let g0 = bloodspark.ops.elemwise.tensor_div(mut pool, dout, tape.nodes[idx].saved0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .AddScalar => {
+                    if in0_rg {
+                        accumulate_grad(mut pool, mut store, in0, dout)?
+                    }
+                },
+                .MulScalar => {
+                    if in0_rg {
+                        let s = tape.nodes[idx].scalar_f64
+                        let g0 = match dout.dtype {
+                            .F32 => bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, dout, s.to_f32())?,
+                            .F64 => bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, dout, s)?,
+                        }
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Sum => {
+                    if in0_rg {
+                        let g0 = broadcast_scalar_to_layout(dout, tape.nodes[idx].saved0.layout)
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                // S2.1.2 & S2.1.3 ops wired in next slices
+                .Mean => {},
+                .Max => {},
+                .SumAxis => {},
+                .MeanAxis => {},
+                .MaxAxis => {},
+                .Relu => {},
+                .Sigmoid => {},
+                .Tanh => {},
+                .Silu => {},
+                .Softmax => {},
+                .LogSoftmax => {},
+                .MatMul => {},
+                .Transpose => {},
+                .Reshape => {},
+                .BroadcastTo => {},
+                .Unsqueeze => {},
+                .Squeeze => {},
+            }
+        }
+
+        if idx == 0 {
+            break
+        }
+        idx -= 1
+    }
+}
+
+pub fn tape_backward(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: Tape,
+    loss: Var,
+) -> GradStore fails {
+    NonScalarBackward,
+    InvalidNodeId,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let store = grad_store_with_capacity(tape.used)
+    tape_backward_into(mut pool, tape, loss, mut store)?
+    store
+}
+
+// ---------------------------------------------------------------------------
+// S2.1.1 Tests (T1-T3): PyTorch Golden Parity, Fan-out, Zero-Alloc @budget,
+// and pkg/verify Finite-Difference Property Check
+// ---------------------------------------------------------------------------
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_elemwise_bwd_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    mut grads: GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    a_t: bloodspark.tensor.Tensor,
+    b_t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    NonScalarBackward,
+    InvalidNodeId,
+    MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+} {
+    tape_reset(mut tape)
+    let a = tape_param(mut tape, a_t)
+    let b = tape_param(mut tape, b_t)
+    let t1 = var_add(mut pool, mut tape, a, b)?
+    let t2 = var_sub(mut pool, mut tape, a, b)?
+    let t3 = var_mul(mut pool, mut tape, t1, t2)?
+    let t3s = var_mul_scalar_f32(mut pool, mut tape, t3, 0.1)?
+    let t4 = var_exp(mut pool, mut tape, t3s)?
+    let loss = var_sum(mut pool, mut tape, t4)?
+    tape_backward_into(mut pool, tape, loss, mut grads)?
+    let ga = grad_of(grads, a)?
+    let ga_slice = bloodspark.tensor.tensor_data_f32(pool, ga)?
+    let v = ga_slice[0]
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    v
+}
+
+test "S2.1.1 (T2): PyTorch golden oracle for elemwise + broadcast + unary + scalar (f64 & f32)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = tape_new()
+
+    // f64 golden test
+    let a_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [1.5, -2.0, 0.5, 3.0, 1.25, -0.75],
+    )?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [0.5, 2.0, -1.0])?
+    let a = tape_param(mut tape, a_t)
+    let b = tape_param(mut tape, b_t)
+
+    let t1 = var_add(mut pool, mut tape, a, b)?
+    let t2 = var_sub(mut pool, mut tape, a, b)?
+    let b2 = var_mul_scalar_f64(mut pool, mut tape, b, 2.0)?
+    let t3 = var_add_scalar_f64(mut pool, mut tape, b2, 3.0)?
+    let t12 = var_mul(mut pool, mut tape, t1, t2)?
+    let t4 = var_div(mut pool, mut tape, t12, t3)?
+    let t4a = var_abs(mut pool, mut tape, t4)?
+    let t4p = var_add_scalar_f64(mut pool, mut tape, t4a, 0.25)?
+    let t5 = var_sqrt(mut pool, mut tape, t4p)?
+    let e5 = var_exp(mut pool, mut tape, t5)?
+    let e5p = var_add_scalar_f64(mut pool, mut tape, e5, 1.0)?
+    let l5 = var_log(mut pool, mut tape, e5p)?
+    let half_l5 = var_mul_scalar_f64(mut pool, mut tape, l5, 0.5)?
+    let neg_a = var_neg(mut pool, mut tape, a)?
+    let t6 = var_sub(mut pool, mut tape, half_l5, neg_a)?
+    let loss = var_sum(mut pool, mut tape, t6)?
+    let grads = tape_backward(mut pool, tape, loss)?
+
+    let loss_val = bloodspark.tensor.tensor_get_f64(pool, loss.tensor, [])?
+    assert abs_diff_f64(loss_val, 7.300192006146648) < 1e-12
+
+    let ga = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, a)?)?
+    let gb = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, b)?)?
+    let exp_ga: [f64; 6] = [
+        1.15240271640227,
+        1.0,
+        0.8172353553425,
+        1.19852670292541,
+        0.92100891711672,
+        1.31485766103698,
+    ]
+    let exp_gb: [f64; 3] = [-0.27944864897219, 0.10438107381004, -1.24315343995547]
+
+    let max_err: f64 = 0.0
+    let i: u64 = 0
+    while i < 6 {
+        let e = abs_diff_f64(ga[i], exp_ga[i])
+        if e > max_err { max_err = e }
+        assert e < 1e-12
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let e = abs_diff_f64(gb[j], exp_gb[j])
+        if e > max_err { max_err = e }
+        assert e < 1e-12
+        j += 1
+    }
+
+    // f32 parity check
+    let a32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.5, -2.0, 0.5, 3.0, 1.25, -0.75],
+    )?
+    let b32_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [0.5, 2.0, -1.0])?
+    tape_reset(mut tape)
+    let a32 = tape_param(mut tape, a32_t)
+    let b32 = tape_param(mut tape, b32_t)
+    let u1 = var_add(mut pool, mut tape, a32, b32)?
+    let u2 = var_sub(mut pool, mut tape, a32, b32)?
+    let ub2 = var_mul_scalar_f32(mut pool, mut tape, b32, 2.0)?
+    let u3 = var_add_scalar_f32(mut pool, mut tape, ub2, 3.0)?
+    let u12 = var_mul(mut pool, mut tape, u1, u2)?
+    let u4 = var_div(mut pool, mut tape, u12, u3)?
+    let u4a = var_abs(mut pool, mut tape, u4)?
+    let u4p = var_add_scalar_f32(mut pool, mut tape, u4a, 0.25)?
+    let u5 = var_sqrt(mut pool, mut tape, u4p)?
+    let ue5 = var_exp(mut pool, mut tape, u5)?
+    let ue5p = var_add_scalar_f32(mut pool, mut tape, ue5, 1.0)?
+    let ul5 = var_log(mut pool, mut tape, ue5p)?
+    let uhalf = var_mul_scalar_f32(mut pool, mut tape, ul5, 0.5)?
+    let uneg_a = var_neg(mut pool, mut tape, a32)?
+    let u6 = var_sub(mut pool, mut tape, uhalf, uneg_a)?
+    let loss32 = var_sum(mut pool, mut tape, u6)?
+    let grads32 = tape_backward(mut pool, tape, loss32)?
+    let ga32 = bloodspark.tensor.tensor_data_f32(pool, grad_of(grads32, a32)?)?
+    let gb32 = bloodspark.tensor.tensor_data_f32(pool, grad_of(grads32, b32)?)?
+    let k: u64 = 0
+    while k < 6 {
+        assert abs_diff_f32(ga32[k], exp_ga[k].to_f32()) < 1e-5
+        k += 1
+    }
+    let m: u64 = 0
+    while m < 3 {
+        assert abs_diff_f32(gb32[m], exp_gb[m].to_f32()) < 1e-5
+        m += 1
+    }
+    let _ = dbg("S2.1.1 golden: loss=$loss_val max_f64_err=$max_err")
+}
+
+test "S2.1.1 (T1): Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0) and error guards" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 64)
+    let tape = tape_with_capacity(64)
+    let grads = grad_store_with_capacity(64)
+
+    let a_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3], [1.0, -0.5, 2.0, 0.25, 1.5, -1.0])?
+    let b_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [0.5, -0.25, 1.0])?
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up once so slab + tape + grad store capacities are populated
+    tape_reset(mut tape)
+    let wa = tape_param(mut tape, a_t)
+    let wb = tape_param(mut tape, b_t)
+    let wt1 = var_add(mut pool, mut tape, wa, wb)?
+    let wt2 = var_sub(mut pool, mut tape, wa, wb)?
+    let wt3 = var_mul(mut pool, mut tape, wt1, wt2)?
+    let wt3s = var_mul_scalar_f32(mut pool, mut tape, wt3, 0.1)?
+    let wt4 = var_exp(mut pool, mut tape, wt3s)?
+    let wloss = var_sum(mut pool, mut tape, wt4)?
+    tape_backward_into(mut pool, tape, wloss, mut grads)?
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+
+    // 20 steps under strict @budget(max_heap_allocs: 0)
+    let ref_v = warmed_elemwise_bwd_step(mut pool, mut tape, mut grads, step_mark, a_t, b_t)?
+    let step: u64 = 0
+    while step < 20 {
+        let v = warmed_elemwise_bwd_step(mut pool, mut tape, mut grads, step_mark, a_t, b_t)?
+        assert std.f32.to_bits(v) == std.f32.to_bits(ref_v)
+        step += 1
+    }
+
+    // Negative test: NonScalarBackward on non-scalar loss
+    tape_reset(mut tape)
+    let pa = tape_param(mut tape, a_t)
+    let caught_non_scalar: bool = try {
+        let _ = tape_backward(mut pool, tape, pa)?
+        false
+    } catch {
+        NonScalarBackward { .. } => true
+        InvalidNodeId { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+    }
+    assert caught_non_scalar == true
+    let _ = dbg("S2.1.1 T1: 20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")
+}
+
+priv fn poly_exp_scalar(v: f64) -> f64 {
+    v * v + std.f64.exp(0.3 * v)
+}
+
+test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcendental graph" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 64, 4096)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tape = tape_with_capacity(64)
+    let grads = grad_store_with_capacity(64)
+    let eps: f64 = 1e-6
+
+    verify.property(verify.TrialOptions { trials: 40, name: "s2_1_1_fanout_fd" }) { mut t =>
+        let x0 = (t.uint_span(0, 40).to_f64() - 20.0) * 0.1
+        let x1 = (t.uint_span(0, 40).to_f64() - 20.0) * 0.1
+
+        tape_reset(mut tape)
+        let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [x0, x1])?
+        let x = tape_param(mut tape, xt)
+        // f(x) = sum(x*x + exp(0.3*x)) -> df/dx_i = 2*x_i + 0.3*exp(0.3*x_i)
+        let sq = var_mul(mut pool, mut tape, x, x)?
+        let x03 = var_mul_scalar_f64(mut pool, mut tape, x, 0.3)?
+        let ex = var_exp(mut pool, mut tape, x03)?
+        let sum_in = var_add(mut pool, mut tape, sq, ex)?
+        let loss = var_sum(mut pool, mut tape, sum_in)?
+        tape_backward_into(mut pool, tape, loss, mut grads)?
+        let gx = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, x)?)?
+
+        let fd0 = (poly_exp_scalar(x0 + eps) - poly_exp_scalar(x0 - eps)) / (2.0 * eps)
+        let fd1 = (poly_exp_scalar(x1 + eps) - poly_exp_scalar(x1 - eps)) / (2.0 * eps)
+        let ok = abs_diff_f64(gx[0], fd0) < 1e-7 && abs_diff_f64(gx[1], fd1) < 1e-7
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
+}
