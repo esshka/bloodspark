@@ -67,6 +67,7 @@ flowchart LR
   A2 --> G2_1["G2.1: Arena-Scoped Wengert Tape & Core VJPs (O(1) drop) + [Bench]"]
   G2_1 --> S2_1_1["S2.1.1: Arena Wengert Tape, Var, GradStore, sum_to_shape & Elemwise/Unary VJPs"]
   G2_1 --> S2_1_2["S2.1.2: Reduction (sum/mean/max) & Activation/Softmax VJPs"]
+  S2_1_2 -.-> U2_1_2["Upgrade: Zero-copy stride-0 broadcast dout fast-path in direct-slab VJPs (relu/sigmoid/tanh/silu/abs)"]
   G2_1 --> S2_1_3["S2.1.3: MatMul (2D/N-D) & View VJPs + [Bench] 4-way Autograd"]
   S2_1_3 -.-> U2_1_3["Upgrade: Zero-copy transposed GEMM in vjp_matmul + BLIS packing (beat NP 53us / PT MKL 178us)"]
   G2_1 --> S2_1_4["S2.1.4: [Test] Seam + Regression (T1-T4 0-alloc MLP autograd & parity)"]
@@ -97,11 +98,13 @@ flowchart LR
   UPR -.-> UPR2["PR: Vec.resize_uninit / extend_zeroed (avoid zero-fill push loop before overwrite)"]
   UPR -.-> UPR3["PR: std.simd f32x8<->i32x8 bitcast & ldexp (unblocks pure-Blood 8-wide SIMD exp/tanh)"]
   UPR -.-> UPR4["PR: Optimize std.f32.exp scalar polynomial (currently 1.62ms vs glibc expf 0.75ms)"]
+  UPR -.-> UPR5["PR: Two-phase mut borrows for nested calls (var_relu(mut pool, mut tape, var_add(mut pool, mut tape, a, b)?))"]
+  UPR -.-> UPR6["PR: Effect-polymorphic higher-order fn params (generic gradcheck(f) over arbitrary fails rows)"]
 
   %% ===== Status Classes =====
   class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,G2_0,S2_1_1,S2_1_2,S2_1_3 locked;
   class A2,G2_1,S2_1_4,G2_2,S2_2_1,S2_2_2 active;
   class G2_3,G2_4 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_3,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4 parked;
+  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6 parked;
 ```
