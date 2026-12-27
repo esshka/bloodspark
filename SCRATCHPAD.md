@@ -135,3 +135,12 @@
     - `mlp_bwd_b32_h64` (`32x64->64->16`): **Blood `66.70 µs`** (**`1.39×` faster than PyTorch `92.81 µs`**, **`1.35×` faster than hand-written C `90.22 µs`**, **`1.38×` faster than Rust `92.07 µs`**; NumPy `53.28 µs`).
     - `mlp_bwd_b64_h128` (`64x128->128->32`): **Blood `360.52 µs`** (**`1.54×` faster than C `556.06 µs`**, **`1.62×` faster than Rust `584.94 µs`**; NumPy `141.07 µs`, PyTorch MKL `178.05 µs`).
     - Parked `U2_1_3`: Zero-copy transposed GEMM in `vjp_matmul` + BLIS packing to close gap to NumPy/PyTorch MKL on larger shapes.
+- **`S2.1.1`–`S2.1.3` LOCKED; `S2.1.4` + `G2.2` (`S2.2.1`–`S2.2.2`) + `AutogradCritic` Audit Built & Verified (awaiting user lock):**
+  - **`AutogradCritic` Adversarial Review Caught & Fixed 4 Real Edge-Case Bugs:**
+    1. `sum_to_shape` (`src/autograd.blood`): fixed `1 -> 0` empty-dim broadcast (`cur.layout.shape[ax] != 1` instead of `> 1`).
+    2. `.Div` VJP (`src/autograd.blood`): rewrote `-(dout * a) / (b * b)` as `-(dout / b) * (a / b)` to prevent premature `b * b` overflow in `f32`/`f64`.
+    3. `abs_vjp_{f32,f64}` (`src/autograd.blood`): preserve `NaN` inputs instead of silently zeroing them (matches PyTorch `sign(NaN) = NaN`).
+    4. `vjp_mean_axis` (`src/autograd_reduce_act.blood`): added explicit `axis >= x.layout.rank` bounds check before indexing `x.layout.shape[axis]`.
+  - **`S2.1.4` (`src/g2_1_seam_tests.blood`):** `T1–T4` Gate 2.1 closing seam — 25-step `@budget(max_heap_allocs: 0)` 2-layer SiLU + LogSoftmax MLP forward+backward+`pool_reset` (`f32` + `f64`, bit-exact weights), PyTorch golden oracle (`loss = 0.6455684595779055`, `< 1e-12` `f64` / `< 1e-5` `f32`), 50-trial `pkg/verify` linearity/chain-rule/isolation laws, and typed error guards (`NonScalarBackward`, `InvalidNodeId`, `MissingGrad`).
+  - **`G2.2` (`src/gradcheck.blood`, `S2.2.1` + `S2.2.2`):** Reusable `f64` central finite-difference differential grad-checker (`GradCheckConfig`, `GradCheckReport`, `compare_analytic_vs_numeric`, `gradcheck_unary_f64`, `gradcheck_binary_f64`) proving **all 29 Arc 2 VJPs** across 125+ random `pkg/verify` trials (broadcasts, non-contiguous views, 2D/3D batched matmul, reductions, activations, softmax/log_softmax) + mutant-VJP catch proof (`1e-3` perturbation pinned to exact `worst_index`).
+  - **Release Gate:** `blood check` (`ok`), `blood lint` (`0 lint findings`), `blood test --release` (**`75/75 passed`**, 0 failed).
