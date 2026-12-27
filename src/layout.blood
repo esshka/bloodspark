@@ -23,6 +23,54 @@ pub struct IndexOutOfBounds {
     pub dim: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct AxisOutOfBounds {
+    pub axis: u64
+    pub rank: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliceOutOfBounds {
+    pub axis: u64
+    pub start: u64
+    pub len: u64
+    pub step: u64
+    pub dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BroadcastIncompatible {
+    pub src_rank: u64
+    pub dst_rank: u64
+    pub axis: u64
+    pub src_dim: u64
+    pub dst_dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapeMismatch {
+    pub expected_numel: u64
+    pub got_numel: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct NonContiguousView {
+    pub numel: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidPermute {
+    pub rank: u64
+    pub got_len: u64
+    pub bad_axis: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CannotSqueezeNonUnitDim {
+    pub axis: u64
+    pub dim: u64
+}
+
 @derive(Eq, Show)
 pub struct Layout {
     pub rank: u64
@@ -125,6 +173,332 @@ pub fn layout_flat_index(
     acc
 }
 
+// ---------------------------------------------------------------------------
+// S1.1.2: Zero-Copy Layout Views (transpose, slice, broadcast_to, view)
+// ---------------------------------------------------------------------------
+
+// Swap two axes in O(1) without copying data (PyTorch `x.transpose(d0, d1)`).
+pub fn layout_transpose(l: Layout, d0: u64, d1: u64) -> Layout fails { AxisOutOfBounds } {
+    if d0 >= l.rank {
+        fail AxisOutOfBounds { axis: d0, rank: l.rank }
+    }
+    if d1 >= l.rank {
+        fail AxisOutOfBounds { axis: d1, rank: l.rank }
+    }
+    if d0 == d1 {
+        return Layout {
+            rank: l.rank,
+            offset: l.offset,
+            numel: l.numel,
+            shape: l.shape,
+            strides: l.strides,
+            contiguous: l.contiguous,
+        }
+    }
+    let shape = l.shape
+    let strides = l.strides
+    let tmp_dim = shape[d0]
+    shape[d0] = shape[d1]
+    shape[d1] = tmp_dim
+    let tmp_stride = strides[d0]
+    strides[d0] = strides[d1]
+    strides[d1] = tmp_stride
+
+    let contiguous = compute_contiguous(l.rank, l.numel, shape, strides)
+    Layout {
+        rank: l.rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Slice a sub-range along one axis in O(1) (PyTorch `x.narrow(axis, start, len)` + step).
+pub fn layout_slice(
+    l: Layout,
+    axis: u64,
+    start: u64,
+    len: u64,
+    step: u64,
+) -> Layout fails { AxisOutOfBounds, SliceOutOfBounds } {
+    if axis >= l.rank {
+        fail AxisOutOfBounds { axis, rank: l.rank }
+    }
+    let dim = l.shape[axis]
+    if step == 0 {
+        fail SliceOutOfBounds { axis, start, len, step, dim }
+    }
+    if len == 0 {
+        if start > dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+    } else {
+        if start >= dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+        let span = (len - 1) * step
+        if start + span >= dim {
+            fail SliceOutOfBounds { axis, start, len, step, dim }
+        }
+    }
+
+    let shape = l.shape
+    let strides = l.strides
+    let new_offset = l.offset + start * strides[axis]
+    shape[axis] = len
+    strides[axis] = strides[axis] * step
+
+    let numel = compute_numel(l.rank, shape)
+    let contiguous = compute_contiguous(l.rank, numel, shape, strides)
+    Layout {
+        rank: l.rank,
+        offset: new_offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Broadcast to `target` by aligning from the right and setting expanded axes to stride 0
+// (PyTorch `x.expand(target)`).
+pub fn layout_broadcast_to(
+    l: Layout,
+    target: [u64],
+) -> Layout fails { RankOverflow, BroadcastIncompatible } {
+    if target.len() > 8 {
+        fail RankOverflow { got: target.len(), max: 8 }
+    }
+    let dst_rank = target.len()
+    if dst_rank < l.rank {
+        fail BroadcastIncompatible {
+            src_rank: l.rank,
+            dst_rank,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 0,
+        }
+    }
+    let pad = dst_rank - l.rank
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+
+    let i: u64 = 0
+    while i < dst_rank {
+        let td = target[i]
+        if i < pad {
+            shape[i] = td
+            strides[i] = 0
+        } else {
+            let src_i = i - pad
+            let sd = l.shape[src_i]
+            if sd == td {
+                shape[i] = td
+                strides[i] = l.strides[src_i]
+            } else if sd == 1 {
+                shape[i] = td
+                strides[i] = 0
+            } else {
+                fail BroadcastIncompatible {
+                    src_rank: l.rank,
+                    dst_rank,
+                    axis: i,
+                    src_dim: sd,
+                    dst_dim: td,
+                }
+            }
+        }
+        i += 1
+    }
+
+    let numel = compute_numel(dst_rank, shape)
+    let contiguous = compute_contiguous(dst_rank, numel, shape, strides)
+    Layout {
+        rank: dst_rank,
+        offset: l.offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Strict zero-copy reshape (PyTorch `x.view(new_dims)`):
+// Requires contiguity and preserves `l.offset` (critical for views of contiguous slices).
+pub fn layout_view(
+    l: Layout,
+    new_dims: [u64],
+) -> Layout fails { RankOverflow, ShapeMismatch, NonContiguousView } {
+    if new_dims.len() > 8 {
+        fail RankOverflow { got: new_dims.len(), max: 8 }
+    }
+    let rank = new_dims.len()
+    let shape: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < rank {
+        shape[i] = new_dims[i]
+        i += 1
+    }
+    let new_numel = compute_numel(rank, shape)
+    if new_numel != l.numel {
+        fail ShapeMismatch { expected_numel: l.numel, got_numel: new_numel }
+    }
+    if !l.contiguous {
+        fail NonContiguousView { numel: l.numel }
+    }
+
+    let strides: [u64; 8] = [0; 8]
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    Layout {
+        rank,
+        offset: l.offset,
+        numel: new_numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+// Insert a size-1 dimension at `axis` (0 <= axis <= l.rank) in O(1) (PyTorch `x.unsqueeze(axis)`).
+// Matches PyTorch's stride convention: inserted stride = (axis == rank ? 1 : strides[axis] * shape[axis]).
+pub fn layout_unsqueeze(
+    l: Layout,
+    axis: u64,
+) -> Layout fails { RankOverflow, AxisOutOfBounds } {
+    if l.rank >= 8 {
+        fail RankOverflow { got: l.rank + 1, max: 8 }
+    }
+    if axis > l.rank {
+        fail AxisOutOfBounds { axis, rank: l.rank }
+    }
+    let new_rank = l.rank + 1
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let inserted_stride: u64 = if axis == l.rank {
+        1
+    } else {
+        l.strides[axis] * l.shape[axis]
+    }
+    let i: u64 = 0
+    while i < new_rank {
+        if i < axis {
+            shape[i] = l.shape[i]
+            strides[i] = l.strides[i]
+        } else if i == axis {
+            shape[i] = 1
+            strides[i] = inserted_stride
+        } else {
+            shape[i] = l.shape[i - 1]
+            strides[i] = l.strides[i - 1]
+        }
+        i += 1
+    }
+    let contiguous = compute_contiguous(new_rank, l.numel, shape, strides)
+    Layout {
+        rank: new_rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Remove a size-1 dimension at `axis` in O(1) (PyTorch `x.squeeze(axis)`).
+// Fails with `CannotSqueezeNonUnitDim` if `shape[axis] != 1`.
+pub fn layout_squeeze(
+    l: Layout,
+    axis: u64,
+) -> Layout fails { AxisOutOfBounds, CannotSqueezeNonUnitDim } {
+    if axis >= l.rank {
+        fail AxisOutOfBounds { axis, rank: l.rank }
+    }
+    if l.shape[axis] != 1 {
+        fail CannotSqueezeNonUnitDim { axis, dim: l.shape[axis] }
+    }
+    let new_rank = l.rank - 1
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < new_rank {
+        if i < axis {
+            shape[i] = l.shape[i]
+            strides[i] = l.strides[i]
+        } else {
+            shape[i] = l.shape[i + 1]
+            strides[i] = l.strides[i + 1]
+        }
+        i += 1
+    }
+    let contiguous = compute_contiguous(new_rank, l.numel, shape, strides)
+    Layout {
+        rank: new_rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Reorder all axes in O(rank) without copying data (PyTorch `x.permute(order)`).
+// Validates that `order` is a true permutation of `0..l.rank` (no OOB or duplicates).
+pub fn layout_permute(
+    l: Layout,
+    order: [u64],
+) -> Layout fails { InvalidPermute } {
+    if order.len() != l.rank {
+        fail InvalidPermute { rank: l.rank, got_len: order.len(), bad_axis: 0 }
+    }
+    let seen: [bool; 8] = [false; 8]
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < l.rank {
+        let ax = order[i]
+        if ax >= l.rank || seen[ax] {
+            fail InvalidPermute { rank: l.rank, got_len: order.len(), bad_axis: ax }
+        }
+        seen[ax] = true
+        shape[i] = l.shape[ax]
+        strides[i] = l.strides[ax]
+        i += 1
+    }
+    let contiguous = compute_contiguous(l.rank, l.numel, shape, strides)
+    Layout {
+        rank: l.rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+// Internal aliasing check: returns true if any axis with dim > 1 has stride 0
+// (i.e. multiple logical coordinates point to the same RAM slot, so in-place writes are unsafe).
+pub fn layout_has_zero_stride(l: Layout) -> bool {
+    let i: u64 = 0
+    while i < l.rank {
+        if l.shape[i] > 1 && l.strides[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds } {
     let l = layout_contiguous([2, 3, 4])?
@@ -187,4 +561,214 @@ test "S1.1.1: typed fails catch RankOverflow and IndexOutOfBounds" {
     assert oob_axis == 0
 
     let _ = dbg("typed_fails: rank_overflow_got=$over oob_axis=$oob_axis")
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_views_chain() -> u64 fails {
+    RankOverflow,
+    AxisOutOfBounds,
+    SliceOutOfBounds,
+    BroadcastIncompatible,
+    ShapeMismatch,
+    NonContiguousView,
+    InvalidPermute,
+    CannotSqueezeNonUnitDim,
+    IndexOutOfBounds,
+} {
+    let base = layout_contiguous([2, 3])?
+    let t = layout_transpose(base, 0, 1)?
+    let s = layout_slice(base, 1, 1, 2, 1)?
+    let b = layout_broadcast_to(layout_contiguous([3])?, [2, 3])?
+    let v = layout_view(base, [3, 2])?
+    let p = layout_permute(base, [1, 0])?
+    let u = layout_unsqueeze(p, 1)?
+    let sq = layout_squeeze(u, 1)?
+    let alias_bit: u64 = if layout_has_zero_stride(b) && !layout_has_zero_stride(sq) { 1 } else { 0 }
+    layout_flat_index(t, [2, 1])?
+        + layout_flat_index(s, [1, 0])?
+        + layout_flat_index(b, [1, 2])?
+        + layout_flat_index(v, [2, 1])?
+        + alias_bit
+}
+
+test "S1.1.2: zero-copy transpose, slice, broadcast_to, offset-preserving view, and typed fails" {
+    let ram: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+    let x = layout_contiguous([2, 3])?
+
+    // 1. transpose: [2,3] -> [3,2], strides [1,3], (2,1) -> idx 5 (60.0)
+    let xt = layout_transpose(x, 0, 1)?
+    let idx_t = layout_flat_index(xt, [2, 1])?
+    assert xt.contiguous == false && idx_t == 5 && ram[idx_t] == 60.0
+
+    // 2. slice: x[:, 1:3] -> offset=1, shape=[2,2], strides=[3,1], (1,0) -> idx 4 (50.0)
+    let xs = layout_slice(x, 1, 1, 2, 1)?
+    let idx_s = layout_flat_index(xs, [1, 0])?
+    assert xs.offset == 1 && xs.contiguous == false && idx_s == 4 && ram[idx_s] == 50.0
+
+    // 3. broadcast_to: [3] -> [2,3] with stride 0 on row axis
+    let bias: Vec<f32> = [1.0, 2.0, 3.0]
+    let b = layout_broadcast_to(layout_contiguous([3])?, [2, 3])?
+    let b02 = layout_flat_index(b, [0, 2])?
+    let b12 = layout_flat_index(b, [1, 2])?
+    assert b.strides[0] == 0 && b.strides[1] == 1 && b02 == 2 && b12 == 2
+    assert bias[b02] == 3.0 && bias[b12] == 3.0
+
+    // 4. offset-preserving view on contiguous outer slice x[1:2, :] (offset=3) -> view([3])
+    let row1 = layout_slice(x, 0, 1, 1, 1)?
+    let row1_1d = layout_view(row1, [3])?
+    let r1_0 = layout_flat_index(row1_1d, [0])?
+    let r1_2 = layout_flat_index(row1_1d, [2])?
+    assert row1.contiguous == true && row1_1d.offset == 3
+    assert r1_0 == 3 && ram[r1_0] == 40.0 && r1_2 == 5 && ram[r1_2] == 60.0
+
+    // 5. typed fails: non-contiguous view & incompatible broadcast
+    let bad_view: u64 = try {
+        let _ = layout_view(xt, [6])?
+        0
+    } catch {
+        NonContiguousView { numel } => numel
+        RankOverflow { .. } => 99
+        ShapeMismatch { .. } => 98
+    }
+    assert bad_view == 6
+
+    let bad_bcast: u64 = try {
+        let _ = layout_broadcast_to(x, [2, 4])?
+        0
+    } catch {
+        BroadcastIncompatible { axis, .. } => axis
+        RankOverflow { .. } => 99
+    }
+    assert bad_bcast == 1
+
+    // 6. @budget zero-alloc proof across all 4 view ops
+    let allocs_before = std.perf.heap_allocs()
+    let sum_idx = zero_alloc_views_chain()?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert sum_idx == 17 && allocs_delta == 0
+
+    let _ = dbg("transpose [3,2] strides=[${xt.strides[0]},${xt.strides[1]}] [2,1]->idx=$idx_t(${ram[idx_t]})")
+    let _ = dbg("slice [2,2] off=${xs.offset} strides=[${xs.strides[0]},${xs.strides[1]}] [1,0]->idx=$idx_s(${ram[idx_s]})")
+    let _ = dbg("bcast [3]->[2,3] strides=[${b.strides[0]},${b.strides[1]}] [0,2]->$b02 [1,2]->$b12")
+    let _ = dbg("view_slice off=${row1_1d.offset} [0]->idx=$r1_0(${ram[r1_0]}) [2]->idx=$r1_2(${ram[r1_2]}) | heap_allocs=$allocs_delta")
+}
+
+test "S1.1.2: pkg/verify proves transpose involution & broadcast stride-0 across 200 trials" {
+    let trials_done: u64 = 0
+    verify.property(verify.TrialOptions { trials: 200, name: "layout_view_laws" }) { mut t =>
+        let d0 = t.uint_span(1, 6)
+        let d1 = t.uint_span(1, 6)
+        let d2 = t.uint_span(1, 6)
+        let ax0 = t.uint_span(0, 2)
+        let ax1 = t.uint_span(0, 2)
+
+        let ok = try {
+            let base = layout_contiguous([d0, d1, d2])?
+            let t1 = layout_transpose(base, ax0, ax1)?
+            let t2 = layout_transpose(t1, ax0, ax1)?
+            let inv_ok = t2 == base
+
+            let row = layout_contiguous([1, d2])?
+            let b = layout_broadcast_to(row, [d0, d2])?
+            let c = t.uint_span(0, d2 - 1)
+            let r_a = t.uint_span(0, d0 - 1)
+            let r_b = t.uint_span(0, d0 - 1)
+            let bcast_ok = layout_flat_index(b, [r_a, c])? == layout_flat_index(b, [r_b, c])?
+            inv_ok && bcast_ok
+        } catch {
+            RankOverflow { .. } => false
+            AxisOutOfBounds { .. } => false
+            BroadcastIncompatible { .. } => false
+            IndexOutOfBounds { .. } => false
+        }
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 200
+    let _ = dbg("pkg/verify layout_view_laws passed across $trials_done random 3D shapes")
+}
+
+test "S1.1.2: PyTorch golden oracle for permute, unsqueeze, squeeze, broadcast, and 4-op chain" {
+    // Independent ground truth generated from PyTorch 2.16.0:
+    //   x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    let ram: Vec<f32> = Vec.with_capacity<f32>(24)
+    let init_i: u64 = 0
+    while init_i < 24 {
+        ram.push(init_i.to_f32())
+        init_i += 1
+    }
+    let x = layout_contiguous([2, 3, 4])?
+
+    // 1. p = x.permute(2, 0, 1) -> shape [4, 2, 3], strides [1, 12, 4], contig=false
+    let p = layout_permute(x, [2, 0, 1])?
+    assert p.shape[0] == 4 && p.shape[1] == 2 && p.shape[2] == 3
+    assert p.strides[0] == 1 && p.strides[1] == 12 && p.strides[2] == 4
+    assert p.contiguous == false && layout_has_zero_stride(p) == false
+    assert ram[layout_flat_index(p, [3, 1, 2])?] == 23.0
+    assert ram[layout_flat_index(p, [0, 1, 0])?] == 12.0
+    assert ram[layout_flat_index(p, [2, 0, 1])?] == 6.0
+
+    // Exhaustive bijection check over ALL 24 elements: p[k, i, j] == x[i, j, k]
+    let i0: u64 = 0
+    while i0 < 2 {
+        let i1: u64 = 0
+        while i1 < 3 {
+            let i2: u64 = 0
+            while i2 < 4 {
+                assert ram[layout_flat_index(p, [i2, i0, i1])?] == ram[layout_flat_index(x, [i0, i1, i2])?]
+                i2 += 1
+            }
+            i1 += 1
+        }
+        i0 += 1
+    }
+
+    // 2. u = p.unsqueeze(1) -> shape [4, 1, 2, 3], strides [1, 24, 12, 4]
+    let u = layout_unsqueeze(p, 1)?
+    assert u.rank == 4 && u.shape[0] == 4 && u.shape[1] == 1 && u.shape[2] == 2 && u.shape[3] == 3
+    assert u.strides[0] == 1 && u.strides[1] == 24 && u.strides[2] == 12 && u.strides[3] == 4
+    assert ram[layout_flat_index(u, [3, 0, 1, 2])?] == 23.0
+
+    // 3. s = u.squeeze(1) -> exact recovery of p
+    let s = layout_squeeze(u, 1)?
+    assert s == p
+
+    // 4. b = x[:, 0:1, :].expand(2, 5, 4) -> shape [2, 5, 4], strides [12, 0, 1], has_zero_stride=true
+    let x_mid = layout_slice(x, 1, 0, 1, 1)?
+    let b = layout_broadcast_to(x_mid, [2, 5, 4])?
+    assert b.strides[0] == 12 && b.strides[1] == 0 && b.strides[2] == 1
+    assert layout_has_zero_stride(b) == true
+    assert ram[layout_flat_index(b, [1, 4, 3])?] == 15.0
+    assert ram[layout_flat_index(b, [1, 0, 3])?] == 15.0
+
+    // 5. 4-op chain: p[1:3].unsqueeze(2).expand(2, 2, 3, 3)
+    //    PyTorch golden: shape [2, 2, 3, 3], strides [1, 12, 0, 4], c[1,1,2,2]=22.0, c[0,1,0,1]=17.0
+    let c_sl = layout_slice(p, 0, 1, 2, 1)?
+    let c_un = layout_unsqueeze(c_sl, 2)?
+    let c = layout_broadcast_to(c_un, [2, 2, 3, 3])?
+    assert c.strides[0] == 1 && c.strides[1] == 12 && c.strides[2] == 0 && c.strides[3] == 4
+    assert layout_has_zero_stride(c) == true
+    let c_v1 = ram[layout_flat_index(c, [1, 1, 2, 2])?]
+    let c_v2 = ram[layout_flat_index(c, [0, 1, 0, 1])?]
+    assert c_v1 == 22.0 && c_v2 == 17.0
+
+    // 6. Negative error checks: duplicate axis in permute & squeeze non-unit dim
+    let dup_perm: u64 = try {
+        let _ = layout_permute(x, [0, 0, 1])?
+        99
+    } catch {
+        InvalidPermute { bad_axis, .. } => bad_axis
+    }
+    assert dup_perm == 0
+
+    let bad_sq: u64 = try {
+        let _ = layout_squeeze(x, 1)?
+        0
+    } catch {
+        CannotSqueezeNonUnitDim { dim, .. } => dim
+        AxisOutOfBounds { .. } => 99
+    }
+    assert bad_sq == 3
+
+    let _ = dbg("pytorch_oracle: permute_all_24=ok u_strides=[1,24,12,4] chain[1,1,2,2]=$c_v1 chain[0,1,0,1]=$c_v2 dup_perm=$dup_perm bad_sq_dim=$bad_sq")
 }
