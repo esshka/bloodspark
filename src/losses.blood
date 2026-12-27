@@ -69,6 +69,28 @@ pub fn cross_entropy_loss(
     if logits.tensor.layout.rank == 0 {
         fail InvalidLogitsRank { rank: 0 }
     }
+    if target_probs.tensor.layout.rank != logits.tensor.layout.rank {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: target_probs.tensor.layout.rank,
+            dst_rank: logits.tensor.layout.rank,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 0,
+        }
+    }
+    let k: u64 = 0
+    while k < logits.tensor.layout.rank {
+        if target_probs.tensor.layout.shape[k] != logits.tensor.layout.shape[k] {
+            fail bloodspark.layout.BroadcastIncompatible {
+                src_rank: target_probs.tensor.layout.rank,
+                dst_rank: logits.tensor.layout.rank,
+                axis: k,
+                src_dim: target_probs.tensor.layout.shape[k],
+                dst_dim: logits.tensor.layout.shape[k],
+            }
+        }
+        k += 1
+    }
     let axis = logits.tensor.layout.rank - 1
     let lsm = bloodspark.autograd.reduce_act.var_log_softmax(mut pool, mut tape, logits, axis)?
     let prod = bloodspark.autograd.var_mul(mut pool, mut tape, target_probs, lsm)?
@@ -105,6 +127,9 @@ pub fn cross_entropy_indices(
             batch_size,
             targets_len: targets.len(),
         }
+    }
+    if batch_size == 0 {
+        fail bloodspark.ops.reduce.EmptyReduction { numel: 0 }
     }
     let b: u64 = 0
     while b < batch_size {

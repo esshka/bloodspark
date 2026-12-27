@@ -356,8 +356,15 @@ pub fn sgd_step_param(
         fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: grad.dtype }
     }
     let n = param.layout.numel
-    if n != grad.layout.numel {
+    if n != grad.layout.numel || param.layout.rank != grad.layout.rank {
         fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+    }
+    let sk: u64 = 0
+    while sk < param.layout.rank {
+        if param.layout.shape[sk] != grad.layout.shape[sk] {
+            fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+        }
+        sk += 1
     }
 
     let g = bloodspark.tensor.tensor_contiguous(mut pool, grad)?
@@ -685,8 +692,15 @@ pub fn adamw_step_param(
         fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: grad.dtype }
     }
     let n = param.layout.numel
-    if n != grad.layout.numel {
+    if n != grad.layout.numel || param.layout.rank != grad.layout.rank {
         fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+    }
+    let sk: u64 = 0
+    while sk < param.layout.rank {
+        if param.layout.shape[sk] != grad.layout.shape[sk] {
+            fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+        }
+        sk += 1
     }
     if state.m.layout.numel != n {
         fail ParamGradMismatch { param_numel: n, grad_numel: state.m.layout.numel }
