@@ -381,7 +381,7 @@ pub fn sum_to_shape(
     }
     let ax: u64 = 0
     while ax < target.rank {
-        if target.shape[ax] == 1 && cur.layout.shape[ax] > 1 {
+        if target.shape[ax] == 1 && cur.layout.shape[ax] != 1 {
             cur = bloodspark.ops.reduce.tensor_sum_axis(mut pool, cur, ax, true)?
         }
         ax += 1
@@ -437,8 +437,10 @@ priv fn abs_vjp_f32(
             pool.f32_slab[dst.base + i] = dv
         } else if xv < 0.0 {
             pool.f32_slab[dst.base + i] = -dv
-        } else {
+        } else if xv == 0.0 {
             pool.f32_slab[dst.base + i] = 0.0
+        } else {
+            pool.f32_slab[dst.base + i] = xv
         }
         i += 1
     }
@@ -470,8 +472,10 @@ priv fn abs_vjp_f64(
             pool.f64_slab[dst.base + i] = dv
         } else if xv < 0.0 {
             pool.f64_slab[dst.base + i] = -dv
-        } else {
+        } else if xv == 0.0 {
             pool.f64_slab[dst.base + i] = 0.0
+        } else {
+            pool.f64_slab[dst.base + i] = xv
         }
         i += 1
     }
@@ -774,10 +778,11 @@ pub fn tape_backward_into(
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                     if in1_rg {
-                        let num = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, tape.nodes[idx].saved0)?
-                        let neg_num = bloodspark.ops.unary.tensor_neg(mut pool, num)?
-                        let b2 = bloodspark.ops.elemwise.tensor_mul(mut pool, tape.nodes[idx].saved1, tape.nodes[idx].saved1)?
-                        let raw1 = bloodspark.ops.elemwise.tensor_div(mut pool, neg_num, b2)?
+                        // Compute -(dout / b) * (a / b) to avoid premature b * b overflow in f32/f64
+                        let d_over_b = bloodspark.ops.elemwise.tensor_div(mut pool, dout, tape.nodes[idx].saved1)?
+                        let a_over_b = bloodspark.ops.elemwise.tensor_div(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1)?
+                        let prod = bloodspark.ops.elemwise.tensor_mul(mut pool, d_over_b, a_over_b)?
+                        let raw1 = bloodspark.ops.unary.tensor_neg(mut pool, prod)?
                         let g1 = sum_to_shape(mut pool, raw1, tape.nodes[idx].saved1.layout)?
                         accumulate_grad(mut pool, mut store, in1, g1)?
                     }

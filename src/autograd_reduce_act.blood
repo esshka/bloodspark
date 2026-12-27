@@ -715,6 +715,9 @@ pub fn vjp_mean_axis(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
+    if axis >= x.layout.rank {
+        fail bloodspark.layout.AxisOutOfBounds { axis, rank: x.layout.rank }
+    }
     let axis_len = x.layout.shape[axis]
     let scaled = match dout.dtype {
         .F32 => bloodspark.ops.unary.tensor_mul_scalar_f32(
