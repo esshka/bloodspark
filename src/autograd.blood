@@ -95,6 +95,8 @@ pub struct TapeNode {
 pub struct Tape {
     pub nodes: Vec<TapeNode>
     pub used: u64
+    pub leaf_nodes: Vec<u64>
+    pub leaf_used: u64
 }
 
 pub struct GradStore {
@@ -142,6 +144,8 @@ pub fn tape_new() -> Tape {
     Tape {
         nodes: Vec.new<TapeNode>(),
         used: 0,
+        leaf_nodes: Vec.new<u64>(),
+        leaf_used: 0,
     }
 }
 
@@ -149,6 +153,8 @@ pub fn tape_with_capacity(cap: u64) -> Tape {
     Tape {
         nodes: Vec.with_capacity<TapeNode>(cap),
         used: 0,
+        leaf_nodes: Vec.with_capacity<u64>(cap),
+        leaf_used: 0,
     }
 }
 
@@ -158,6 +164,7 @@ pub fn tape_len(tape: Tape) -> u64 {
 
 pub fn tape_reset(mut tape: Tape) {
     tape.used = 0
+    tape.leaf_used = 0
 }
 
 priv fn tape_push_raw(mut tape: Tape, move node: TapeNode) -> u64 {
@@ -171,6 +178,10 @@ priv fn tape_push_raw(mut tape: Tape, move node: TapeNode) -> u64 {
     idx
 }
 
+// Deduplicates `.Leaf` parameters in O(active_leaves) by `(StorageId, DType, Layout)`
+// so weight-tied / recurrent layers calling `tape_param` or `linear_bind` multiple
+// times on the same parameter tensor accumulate into ONE gradient slot (matching PyTorch
+// `AutogradMeta::grad_accumulator_`).
 pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool) -> Var {
     if !requires_grad {
         return Var {
@@ -178,6 +189,21 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
             node: 0,
             requires_grad: false,
         }
+    }
+    let li: u64 = 0
+    while li < tape.leaf_used {
+        let existing_id = tape.leaf_nodes[li]
+        if tape.nodes[existing_id].out.id == t.id
+            && tape.nodes[existing_id].out.dtype == t.dtype
+            && tape.nodes[existing_id].out.layout == t.layout
+        {
+            return Var {
+                tensor: tensor_clone(t),
+                node: existing_id,
+                requires_grad: true,
+            }
+        }
+        li += 1
     }
     let node = TapeNode {
         op: .Leaf,
@@ -196,6 +222,12 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
         scalar_f64: 0.0,
     }
     let id = tape_push_raw(mut tape, move node)
+    if tape.leaf_used < tape.leaf_nodes.len() {
+        tape.leaf_nodes[tape.leaf_used] = id
+    } else {
+        tape.leaf_nodes.push(id)
+    }
+    tape.leaf_used += 1
     Var {
         tensor: tensor_clone(t),
         node: id,
@@ -1226,4 +1258,52 @@ test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcen
         bloodspark.storage.pool_reset(mut pool, mark)
         ok
     }
+}
+
+test "S2.5.1 (T1/T2/T3): tape_param leaf deduplication accumulates exact weight-tied gradients across repeated binds" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = tape_new()
+
+    // Weight-tied 2-step recurrence calling `tape_param(mut tape, w_t)` SEPARATELY each step:
+    //   x = [2.0, -1.0], w = [3.0, 0.5]
+    //   h1 = x * w1 + w1          (w1 bound via 1st tape_param call)
+    //   h2 = h1 * w2 + w2         (w2 bound via 2nd tape_param call on SAME Tensor!)
+    //   loss = sum(h2)
+    // Elementwise: h2_i = ((x_i * w_i + w_i) * w_i) + w_i = (x_i + 1)*w_i^2 + w_i
+    // Analytic d(loss)/dw_i = 2*(x_i + 1)*w_i + 1:
+    //   i=0: 2*(2 + 1)*3.0 + 1 = 19.0
+    //   i=1: 2*(-1 + 1)*0.5 + 1 = 1.0
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [2.0, -1.0])?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 0.5])?
+
+    let vx = tape_const(mut tape, x_t)
+    let w_step1 = tape_param(mut tape, w_t)
+    let p1 = var_mul(mut pool, mut tape, vx, w_step1)?
+    let h1 = var_add(mut pool, mut tape, p1, w_step1)?
+
+    // Re-bind `w_t` from scratch (simulating `linear_bind` inside an RNN/weight-tied loop)
+    let w_step2 = tape_param(mut tape, w_t)
+    assert w_step1.node == w_step2.node
+    assert tape.leaf_used == 1
+
+    let p2 = var_mul(mut pool, mut tape, h1, w_step2)?
+    let h2 = var_add(mut pool, mut tape, p2, w_step2)?
+    let loss = var_sum(mut pool, mut tape, h2)?
+
+    let grads = tape_backward(mut pool, tape, loss)?
+    let gw1 = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, w_step1)?)?
+    let gw2 = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, w_step2)?)?
+    assert abs_diff_f64(gw1[0], 19.0) < 1e-12
+    assert abs_diff_f64(gw1[1], 1.0) < 1e-12
+    assert gw1[0] == gw2[0] && gw1[1] == gw2[1]
+
+    // Distinct slice views of the same underlying slab storage MUST stay distinct leaves
+    let mat = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let row0 = bloodspark.tensor.tensor_slice(mat, 0, 0, 1, 1)?
+    let row1 = bloodspark.tensor.tensor_slice(mat, 0, 1, 1, 1)?
+    tape_reset(mut tape)
+    let v_r0 = tape_param(mut tape, row0)
+    let v_r1 = tape_param(mut tape, row1)
+    assert v_r0.node != v_r1.node
+    assert tape.leaf_used == 2
 }

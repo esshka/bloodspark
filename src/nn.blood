@@ -20,18 +20,47 @@ pub struct InvalidFeatureDim {
     pub out_features: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct InvalidLinearShape {
+    pub weight_rank: u64
+    pub w0: u64
+    pub w1: u64
+    pub bias_rank: u64
+    pub b0: u64
+}
+
 @derive(Eq, Show)
 pub struct Linear {
     pub weight: bloodspark.tensor.Tensor
     pub bias: bloodspark.tensor.Tensor
     pub in_features: u64
     pub out_features: u64
+    pub has_bias: bool
 }
 
 @derive(Eq, Show)
 pub struct LinearVars {
     pub w: bloodspark.autograd.Var
     pub b: bloodspark.autograd.Var
+    pub has_bias: bool
+}
+
+// Poison sentinel tensor (`gen: 0`, never matches `StoragePool` epochs >= 1)
+// used for `Linear.bias` when `has_bias == false` (0 slab floats & 0 pool entries used).
+priv fn no_bias_sentinel(dtype: bloodspark.storage.DType) -> bloodspark.tensor.Tensor {
+    let layout = bloodspark.layout.Layout {
+        rank: 1,
+        offset: 0,
+        numel: 0,
+        shape: [0; 8],
+        strides: [1, 0, 0, 0, 0, 0, 0, 0],
+        contiguous: true,
+    }
+    bloodspark.tensor.Tensor {
+        id: bloodspark.storage.StorageId { index: 0, gen: 0 },
+        dtype,
+        layout,
+    }
 }
 
 // Kaiming Uniform `U(-bound, bound)` where `bound = 1.0 / sqrt(in_features)`
@@ -75,7 +104,7 @@ pub fn linear_init_f32(
 
     let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F32, layout: w_layout }
     let bias = bloodspark.tensor.Tensor { id: b_span.id, dtype: .F32, layout: b_layout }
-    Linear { weight, bias, in_features, out_features }
+    Linear { weight, bias, in_features, out_features, has_bias: true }
 }
 
 pub fn linear_init_f64(
@@ -117,18 +146,146 @@ pub fn linear_init_f64(
 
     let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F64, layout: w_layout }
     let bias = bloodspark.tensor.Tensor { id: b_span.id, dtype: .F64, layout: b_layout }
-    Linear { weight, bias, in_features, out_features }
+    Linear { weight, bias, in_features, out_features, has_bias: true }
 }
 
+// Bias-free Kaiming Uniform `Linear` (`PyTorch nn.Linear(..., bias=False)`):
+// allocates ONLY `weight [in_features, out_features]` on the slab (0 bias floats).
+pub fn linear_init_no_bias_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    in_features: u64,
+    out_features: u64,
+) -> Linear needs { std.sys.Random } fails {
+    InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    if in_features == 0 || out_features == 0 {
+        fail InvalidFeatureDim { in_features, out_features }
+    }
+    let w_layout = bloodspark.layout.layout_contiguous([in_features, out_features])?
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+
+    let bound: f32 = (1.0 / std.f64.sqrt(in_features.to_f64())).to_f32()
+    let neg_bound: f32 = -bound
+    let w_span = bloodspark.storage.pool_alloc_f32(mut pool, w_layout.numel)
+    let i: u64 = 0
+    while i < w_layout.numel {
+        pool.f32_slab[w_span.base + i] = rng.range_f32(neg_bound, bound)
+        i += 1
+    }
+    let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F32, layout: w_layout }
+    Linear {
+        weight,
+        bias: no_bias_sentinel(.F32),
+        in_features,
+        out_features,
+        has_bias: false,
+    }
+}
+
+pub fn linear_init_no_bias_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    in_features: u64,
+    out_features: u64,
+) -> Linear needs { std.sys.Random } fails {
+    InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    if in_features == 0 || out_features == 0 {
+        fail InvalidFeatureDim { in_features, out_features }
+    }
+    let w_layout = bloodspark.layout.layout_contiguous([in_features, out_features])?
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+
+    let bound: f64 = 1.0 / std.f64.sqrt(in_features.to_f64())
+    let neg_bound: f64 = -bound
+    let w_span = bloodspark.storage.pool_alloc_f64(mut pool, w_layout.numel)
+    let i: u64 = 0
+    while i < w_layout.numel {
+        pool.f64_slab[w_span.base + i] = rng.range_f64(neg_bound, bound)
+        i += 1
+    }
+    let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F64, layout: w_layout }
+    Linear {
+        weight,
+        bias: no_bias_sentinel(.F64),
+        in_features,
+        out_features,
+        has_bias: false,
+    }
+}
+
+// Strict validated construction from explicit `weight [in, out]` and `bias [out]`.
 pub fn linear_from_tensors(
     weight: bloodspark.tensor.Tensor,
     bias: bloodspark.tensor.Tensor,
-) -> Linear {
+) -> Linear fails {
+    InvalidFeatureDim,
+    InvalidLinearShape,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if weight.dtype != bias.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: weight.dtype, got: bias.dtype }
+    }
+    let w0 = if weight.layout.rank >= 1 { weight.layout.shape[0] } else { 0 }
+    let w1 = if weight.layout.rank >= 2 { weight.layout.shape[1] } else { 0 }
+    let b0 = if bias.layout.rank >= 1 { bias.layout.shape[0] } else { 0 }
+    if weight.layout.rank != 2 || bias.layout.rank != 1 || b0 != w1 {
+        fail InvalidLinearShape {
+            weight_rank: weight.layout.rank,
+            w0,
+            w1,
+            bias_rank: bias.layout.rank,
+            b0,
+        }
+    }
+    if w0 == 0 || w1 == 0 {
+        fail InvalidFeatureDim { in_features: w0, out_features: w1 }
+    }
     Linear {
         weight: bloodspark.autograd.tensor_clone(weight),
         bias: bloodspark.autograd.tensor_clone(bias),
-        in_features: weight.layout.shape[0],
-        out_features: weight.layout.shape[1],
+        in_features: w0,
+        out_features: w1,
+        has_bias: true,
+    }
+}
+
+// Validated bias-free `Linear` from `weight [in, out]` (`bias=False`).
+pub fn linear_from_weight(
+    weight: bloodspark.tensor.Tensor,
+) -> Linear fails {
+    InvalidFeatureDim,
+    InvalidLinearShape,
+} {
+    let w0 = if weight.layout.rank >= 1 { weight.layout.shape[0] } else { 0 }
+    let w1 = if weight.layout.rank >= 2 { weight.layout.shape[1] } else { 0 }
+    if weight.layout.rank != 2 {
+        fail InvalidLinearShape {
+            weight_rank: weight.layout.rank,
+            w0,
+            w1,
+            bias_rank: 0,
+            b0: 0,
+        }
+    }
+    if w0 == 0 || w1 == 0 {
+        fail InvalidFeatureDim { in_features: w0, out_features: w1 }
+    }
+    Linear {
+        weight: bloodspark.autograd.tensor_clone(weight),
+        bias: no_bias_sentinel(weight.dtype),
+        in_features: w0,
+        out_features: w1,
+        has_bias: false,
     }
 }
 
@@ -137,8 +294,12 @@ pub fn linear_bind(
     layer: Linear,
 ) -> LinearVars {
     let w = bloodspark.autograd.tape_param(mut tape, layer.weight)
-    let b = bloodspark.autograd.tape_param(mut tape, layer.bias)
-    LinearVars { w, b }
+    let b = if layer.has_bias {
+        bloodspark.autograd.tape_param(mut tape, layer.bias)
+    } else {
+        bloodspark.autograd.tape_const(mut tape, layer.bias)
+    }
+    LinearVars { w, b, has_bias: layer.has_bias }
 }
 
 pub fn linear_forward(
@@ -153,7 +314,31 @@ pub fn linear_forward(
     bloodspark.layout.BroadcastIncompatible,
 } {
     let mm = bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, x, lv.w)?
-    bloodspark.autograd.var_add(mut pool, mut tape, mm, lv.b)?
+    if lv.has_bias {
+        bloodspark.autograd.var_add(mut pool, mut tape, mm, lv.b)?
+    } else {
+        mm
+    }
+}
+
+// Tape-free inference forward (`no_grad` equivalent): `x @ weight (+ bias)`.
+// Works on 2D `[B, in]` and batched N-D `[..., B, in]` inputs without allocating a Tape.
+pub fn linear_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: Linear,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let mm = bloodspark.ops.matmul.tensor_matmul(mut pool, x, layer.weight)?
+    if layer.has_bias {
+        bloodspark.ops.elemwise.tensor_add(mut pool, mm, layer.bias)?
+    } else {
+        mm
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -312,7 +497,7 @@ test "S2.3.2 (T2): Linear [3, 2] forward and backward exact values (f64 tol=1e-1
     let w_t64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [0.5, -1.0, 1.5, 0.25, -0.5, 2.0])?
     let b_t64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.25, -0.5])?
 
-    let layer64 = linear_from_tensors(w_t64, b_t64)
+    let layer64 = linear_from_tensors(w_t64, b_t64)?
     assert layer64.in_features == 3 && layer64.out_features == 2
 
     let lv64 = linear_bind(mut tape, layer64)
@@ -365,7 +550,7 @@ test "S2.3.2 (T2): Linear [3, 2] forward and backward exact values (f64 tol=1e-1
     let w_t32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 2], [0.5, -1.0, 1.5, 0.25, -0.5, 2.0])?
     let b_t32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2], [0.25, -0.5])?
 
-    let layer32 = linear_from_tensors(w_t32, b_t32)
+    let layer32 = linear_from_tensors(w_t32, b_t32)?
     let lv32 = linear_bind(mut tape, layer32)
     let x32 = bloodspark.autograd.tape_param(mut tape, x_t32)
     let y32 = linear_forward(mut pool, mut tape, lv32, x32)?
@@ -474,4 +659,133 @@ test "S2.3.2 (T3): pkg/verify Linear shape, bound, and bias-gradient invariants 
         bloodspark.storage.pool_reset(mut pool, mark)
         ok
     }
+}
+
+test "S2.5.1 (T1/T2): Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, weight-tied linear_bind & linear_eval" {
+    let pool = bloodspark.storage.pool_new()
+
+    // 1. Reject PyTorch-shaped `[out=2, in=3]` weight paired with `bias [out=2]`? Wait: `[2, 3]` has w1=3 != b0=2!
+    let w_wrong = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 3])?
+    let b_out2 = bloodspark.tensor.tensor_zeros_f32(mut pool, [2])?
+    let caught_shape = try {
+        let _ = linear_from_tensors(w_wrong, b_out2)?
+        false
+    } catch {
+        InvalidLinearShape { w0, w1, b0, .. } => w0 == 2 && w1 == 3 && b0 == 2
+        _ => ?
+    }
+    assert caught_shape
+
+    // 2. Reject dtype mismatch (`f32` weight + `f64` bias)
+    let w32 = bloodspark.tensor.tensor_zeros_f32(mut pool, [3, 2])?
+    let b64 = bloodspark.tensor.tensor_zeros_f64(mut pool, [2])?
+    let caught_dtype = try {
+        let _ = linear_from_tensors(w32, b64)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { .. } => true
+        _ => ?
+    }
+    assert caught_dtype
+
+    // 3. Bias-free Linear (`has_bias == false`): forward, backward, `linear_eval` (2D & 3D), and checkpoint round-trip
+    let no_bias = provide { bloodspark.rng.SeededRandom(123) } {
+        linear_init_no_bias_f64(mut pool, 3, 3)?
+    }
+    assert !no_bias.has_bias
+
+    let x2d = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, -0.5, 2.0, -1.0, 1.5, 0.25])?
+    let tape = bloodspark.autograd.tape_new()
+    // Weight-tied 2-step pass calling `linear_bind` TWICE on the SAME `no_bias` layer!
+    let lv_step1 = linear_bind(mut tape, no_bias)
+    let vx = bloodspark.autograd.tape_const(mut tape, x2d)
+    let h1 = linear_forward(mut pool, mut tape, lv_step1, vx)?
+    let lv_step2 = linear_bind(mut tape, no_bias)
+    assert lv_step1.w.node == lv_step2.w.node
+    assert tape.leaf_used == 1
+    let h2 = linear_forward(mut pool, mut tape, lv_step2, h1)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, h2)?
+    let grads = bloodspark.autograd.tape_backward(mut pool, tape, loss)?
+    let gw = bloodspark.autograd.grad_of(grads, lv_step1.w)?
+    assert gw.layout.rank == 2 && gw.layout.shape[0] == 3 && gw.layout.shape[1] == 3
+
+    // Verify analytic weight-tied gradient against central finite differences!
+    let gw_c = bloodspark.tensor.tensor_contiguous(mut pool, gw)?
+    let w_copy = Vec.with_capacity<f64>(9)
+    let gw_copy = Vec.with_capacity<f64>(9)
+    {
+        let w_slice = bloodspark.tensor.tensor_data_f64(pool, no_bias.weight)?
+        let gw_d = bloodspark.tensor.tensor_data_f64(pool, gw_c)?
+        let c: u64 = 0
+        while c < 9 {
+            w_copy.push(w_slice[c])
+            gw_copy.push(gw_d[c])
+            c += 1
+        }
+    }
+    let eps: f64 = 1e-6
+    let max_fd_err: f64 = 0.0
+    let idx: u64 = 0
+    while idx < 9 {
+        let base_w = Vec.with_capacity<f64>(9)
+        let k: u64 = 0
+        while k < 9 {
+            base_w.push(w_copy[k])
+            k += 1
+        }
+        base_w[idx] = w_copy[idx] + eps
+        let wp_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 3], base_w)?
+        let lp = linear_from_weight(wp_t)?
+        let hp = linear_eval(mut pool, lp, x2d)?
+        let yp = linear_eval(mut pool, lp, hp)?
+        let sump = bloodspark.ops.reduce.tensor_sum(mut pool, yp)?
+        let lossp = bloodspark.tensor.tensor_get_f64(pool, sump, [])?
+
+        base_w[idx] = w_copy[idx] - eps
+        let wm_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 3], base_w)?
+        let lm = linear_from_weight(wm_t)?
+        let hm = linear_eval(mut pool, lm, x2d)?
+        let ym = linear_eval(mut pool, lm, hm)?
+        let summ = bloodspark.ops.reduce.tensor_sum(mut pool, ym)?
+        let lossm = bloodspark.tensor.tensor_get_f64(pool, summ, [])?
+
+        let num_g = (lossp - lossm) / (2.0 * eps)
+        let err = abs_diff_f64(gw_copy[idx], num_g)
+        if err > max_fd_err {
+            max_fd_err = err
+        }
+        assert err < 1e-8
+        idx += 1
+    }
+    dbg("S2.5.1 weight-tied 2-step no-bias Linear: leaf_used=${tape.leaf_used}, gw[0]=${gw_copy[0]}, max_fd_err=$max_fd_err")
+
+    // `linear_eval` matches `linear_forward` bit-for-bit on 3D sequence input `[B=2, T=2, in=3]`
+    let with_bias = provide { bloodspark.rng.SeededRandom(456) } {
+        linear_init_f32(mut pool, 3, 4)?
+    }
+    let x3d = provide { bloodspark.rng.SeededRandom(789) } {
+        bloodspark.tensor.tensor_randn_f32(mut pool, [2, 2, 3])?
+    }
+    let eval_out = linear_eval(mut pool, with_bias, x3d)?
+    bloodspark.autograd.tape_reset(mut tape)
+    let lvb = linear_bind(mut tape, with_bias)
+    let vx3d = bloodspark.autograd.tape_const(mut tape, x3d)
+    let fwd_out = linear_forward(mut pool, mut tape, lvb, vx3d)?
+    let ed = bloodspark.tensor.tensor_data_f32(pool, eval_out)?
+    let fd = bloodspark.tensor.tensor_data_f32(pool, fwd_out.tensor)?
+    let m: u64 = 0
+    while m < 16 {
+        assert std.f32.to_bits(ed[m]) == std.f32.to_bits(fd[m])
+        m += 1
+    }
+
+    // Checkpoint save/load round-trip preserves `has_bias == false`
+    let ckpt = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_linear(mut ckpt, "proj", no_bias)
+    let raw = bloodspark.io.encode_checkpoint(pool, ckpt)?
+    let pool2 = bloodspark.storage.pool_new()
+    let dec = bloodspark.io.decode_checkpoint(mut pool2, raw)?
+    let loaded_nb = bloodspark.io.checkpoint_get_linear(dec, "proj")?
+    assert !loaded_nb.has_bias
+    assert loaded_nb.in_features == 3 && loaded_nb.out_features == 3
 }

@@ -160,7 +160,11 @@ pub fn checkpoint_add_linear(
     layer: bloodspark.nn.Linear,
 ) {
     ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: clone_tensor_handle(layer.weight) })
-    ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: clone_tensor_handle(layer.bias) })
+    if layer.has_bias {
+        ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: clone_tensor_handle(layer.bias) })
+    } else {
+        ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.has_bias", value: 0 })
+    }
 }
 
 pub fn checkpoint_add_adamw_state(
@@ -216,16 +220,32 @@ pub fn checkpoint_get_linear(
     prefix: str,
 ) -> bloodspark.nn.Linear fails { MissingTensor, InvalidLinearCheckpoint } {
     let weight = checkpoint_get_tensor(ckpt, "$prefix.weight")?
-    let bias = checkpoint_get_tensor(ckpt, "$prefix.bias")?
-    if weight.layout.rank != 2 || bias.layout.rank != 1 || weight.dtype != bias.dtype {
+    if weight.layout.rank != 2 {
         fail InvalidLinearCheckpoint { prefix: prefix.clone() }
     }
     let in_features = weight.layout.shape[0]
     let out_features = weight.layout.shape[1]
-    if in_features == 0 || out_features == 0 || bias.layout.shape[0] != out_features {
+    if in_features == 0 || out_features == 0 {
         fail InvalidLinearCheckpoint { prefix: prefix.clone() }
     }
-    bloodspark.nn.Linear { weight, bias, in_features, out_features }
+    // Check optional `has_bias == 0` metadata for bias-free Linear layers
+    let hb_key = "$prefix.has_bias"
+    let mi: u64 = 0
+    while mi < ckpt.meta_u64.len() {
+        if ckpt.meta_u64[mi].key == hb_key && ckpt.meta_u64[mi].value == 0 {
+            return try {
+                bloodspark.nn.linear_from_weight(weight)?
+            } catch {
+                _ => fail InvalidLinearCheckpoint { prefix: prefix.clone() }
+            }
+        }
+        mi += 1
+    }
+    let bias = checkpoint_get_tensor(ckpt, "$prefix.bias")?
+    if bias.layout.rank != 1 || weight.dtype != bias.dtype || bias.layout.shape[0] != out_features {
+        fail InvalidLinearCheckpoint { prefix: prefix.clone() }
+    }
+    bloodspark.nn.Linear { weight, bias, in_features, out_features, has_bias: true }
 }
 
 pub fn checkpoint_get_adamw_state(

@@ -86,7 +86,20 @@ flowchart LR
   G2_4 --> S2_4_1["S2.4.1: Binary Checkpoint io (BSPK v1, SHA-256 checksum, needs Fs, atomic write)"]
   S2_4_1 -.-> U2_4_1["Upgrade: Bulk byte-slice memcpy & Fs.mmap_ro zero-copy checkpoint reader"]
   G2_4 --> S2_4_2["S2.4.2: [Test] Arc 2 Closing Seam (Train->Save->Load->Resume bit-exact + T1-T4 Regression)"]
-  G2_4 -.-> M_MIRAGE["📍 Milestone: Arc 2 Complete — Upgrade/PR Triage & Soft Early Pre-Launch?"]
+
+  %% ===== ARC 2.5: Pre-Launch Hardening & High-ROI Performance Sprint (Path A) =====
+  A2_5["Arc 2.5: Pre-Launch Hardening & High-ROI Perf Sprint (Path A)"]
+  A2_5 --> G2_5["G2.5: Correctness Traps, Arc 1<->2 Symmetry & Public API UX"]
+  G2_5 --> S2_5_1["S2.5.1: Fix 3 Core Traps (tape_param leaf dedup, stateful SeededRandom, validated Linear + optional bias + linear_eval)"]
+  G2_5 --> S2_5_2["S2.5.2: Arc 1<->2 Symmetry (var_permute, var_slice, argmax_axis, 1D matmul, N-D cross_entropy_indices)"]
+  G2_5 --> S2_5_3["S2.5.3: Unified Public Surface (lib.blood exports + multi-param Optimizer step/checkpoint helpers)"]
+  G2_5 --> S2_5_4["S2.5.4: [Test] G2.5 Seam + Regression (T1-T4 weight-tied model + slice/permute gradcheck + eval)"]
+  A2_5 --> G2_6["G2.6: [Bench] Top-3 High-ROI Performance Upgrades"]
+  G2_6 --> S2_6_1["S2.6.1: [Bench] Pure-Blood AVX2 f32x8 exp + Fast softmax/log_softmax/sigmoid/silu (closes U1_2_2, U1_2_4)"]
+  G2_6 --> S2_6_2["S2.6.2: [Bench] 4x Register-Unrolled Elemwise/Bias-Add + Fused Gather-NLL CE (closes U1_2_1, U2_3_1)"]
+  G2_6 --> S2_6_3["S2.6.3: [Bench] Zero-Copy Transposed GEMM (nt/tn) + BLIS B-Panel Packing (closes U1_2_5, U2_1_3)"]
+  G2_6 --> S2_6_4["S2.6.4: [Test] G2.6 Seam, Parity & Full 4-Way Scoreboard Refresh (T1-T4)"]
+  G2_6 -.-> M_MIRAGE["📍 Milestone: Ready for Arc 3 MNIST Proofs & Soft Early Pre-Launch"]
 
   %% ===== ARC 3: End-to-End Proofs, Benchmarks & v0.1 Ship =====
   A3["Arc 3: End-to-End ML Proofs, Benchmarks & v0.1 Ship"]
@@ -116,6 +129,7 @@ flowchart LR
 
   %% ===== Status Classes =====
   class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,G2_0,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_1,S2_2_1,S2_2_2,G2_2,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_3,S2_4_1,S2_4_2,G2_4,A2 locked;
-  class A3,G3_1,G3_2,G3_3 pending;
+  class A2_5,G2_5,S2_5_1 active;
+  class S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_6_4,A3,G3_1,G3_2,G3_3 pending;
   class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_1,U2_3_2,U2_3_3,U2_4_1,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9 parked;
 ```
