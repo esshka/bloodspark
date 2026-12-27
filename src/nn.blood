@@ -1,0 +1,477 @@
+namespace bloodspark.nn
+
+// ---------------------------------------------------------------------------
+// S2.3.2: Neural Network Layers — Linear (f32 + f64)
+//
+// Blood-native design choices:
+//   - Weight layout is `[in_features, out_features]` so `linear_forward` runs
+//     directly as `x @ w + b` with zero transpose overhead on the forward path.
+//   - Kaiming Uniform init `U(-bound, bound)` with `bound = 1 / sqrt(in_features)`
+//     for both `weight` and `bias` (exact PyTorch `nn.Linear` initialization),
+//     using Blood's explicit `needs { std.sys.Random }` effect for deterministic
+//     reproducibility without hidden global RNG state.
+//   - Direct-to-slab initialization via `pool_alloc_f32` / `pool_alloc_f64`
+//     (zero temporary `Vec` heap allocations).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidFeatureDim {
+    pub in_features: u64
+    pub out_features: u64
+}
+
+@derive(Eq, Show)
+pub struct Linear {
+    pub weight: bloodspark.tensor.Tensor
+    pub bias: bloodspark.tensor.Tensor
+    pub in_features: u64
+    pub out_features: u64
+}
+
+@derive(Eq, Show)
+pub struct LinearVars {
+    pub w: bloodspark.autograd.Var
+    pub b: bloodspark.autograd.Var
+}
+
+// Kaiming Uniform `U(-bound, bound)` where `bound = 1.0 / sqrt(in_features)`
+// for both `weight [in_features, out_features]` and `bias [out_features]`.
+pub fn linear_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    in_features: u64,
+    out_features: u64,
+) -> Linear needs { std.sys.Random } fails {
+    InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    if in_features == 0 || out_features == 0 {
+        fail InvalidFeatureDim { in_features, out_features }
+    }
+    let w_layout = bloodspark.layout.layout_contiguous([in_features, out_features])?
+    let b_layout = bloodspark.layout.layout_contiguous([out_features])?
+
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+
+    let bound: f32 = (1.0 / std.f64.sqrt(in_features.to_f64())).to_f32()
+    let neg_bound: f32 = -bound
+
+    let w_span = bloodspark.storage.pool_alloc_f32(mut pool, w_layout.numel)
+    let i: u64 = 0
+    while i < w_layout.numel {
+        pool.f32_slab[w_span.base + i] = rng.range_f32(neg_bound, bound)
+        i += 1
+    }
+
+    let b_span = bloodspark.storage.pool_alloc_f32(mut pool, b_layout.numel)
+    let j: u64 = 0
+    while j < b_layout.numel {
+        pool.f32_slab[b_span.base + j] = rng.range_f32(neg_bound, bound)
+        j += 1
+    }
+
+    let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F32, layout: w_layout }
+    let bias = bloodspark.tensor.Tensor { id: b_span.id, dtype: .F32, layout: b_layout }
+    Linear { weight, bias, in_features, out_features }
+}
+
+pub fn linear_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    in_features: u64,
+    out_features: u64,
+) -> Linear needs { std.sys.Random } fails {
+    InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    if in_features == 0 || out_features == 0 {
+        fail InvalidFeatureDim { in_features, out_features }
+    }
+    let w_layout = bloodspark.layout.layout_contiguous([in_features, out_features])?
+    let b_layout = bloodspark.layout.layout_contiguous([out_features])?
+
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+
+    let bound: f64 = 1.0 / std.f64.sqrt(in_features.to_f64())
+    let neg_bound: f64 = -bound
+
+    let w_span = bloodspark.storage.pool_alloc_f64(mut pool, w_layout.numel)
+    let i: u64 = 0
+    while i < w_layout.numel {
+        pool.f64_slab[w_span.base + i] = rng.range_f64(neg_bound, bound)
+        i += 1
+    }
+
+    let b_span = bloodspark.storage.pool_alloc_f64(mut pool, b_layout.numel)
+    let j: u64 = 0
+    while j < b_layout.numel {
+        pool.f64_slab[b_span.base + j] = rng.range_f64(neg_bound, bound)
+        j += 1
+    }
+
+    let weight = bloodspark.tensor.Tensor { id: w_span.id, dtype: .F64, layout: w_layout }
+    let bias = bloodspark.tensor.Tensor { id: b_span.id, dtype: .F64, layout: b_layout }
+    Linear { weight, bias, in_features, out_features }
+}
+
+pub fn linear_from_tensors(
+    weight: bloodspark.tensor.Tensor,
+    bias: bloodspark.tensor.Tensor,
+) -> Linear {
+    Linear {
+        weight: bloodspark.autograd.tensor_clone(weight),
+        bias: bloodspark.autograd.tensor_clone(bias),
+        in_features: weight.layout.shape[0],
+        out_features: weight.layout.shape[1],
+    }
+}
+
+pub fn linear_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: Linear,
+) -> LinearVars {
+    let w = bloodspark.autograd.tape_param(mut tape, layer.weight)
+    let b = bloodspark.autograd.tape_param(mut tape, layer.bias)
+    LinearVars { w, b }
+}
+
+pub fn linear_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    lv: LinearVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let mm = bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, x, lv.w)?
+    bloodspark.autograd.var_add(mut pool, mut tape, mm, lv.b)?
+}
+
+// ---------------------------------------------------------------------------
+// S2.3.2 Tests (T1–T3)
+// ---------------------------------------------------------------------------
+
+priv layer TestSeededRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+test "S2.3.2 (T1): InvalidFeatureDim raised when in_features == 0 or out_features == 0" {
+    let pool = bloodspark.storage.pool_new()
+
+    let bad_in32 = provide { TestSeededRandom(7) } {
+        try {
+            let _ = linear_init_f32(mut pool, 0, 4)?
+            false
+        } catch {
+            InvalidFeatureDim { in_features, out_features } => in_features == 0 && out_features == 4
+            bloodspark.layout.RankOverflow { .. } => false
+            std.os.Errno { .. } => false
+        }
+    }
+    assert bad_in32 == true
+
+    let bad_out32 = provide { TestSeededRandom(7) } {
+        try {
+            let _ = linear_init_f32(mut pool, 4, 0)?
+            false
+        } catch {
+            InvalidFeatureDim { in_features, out_features } => in_features == 4 && out_features == 0
+            bloodspark.layout.RankOverflow { .. } => false
+            std.os.Errno { .. } => false
+        }
+    }
+    assert bad_out32 == true
+
+    let bad_in64 = provide { TestSeededRandom(7) } {
+        try {
+            let _ = linear_init_f64(mut pool, 0, 0)?
+            false
+        } catch {
+            InvalidFeatureDim { in_features, out_features } => in_features == 0 && out_features == 0
+            bloodspark.layout.RankOverflow { .. } => false
+            std.os.Errno { .. } => false
+        }
+    }
+    assert bad_in64 == true
+}
+
+test "S2.3.2 (T2): Seeded linear_init_f32/f64 determinism, Kaiming Uniform bounds, and zero-mean distribution" {
+    let pool = bloodspark.storage.pool_new()
+
+    let l1 = provide { TestSeededRandom(42) } { linear_init_f32(mut pool, 64, 64)? }
+    let l2 = provide { TestSeededRandom(42) } { linear_init_f32(mut pool, 64, 64)? }
+    let l3 = provide { TestSeededRandom(99) } { linear_init_f32(mut pool, 64, 64)? }
+
+    assert l1.in_features == 64 && l1.out_features == 64
+    assert l1.weight.layout.rank == 2 && l1.weight.layout.shape[0] == 64 && l1.weight.layout.shape[1] == 64
+    assert l1.bias.layout.rank == 1 && l1.bias.layout.shape[0] == 64
+
+    let w1 = bloodspark.storage.pool_slice_f32(pool, l1.weight.id)?
+    let w2 = bloodspark.storage.pool_slice_f32(pool, l2.weight.id)?
+    let w3 = bloodspark.storage.pool_slice_f32(pool, l3.weight.id)?
+    let b1 = bloodspark.storage.pool_slice_f32(pool, l1.bias.id)?
+    let b2 = bloodspark.storage.pool_slice_f32(pool, l2.bias.id)?
+    let b3 = bloodspark.storage.pool_slice_f32(pool, l3.bias.id)?
+
+    // bound = 1 / sqrt(64) = 0.125
+    let bound32: f32 = 0.125
+    let sum_w: f64 = 0.0
+    let i: u64 = 0
+    while i < w1.len() {
+        assert std.f32.to_bits(w1[i]) == std.f32.to_bits(w2[i])
+        assert w1[i] >= -bound32 && w1[i] <= bound32
+        sum_w += w1[i].to_f64()
+        i += 1
+    }
+    assert std.f32.to_bits(w1[0]) != std.f32.to_bits(w3[0])
+
+    let j: u64 = 0
+    while j < b1.len() {
+        assert std.f32.to_bits(b1[j]) == std.f32.to_bits(b2[j])
+        assert b1[j] >= -bound32 && b1[j] <= bound32
+        j += 1
+    }
+    assert std.f32.to_bits(b1[0]) != std.f32.to_bits(b3[0])
+
+    // Empirical mean for 4096 U(-0.125, 0.125) draws: SE ~ 0.00113
+    let mean_w = sum_w / w1.len().to_f64()
+    assert abs_diff_f64(mean_w, 0.0) < 0.01
+
+    // Same determinism + bounds check for f64
+    let d1 = provide { TestSeededRandom(42) } { linear_init_f64(mut pool, 16, 8)? }
+    let d2 = provide { TestSeededRandom(42) } { linear_init_f64(mut pool, 16, 8)? }
+    let d3 = provide { TestSeededRandom(99) } { linear_init_f64(mut pool, 16, 8)? }
+
+    let dw1 = bloodspark.storage.pool_slice_f64(pool, d1.weight.id)?
+    let dw2 = bloodspark.storage.pool_slice_f64(pool, d2.weight.id)?
+    let dw3 = bloodspark.storage.pool_slice_f64(pool, d3.weight.id)?
+    let db1 = bloodspark.storage.pool_slice_f64(pool, d1.bias.id)?
+    let db2 = bloodspark.storage.pool_slice_f64(pool, d2.bias.id)?
+
+    // bound = 1 / sqrt(16) = 0.25
+    let bound64: f64 = 0.25
+    let k: u64 = 0
+    while k < dw1.len() {
+        assert std.f64.to_bits(dw1[k]) == std.f64.to_bits(dw2[k])
+        assert dw1[k] >= -bound64 && dw1[k] <= bound64
+        k += 1
+    }
+    assert std.f64.to_bits(dw1[0]) != std.f64.to_bits(dw3[0])
+
+    let m: u64 = 0
+    while m < db1.len() {
+        assert std.f64.to_bits(db1[m]) == std.f64.to_bits(db2[m])
+        assert db1[m] >= -bound64 && db1[m] <= bound64
+        m += 1
+    }
+}
+
+test "S2.3.2 (T2): Linear [3, 2] forward and backward exact values (f64 tol=1e-12, f32 tol=1e-5)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+
+    // Exact dyadic golden values for X [2, 3], W [3, 2], b [2], loss = sum((X @ W + b)^2):
+    //   X = [[1.0, -2.0, 0.5], [-1.5, 0.25, 2.0]]
+    //   W = [[0.5, -1.0], [1.5, 0.25], [-0.5, 2.0]]
+    //   b = [0.25, -0.5]
+    //   Y = [[-2.5, -1.0], [-1.125, 5.0625]]
+    //   loss = 34.14453125
+    //   dY = [[-5.0, -2.0], [-2.25, 10.125]]
+    //   grad_b = [-7.25, 8.125]
+    //   grad_w = [[-1.625, -17.1875], [9.4375, 6.53125], [-7.0, 19.25]]
+    //   grad_x = [[-0.5, -8.0, -1.5], [-11.25, -0.84375, 21.375]]
+    let exp_y: [f64; 4] = [-2.5, -1.0, -1.125, 5.0625]
+    let exp_loss: f64 = 34.14453125
+    let exp_gw: [f64; 6] = [-1.625, -17.1875, 9.4375, 6.53125, -7.0, 19.25]
+    let exp_gb: [f64; 2] = [-7.25, 8.125]
+    let exp_gx: [f64; 6] = [-0.5, -8.0, -1.5, -11.25, -0.84375, 21.375]
+
+    // f64 check (tol = 1e-12)
+    let x_t64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, -2.0, 0.5, -1.5, 0.25, 2.0])?
+    let w_t64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [0.5, -1.0, 1.5, 0.25, -0.5, 2.0])?
+    let b_t64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.25, -0.5])?
+
+    let layer64 = linear_from_tensors(w_t64, b_t64)
+    assert layer64.in_features == 3 && layer64.out_features == 2
+
+    let lv64 = linear_bind(mut tape, layer64)
+    let x64 = bloodspark.autograd.tape_param(mut tape, x_t64)
+    let y64 = linear_forward(mut pool, mut tape, lv64, x64)?
+    let y64_sq = bloodspark.autograd.var_mul(mut pool, mut tape, y64, y64)?
+    let loss64 = bloodspark.autograd.var_sum(mut pool, mut tape, y64_sq)?
+
+    let y64_c = bloodspark.tensor.tensor_contiguous(mut pool, y64.tensor)?
+    let y64_d = bloodspark.tensor.tensor_data_f64(pool, y64_c)?
+    let iy: u64 = 0
+    while iy < 4 {
+        assert abs_diff_f64(y64_d[iy], exp_y[iy]) < 1e-12
+        iy += 1
+    }
+    let loss64_val = bloodspark.tensor.tensor_get_f64(pool, loss64.tensor, [])?
+    assert abs_diff_f64(loss64_val, exp_loss) < 1e-12
+
+    let grads64 = bloodspark.autograd.tape_backward(mut pool, tape, loss64)?
+    let gw64_raw = bloodspark.autograd.grad_of(grads64, lv64.w)?
+    let gb64_raw = bloodspark.autograd.grad_of(grads64, lv64.b)?
+    let gx64_raw = bloodspark.autograd.grad_of(grads64, x64)?
+    let gw64_t = bloodspark.tensor.tensor_contiguous(mut pool, gw64_raw)?
+    let gb64_t = bloodspark.tensor.tensor_contiguous(mut pool, gb64_raw)?
+    let gx64_t = bloodspark.tensor.tensor_contiguous(mut pool, gx64_raw)?
+
+    assert gw64_t.layout.rank == 2 && gw64_t.layout.shape[0] == 3 && gw64_t.layout.shape[1] == 2
+    assert gb64_t.layout.rank == 1 && gb64_t.layout.shape[0] == 2
+    assert gx64_t.layout.rank == 2 && gx64_t.layout.shape[0] == 2 && gx64_t.layout.shape[1] == 3
+
+    let gw64 = bloodspark.tensor.tensor_data_f64(pool, gw64_t)?
+    let gb64 = bloodspark.tensor.tensor_data_f64(pool, gb64_t)?
+    let gx64 = bloodspark.tensor.tensor_data_f64(pool, gx64_t)?
+
+    let iw: u64 = 0
+    while iw < 6 {
+        assert abs_diff_f64(gw64[iw], exp_gw[iw]) < 1e-12
+        assert abs_diff_f64(gx64[iw], exp_gx[iw]) < 1e-12
+        iw += 1
+    }
+    let ib: u64 = 0
+    while ib < 2 {
+        assert abs_diff_f64(gb64[ib], exp_gb[ib]) < 1e-12
+        ib += 1
+    }
+
+    // f32 check (tol = 1e-5)
+    bloodspark.autograd.tape_reset(mut tape)
+    let x_t32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3], [1.0, -2.0, 0.5, -1.5, 0.25, 2.0])?
+    let w_t32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 2], [0.5, -1.0, 1.5, 0.25, -0.5, 2.0])?
+    let b_t32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2], [0.25, -0.5])?
+
+    let layer32 = linear_from_tensors(w_t32, b_t32)
+    let lv32 = linear_bind(mut tape, layer32)
+    let x32 = bloodspark.autograd.tape_param(mut tape, x_t32)
+    let y32 = linear_forward(mut pool, mut tape, lv32, x32)?
+    let y32_sq = bloodspark.autograd.var_mul(mut pool, mut tape, y32, y32)?
+    let loss32 = bloodspark.autograd.var_sum(mut pool, mut tape, y32_sq)?
+
+    let y32_c = bloodspark.tensor.tensor_contiguous(mut pool, y32.tensor)?
+    let y32_d = bloodspark.tensor.tensor_data_f32(pool, y32_c)?
+    let iy32: u64 = 0
+    while iy32 < 4 {
+        assert abs_diff_f32(y32_d[iy32], exp_y[iy32].to_f32()) < 1e-5
+        iy32 += 1
+    }
+    let loss32_val = bloodspark.tensor.tensor_get_f32(pool, loss32.tensor, [])?
+    assert abs_diff_f32(loss32_val, exp_loss.to_f32()) < 1e-5
+
+    let grads32 = bloodspark.autograd.tape_backward(mut pool, tape, loss32)?
+    let gw32_raw = bloodspark.autograd.grad_of(grads32, lv32.w)?
+    let gb32_raw = bloodspark.autograd.grad_of(grads32, lv32.b)?
+    let gx32_raw = bloodspark.autograd.grad_of(grads32, x32)?
+    let gw32_t = bloodspark.tensor.tensor_contiguous(mut pool, gw32_raw)?
+    let gb32_t = bloodspark.tensor.tensor_contiguous(mut pool, gb32_raw)?
+    let gx32_t = bloodspark.tensor.tensor_contiguous(mut pool, gx32_raw)?
+
+    let gw32 = bloodspark.tensor.tensor_data_f32(pool, gw32_t)?
+    let gb32 = bloodspark.tensor.tensor_data_f32(pool, gb32_t)?
+    let gx32 = bloodspark.tensor.tensor_data_f32(pool, gx32_t)?
+
+    let iw32: u64 = 0
+    while iw32 < 6 {
+        assert abs_diff_f32(gw32[iw32], exp_gw[iw32].to_f32()) < 1e-5
+        assert abs_diff_f32(gx32[iw32], exp_gx[iw32].to_f32()) < 1e-5
+        iw32 += 1
+    }
+    let ib32: u64 = 0
+    while ib32 < 2 {
+        assert abs_diff_f32(gb32[ib32], exp_gb[ib32].to_f32()) < 1e-5
+        ib32 += 1
+    }
+}
+
+test "S2.3.2 (T3): pkg/verify Linear shape, bound, and bias-gradient invariants across random dims" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+
+    verify.property(verify.TrialOptions { trials: 30, name: "s2_3_2_linear_invariants" }) { mut t =>
+        let batch = t.uint_span(1, 6)
+        let in_f = t.uint_span(1, 10)
+        let out_f = t.uint_span(1, 10)
+        let seed = t.uint_span(1, 100000)
+
+        bloodspark.autograd.tape_reset(mut tape)
+        let layer = provide { TestSeededRandom(seed) } { linear_init_f64(mut pool, in_f, out_f)? }
+        let bound = 1.0 / std.f64.sqrt(in_f.to_f64())
+
+        // Verify all initialized weights/biases lie within [-bound, bound]
+        let ws = bloodspark.storage.pool_slice_f64(pool, layer.weight.id)?
+        let bs = bloodspark.storage.pool_slice_f64(pool, layer.bias.id)?
+        let ok = true
+        let i: u64 = 0
+        while i < ws.len() {
+            if ws[i] < -bound || ws[i] > bound {
+                ok = false
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < bs.len() {
+            if bs[j] < -bound || bs[j] > bound {
+                ok = false
+            }
+            j += 1
+        }
+
+        // Forward + backward with loss = sum(linear(X)):
+        // d(sum(X @ W + b)) / db_k must equal `batch` for every output feature k.
+        let x_t = bloodspark.tensor.tensor_ones_f64(mut pool, [batch, in_f])?
+        let lv = linear_bind(mut tape, layer)
+        let x = bloodspark.autograd.tape_param(mut tape, x_t)
+        let y = linear_forward(mut pool, mut tape, lv, x)?
+        let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+        bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+        let gw_raw = bloodspark.autograd.grad_of(grads, lv.w)?
+        let gb_raw = bloodspark.autograd.grad_of(grads, lv.b)?
+        let gb_t = bloodspark.tensor.tensor_contiguous(mut pool, gb_raw)?
+        let gb_d = bloodspark.tensor.tensor_data_f64(pool, gb_t)?
+
+        if y.tensor.layout.rank != 2 || y.tensor.layout.shape[0] != batch || y.tensor.layout.shape[1] != out_f {
+            ok = false
+        }
+        if gw_raw.layout.rank != 2 || gw_raw.layout.shape[0] != in_f || gw_raw.layout.shape[1] != out_f {
+            ok = false
+        }
+        let exp_gb_val = batch.to_f64()
+        let k: u64 = 0
+        while k < out_f {
+            if abs_diff_f64(gb_d[k], exp_gb_val) >= 1e-12 {
+                ok = false
+            }
+            k += 1
+        }
+
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
+}

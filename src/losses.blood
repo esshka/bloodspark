@@ -1,0 +1,491 @@
+namespace bloodspark.losses
+
+// ---------------------------------------------------------------------------
+// S2.3.1: Loss Functions — MSE & Cross-Entropy (Soft Targets + Class Indices)
+//
+// Differentiable losses composed directly over `bloodspark.autograd` primitives
+// so backward passes reuse SIMD forward/VJP kernels and O(1) StoragePool reset.
+//
+// Blood-native design choices:
+//   - Typed error rows (`InvalidLogitsRank`, `TargetLengthMismatch`,
+//     `TargetIndexOutOfBounds`) replace runtime panics with exhaustive checks.
+//   - `cross_entropy_indices` builds the contiguous one-hot target buffer
+//     directly inside the caller's `StoragePool` (`pool_alloc_f32`/`f64`) with
+//     0 heap allocations once warmed (`@budget(max_heap_allocs: 0)`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TargetIndexOutOfBounds {
+    pub batch_idx: u64
+    pub target: u64
+    pub num_classes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TargetLengthMismatch {
+    pub batch_size: u64
+    pub targets_len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidLogitsRank {
+    pub rank: u64
+}
+
+// Mean Squared Error: mean((pred - target) * (pred - target)).
+// Matches `torch.nn.functional.mse_loss(pred, target, reduction='mean')`.
+pub fn mse_loss(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    pred: bloodspark.autograd.Var,
+    target: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    let diff = bloodspark.autograd.var_sub(mut pool, mut tape, pred, target)?
+    let sq = bloodspark.autograd.var_mul(mut pool, mut tape, diff, diff)?
+    bloodspark.autograd.reduce_act.var_mean(mut pool, mut tape, sq)?
+}
+
+// Soft-target cross-entropy along the last axis (`axis = logits.rank - 1`):
+//   -mean(sum_axis(target_probs * log_softmax(logits, axis), axis))
+// Matches `torch.nn.functional.cross_entropy(logits, target_probs, reduction='mean')`.
+pub fn cross_entropy_loss(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    logits: bloodspark.autograd.Var,
+    target_probs: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    InvalidLogitsRank,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    if logits.tensor.layout.rank == 0 {
+        fail InvalidLogitsRank { rank: 0 }
+    }
+    let axis = logits.tensor.layout.rank - 1
+    let lsm = bloodspark.autograd.reduce_act.var_log_softmax(mut pool, mut tape, logits, axis)?
+    let prod = bloodspark.autograd.var_mul(mut pool, mut tape, target_probs, lsm)?
+    let row_sum = bloodspark.autograd.reduce_act.var_sum_axis(mut pool, mut tape, prod, axis, false)?
+    let m = bloodspark.autograd.reduce_act.var_mean(mut pool, mut tape, row_sum)?
+    bloodspark.autograd.var_neg(mut pool, mut tape, m)?
+}
+
+// Integer-target cross-entropy for 2D `logits [B, C]` and class indices `targets [B]`.
+// Matches `torch.nn.functional.cross_entropy(logits, targets, reduction='mean')`.
+// Allocates the one-hot buffer directly in `pool` (0 heap allocs once warmed).
+pub fn cross_entropy_indices(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    logits: bloodspark.autograd.Var,
+    targets: [u64],
+) -> bloodspark.autograd.Var fails {
+    InvalidLogitsRank,
+    TargetLengthMismatch,
+    TargetIndexOutOfBounds,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    if logits.tensor.layout.rank != 2 {
+        fail InvalidLogitsRank { rank: logits.tensor.layout.rank }
+    }
+    let batch_size = logits.tensor.layout.shape[0]
+    let num_classes = logits.tensor.layout.shape[1]
+    if targets.len() != batch_size {
+        fail TargetLengthMismatch {
+            batch_size,
+            targets_len: targets.len(),
+        }
+    }
+    let b: u64 = 0
+    while b < batch_size {
+        let cls = targets[b]
+        if cls >= num_classes {
+            fail TargetIndexOutOfBounds {
+                batch_idx: b,
+                target: cls,
+                num_classes,
+            }
+        }
+        b += 1
+    }
+
+    let total = batch_size * num_classes
+    let one_hot_id = match logits.tensor.dtype {
+        .F32 => {
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, total)
+            let i: u64 = 0
+            while i < total {
+                pool.f32_slab[dst.base + i] = 0.0
+                i += 1
+            }
+            let r: u64 = 0
+            while r < batch_size {
+                pool.f32_slab[dst.base + r * num_classes + targets[r]] = 1.0
+                r += 1
+            }
+            dst.id
+        },
+        .F64 => {
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, total)
+            let i: u64 = 0
+            while i < total {
+                pool.f64_slab[dst.base + i] = 0.0
+                i += 1
+            }
+            let r: u64 = 0
+            while r < batch_size {
+                pool.f64_slab[dst.base + r * num_classes + targets[r]] = 1.0
+                r += 1
+            }
+            dst.id
+        },
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(2, logits.tensor.layout.shape)
+    let one_hot = bloodspark.tensor.Tensor {
+        id: one_hot_id,
+        dtype: logits.tensor.dtype,
+        layout: out_layout,
+    }
+    let target_var = bloodspark.autograd.tape_const(mut tape, one_hot)
+    cross_entropy_loss(mut pool, mut tape, logits, target_var)?
+}
+
+// ===========================================================================
+// S2.3.1 Tests (T1-T3): PyTorch Golden Parity, Error Guards, Zero-Alloc, Verify
+// ===========================================================================
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_ce_bwd_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    logits_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+) -> f32 fails {
+    InvalidLogitsRank,
+    TargetLengthMismatch,
+    TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits = bloodspark.autograd.tape_param(mut tape, logits_t)
+    let loss = cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let g_t = bloodspark.autograd.grad_of(grads, logits)?
+    let g_c = bloodspark.tensor.tensor_contiguous(mut pool, g_t)?
+    let g_slice = bloodspark.tensor.tensor_data_f32(pool, g_c)?
+    let v = g_slice[0]
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    v
+}
+
+test "S2.3.1 (T2): PyTorch golden oracle for mse_loss and cross_entropy_indices (f64 + f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+
+    // --- 1. mse_loss golden (f64 tol=1e-12, f32 tol=1e-5) ---
+    let exp_mse_loss: f64 = 0.33166666666666667
+    let exp_mse_grad: [f64; 6] = [
+        0.23333333333333, -0.16666666666667, -0.06666666666667,
+        0.06666666666667, 0.2, -0.3,
+    ]
+
+    let pred64_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [1.2, -0.5, 0.8, -0.3, 2.1, -0.7],
+    )?
+    let targ64_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [0.5, 0.0, 1.0, -0.5, 1.5, 0.2],
+    )?
+    let pred64 = bloodspark.autograd.tape_param(mut tape, pred64_t)
+    let targ64 = bloodspark.autograd.tape_const(mut tape, targ64_t)
+    let mse64 = mse_loss(mut pool, mut tape, pred64, targ64)?
+    let mse_grads64 = bloodspark.autograd.tape_backward(mut pool, tape, mse64)?
+    let mse64_val = bloodspark.tensor.tensor_get_f64(pool, mse64.tensor, [])?
+    assert abs_diff_f64(mse64_val, exp_mse_loss) < 1e-12
+
+    let g_mse64_t = bloodspark.autograd.grad_of(mse_grads64, pred64)?
+    let g_mse64_c = bloodspark.tensor.tensor_contiguous(mut pool, g_mse64_t)?
+    let g_mse64 = bloodspark.tensor.tensor_data_f64(pool, g_mse64_c)?
+    let i: u64 = 0
+    while i < 6 {
+        assert abs_diff_f64(g_mse64[i], exp_mse_grad[i]) < 1e-12
+        i += 1
+    }
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let pred32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.2, -0.5, 0.8, -0.3, 2.1, -0.7],
+    )?
+    let targ32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [0.5, 0.0, 1.0, -0.5, 1.5, 0.2],
+    )?
+    let pred32 = bloodspark.autograd.tape_param(mut tape, pred32_t)
+    let targ32 = bloodspark.autograd.tape_const(mut tape, targ32_t)
+    let mse32 = mse_loss(mut pool, mut tape, pred32, targ32)?
+    let mse_grads32 = bloodspark.autograd.tape_backward(mut pool, tape, mse32)?
+    let mse32_val = bloodspark.tensor.tensor_get_f32(pool, mse32.tensor, [])?
+    assert abs_diff_f32(mse32_val, exp_mse_loss.to_f32()) < 1e-5
+
+    let g_mse32_t = bloodspark.autograd.grad_of(mse_grads32, pred32)?
+    let g_mse32_c = bloodspark.tensor.tensor_contiguous(mut pool, g_mse32_t)?
+    let g_mse32 = bloodspark.tensor.tensor_data_f32(pool, g_mse32_c)?
+    let j: u64 = 0
+    while j < 6 {
+        assert abs_diff_f32(g_mse32[j], exp_mse_grad[j].to_f32()) < 1e-5
+        j += 1
+    }
+
+    // --- 2. cross_entropy_indices golden (f64 tol=1e-12, f32 tol=1e-5) ---
+    let exp_ce_loss: f64 = 1.0490722288369254
+    let exp_ce_grad: [f64; 9] = [
+        -0.15344521076623, 0.03286259616579, 0.12058261460044,
+        0.02626016679162, -0.04386288300428, 0.01760271621266,
+        0.15138464982765, 0.15138464982765, -0.30276929965529,
+    ]
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits64_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3, 3],
+        [
+            1.2, -0.5, 0.8,
+            -0.3, 2.1, -0.7,
+            0.4, 0.4, -1.2,
+        ],
+    )?
+    let logits64 = bloodspark.autograd.tape_param(mut tape, logits64_t)
+    let ce64 = cross_entropy_indices(mut pool, mut tape, logits64, [0, 1, 2])?
+    let ce_grads64 = bloodspark.autograd.tape_backward(mut pool, tape, ce64)?
+    let ce64_val = bloodspark.tensor.tensor_get_f64(pool, ce64.tensor, [])?
+    assert abs_diff_f64(ce64_val, exp_ce_loss) < 1e-12
+
+    let g_ce64_t = bloodspark.autograd.grad_of(ce_grads64, logits64)?
+    let g_ce64_c = bloodspark.tensor.tensor_contiguous(mut pool, g_ce64_t)?
+    let g_ce64 = bloodspark.tensor.tensor_data_f64(pool, g_ce64_c)?
+    let k: u64 = 0
+    while k < 9 {
+        assert abs_diff_f64(g_ce64[k], exp_ce_grad[k]) < 1e-12
+        k += 1
+    }
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [3, 3],
+        [
+            1.2, -0.5, 0.8,
+            -0.3, 2.1, -0.7,
+            0.4, 0.4, -1.2,
+        ],
+    )?
+    let logits32 = bloodspark.autograd.tape_param(mut tape, logits32_t)
+    let ce32 = cross_entropy_indices(mut pool, mut tape, logits32, [0, 1, 2])?
+    let ce_grads32 = bloodspark.autograd.tape_backward(mut pool, tape, ce32)?
+    let ce32_val = bloodspark.tensor.tensor_get_f32(pool, ce32.tensor, [])?
+    assert abs_diff_f32(ce32_val, exp_ce_loss.to_f32()) < 1e-5
+
+    let g_ce32_t = bloodspark.autograd.grad_of(ce_grads32, logits32)?
+    let g_ce32_c = bloodspark.tensor.tensor_contiguous(mut pool, g_ce32_t)?
+    let g_ce32 = bloodspark.tensor.tensor_data_f32(pool, g_ce32_c)?
+    let m: u64 = 0
+    while m < 9 {
+        assert abs_diff_f32(g_ce32[m], exp_ce_grad[m].to_f32()) < 1e-5
+        m += 1
+    }
+
+    let _ = dbg("S2.3.1 T2 golden: mse=$mse64_val ce=$ce64_val")
+}
+
+test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+
+    let logits_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [3, 3],
+        [
+            1.2, -0.5, 0.8,
+            -0.3, 2.1, -0.7,
+            0.4, 0.4, -1.2,
+        ],
+    )?
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up slab + tape + grad store, then prove 0 heap allocs across 20 steps
+    let ref_v = warmed_ce_bwd_step(mut pool, mut tape, mut grads, step_mark, logits_t, [0, 1, 2])?
+    let step: u64 = 0
+    while step < 20 {
+        let v = warmed_ce_bwd_step(mut pool, mut tape, mut grads, step_mark, logits_t, [0, 1, 2])?
+        assert std.f32.to_bits(v) == std.f32.to_bits(ref_v)
+        step += 1
+    }
+
+    // Negative test 1: TargetIndexOutOfBounds
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits_v = bloodspark.autograd.tape_param(mut tape, logits_t)
+    let caught_oob: bool = try {
+        let _ = cross_entropy_indices(mut pool, mut tape, logits_v, [0, 3, 1])?
+        false
+    } catch {
+        TargetIndexOutOfBounds { batch_idx, target, num_classes } => {
+            batch_idx == 1 && target == 3 && num_classes == 3
+        }
+        TargetLengthMismatch { .. } => false
+        InvalidLogitsRank { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.ops.reduce.EmptyReduction { .. } => false
+    }
+    assert caught_oob == true
+
+    // Negative test 2: TargetLengthMismatch
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits_v2 = bloodspark.autograd.tape_param(mut tape, logits_t)
+    let caught_len: bool = try {
+        let _ = cross_entropy_indices(mut pool, mut tape, logits_v2, [0, 1])?
+        false
+    } catch {
+        TargetLengthMismatch { batch_size, targets_len } => {
+            batch_size == 3 && targets_len == 2
+        }
+        TargetIndexOutOfBounds { .. } => false
+        InvalidLogitsRank { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.ops.reduce.EmptyReduction { .. } => false
+    }
+    assert caught_len == true
+
+    // Negative test 3: InvalidLogitsRank (1D logits to cross_entropy_indices, 0D to cross_entropy_loss)
+    bloodspark.autograd.tape_reset(mut tape)
+    let l1d_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [1.0, 2.0, 3.0])?
+    let l1d_v = bloodspark.autograd.tape_param(mut tape, l1d_t)
+    let caught_rank_idx: bool = try {
+        let _ = cross_entropy_indices(mut pool, mut tape, l1d_v, [0])?
+        false
+    } catch {
+        InvalidLogitsRank { rank } => rank == 1
+        TargetIndexOutOfBounds { .. } => false
+        TargetLengthMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.ops.reduce.EmptyReduction { .. } => false
+    }
+    assert caught_rank_idx == true
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let l0d_t = bloodspark.tensor.tensor_full_f32(mut pool, [], 1.0)?
+    let l0d_v = bloodspark.autograd.tape_param(mut tape, l0d_t)
+    let p0d_v = bloodspark.autograd.tape_const(mut tape, l0d_t)
+    let caught_rank_soft: bool = try {
+        let _ = cross_entropy_loss(mut pool, mut tape, l0d_v, p0d_v)?
+        false
+    } catch {
+        InvalidLogitsRank { rank } => rank == 0
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.ops.reduce.EmptyReduction { .. } => false
+    }
+    assert caught_rank_soft == true
+
+    let _ = dbg("S2.3.1 T1: oob=$caught_oob len=$caught_len rank_idx=$caught_rank_idx rank_soft=$caught_rank_soft")
+}
+
+test "S2.3.1 (T3): pkg/verify shift-invariance and non-negativity of cross_entropy_indices" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+
+    verify.property(verify.TrialOptions { trials: 60, name: "s2_3_1_ce_shift_nonneg" }) { mut t =>
+        let batch = t.uint_span(1, 5)
+        let classes = t.uint_span(1, 8)
+        let n = batch * classes
+        let shift: f64 = (t.uint_span(0, 200).to_f64() - 100.0) * 0.5
+
+        let raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let shifted: Vec<f64> = Vec.with_capacity<f64>(n)
+        let i: u64 = 0
+        while i < n {
+            let v: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            raw.push(v)
+            shifted.push(v + shift)
+            i += 1
+        }
+
+        let targets: Vec<u64> = Vec.with_capacity<u64>(batch)
+        let b: u64 = 0
+        while b < batch {
+            targets.push(t.uint_span(0, classes - 1))
+            b += 1
+        }
+
+        bloodspark.autograd.tape_reset(mut tape)
+        let t1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, classes], raw)?
+        let v1 = bloodspark.autograd.tape_const(mut tape, t1)
+        let loss1 = cross_entropy_indices(mut pool, mut tape, v1, targets)?
+        let val1 = bloodspark.tensor.tensor_get_f64(pool, loss1.tensor, [])?
+
+        bloodspark.autograd.tape_reset(mut tape)
+        let t2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, classes], shifted)?
+        let v2 = bloodspark.autograd.tape_const(mut tape, t2)
+        let loss2 = cross_entropy_indices(mut pool, mut tape, v2, targets)?
+        let val2 = bloodspark.tensor.tensor_get_f64(pool, loss2.tensor, [])?
+
+        let ok = std.f64.is_finite(val1)
+            && std.f64.is_finite(val2)
+            && val1 >= 0.0
+            && val2 >= 0.0
+            && abs_diff_f64(val1, val2) < 1e-11
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
+}

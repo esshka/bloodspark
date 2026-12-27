@@ -1,0 +1,1034 @@
+namespace bloodspark.optim
+
+// ---------------------------------------------------------------------------
+// S2.3.3: Zero-Alloc In-Place SIMD Optimizers (SGD + AdamW)
+//
+// Blood-native design choices:
+//   - Parameters and optimizer state (`velocity`, `m`, `v`) live BELOW
+//     `step_mark` in `StoragePool`; transient activations and gradients live
+//     ABOVE `step_mark` and are reclaimed in O(1) via `pool_reset(step_mark)`.
+//   - Direct in-place `std.simd.f32x8` / `std.simd.f64x4` kernels over
+//     `pool.f32_slab` / `pool.f64_slab`: 0 heap allocations and 0 temporary
+//     buffers when `grad` is contiguous (`@budget(max_heap_allocs: 0)`).
+//   - Exact PyTorch `torch.optim.SGD` and decoupled `torch.optim.AdamW`
+//     semantics, with `inv_sqrt_bc2 = 1.0 / sqrt(1.0 - beta2^step)` hoisted
+//     out of the SIMD inner loop to eliminate a per-element division.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ParamGradMismatch {
+    pub param_numel: u64
+    pub grad_numel: u64
+}
+
+// ---------------------------------------------------------------------------
+// SGD (torch.optim.SGD: weight decay + optional momentum)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SgdConfig {
+    pub lr: f64
+    pub momentum: f64
+    pub weight_decay: f64
+}
+
+pub struct SgdParamState {
+    pub velocity: bloodspark.tensor.Tensor
+    pub has_stepped: bool
+}
+
+// Allocate zero-filled velocity buffer matching `param.dtype` and `param.layout.numel`.
+// Call BEFORE `pool_mark` so optimizer state persists across training steps.
+pub fn sgd_param_state_new(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+) -> SgdParamState fails { bloodspark.layout.RankOverflow } {
+    let velocity = match param.dtype {
+        .F32 => bloodspark.tensor.tensor_zeros_f32(mut pool, [param.layout.numel])?,
+        .F64 => bloodspark.tensor.tensor_zeros_f64(mut pool, [param.layout.numel])?,
+    }
+    SgdParamState {
+        velocity,
+        has_stepped: false,
+    }
+}
+
+priv fn sgd_kernel_nomom_f32(
+    mut slab: [f32],
+    p_off: u64,
+    g_off: u64,
+    n: u64,
+    lr: f32,
+    wd: f32,
+) {
+    let v_lr = std.simd.f32x8.splat(lr)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vg))
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            slab[p_off + i] = slab[p_off + i] - lr * slab[g_off + i]
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f32x8.splat(wd)
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vdp = std.simd.f32x8.add(vg, std.simd.f32x8.mul(v_wd, vp))
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vdp))
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            slab[p_off + i] = p_val - lr * dp
+            i += 1
+        }
+    }
+}
+
+priv fn sgd_kernel_mom_first_f32(
+    mut slab: [f32],
+    p_off: u64,
+    g_off: u64,
+    v_off: u64,
+    n: u64,
+    lr: f32,
+    wd: f32,
+) {
+    let v_lr = std.simd.f32x8.splat(lr)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            std.simd.f32x8.store_slice(vg, mut slab, v_off + i)
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vg))
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let dp = slab[g_off + i]
+            slab[v_off + i] = dp
+            slab[p_off + i] = slab[p_off + i] - lr * dp
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f32x8.splat(wd)
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vdp = std.simd.f32x8.add(vg, std.simd.f32x8.mul(v_wd, vp))
+            std.simd.f32x8.store_slice(vdp, mut slab, v_off + i)
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vdp))
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            slab[v_off + i] = dp
+            slab[p_off + i] = p_val - lr * dp
+            i += 1
+        }
+    }
+}
+
+priv fn sgd_kernel_mom_f32(
+    mut slab: [f32],
+    p_off: u64,
+    g_off: u64,
+    v_off: u64,
+    n: u64,
+    lr: f32,
+    mom: f32,
+    wd: f32,
+) {
+    let v_lr = std.simd.f32x8.splat(lr)
+    let v_mom = std.simd.f32x8.splat(mom)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+            let vv_new = std.simd.f32x8.add(std.simd.f32x8.mul(v_mom, vv), vg)
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vv_new))
+            std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let v_new = mom * slab[v_off + i] + slab[g_off + i]
+            slab[v_off + i] = v_new
+            slab[p_off + i] = slab[p_off + i] - lr * v_new
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f32x8.splat(wd)
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+            let vdp = std.simd.f32x8.add(vg, std.simd.f32x8.mul(v_wd, vp))
+            let vv_new = std.simd.f32x8.add(std.simd.f32x8.mul(v_mom, vv), vdp)
+            let vp_new = std.simd.f32x8.sub(vp, std.simd.f32x8.mul(v_lr, vv_new))
+            std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            let v_new = mom * slab[v_off + i] + dp
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_val - lr * v_new
+            i += 1
+        }
+    }
+}
+
+priv fn sgd_kernel_nomom_f64(
+    mut slab: [f64],
+    p_off: u64,
+    g_off: u64,
+    n: u64,
+    lr: f64,
+    wd: f64,
+) {
+    let v_lr = std.simd.f64x4.splat(lr)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vg))
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            slab[p_off + i] = slab[p_off + i] - lr * slab[g_off + i]
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f64x4.splat(wd)
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vdp = std.simd.f64x4.add(vg, std.simd.f64x4.mul(v_wd, vp))
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vdp))
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            slab[p_off + i] = p_val - lr * dp
+            i += 1
+        }
+    }
+}
+
+priv fn sgd_kernel_mom_first_f64(
+    mut slab: [f64],
+    p_off: u64,
+    g_off: u64,
+    v_off: u64,
+    n: u64,
+    lr: f64,
+    wd: f64,
+) {
+    let v_lr = std.simd.f64x4.splat(lr)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            std.simd.f64x4.store_slice(vg, mut slab, v_off + i)
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vg))
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let dp = slab[g_off + i]
+            slab[v_off + i] = dp
+            slab[p_off + i] = slab[p_off + i] - lr * dp
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f64x4.splat(wd)
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vdp = std.simd.f64x4.add(vg, std.simd.f64x4.mul(v_wd, vp))
+            std.simd.f64x4.store_slice(vdp, mut slab, v_off + i)
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vdp))
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            slab[v_off + i] = dp
+            slab[p_off + i] = p_val - lr * dp
+            i += 1
+        }
+    }
+}
+
+priv fn sgd_kernel_mom_f64(
+    mut slab: [f64],
+    p_off: u64,
+    g_off: u64,
+    v_off: u64,
+    n: u64,
+    lr: f64,
+    mom: f64,
+    wd: f64,
+) {
+    let v_lr = std.simd.f64x4.splat(lr)
+    let v_mom = std.simd.f64x4.splat(mom)
+    let i: u64 = 0
+    if wd == 0.0 {
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+            let vv_new = std.simd.f64x4.add(std.simd.f64x4.mul(v_mom, vv), vg)
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vv_new))
+            std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let v_new = mom * slab[v_off + i] + slab[g_off + i]
+            slab[v_off + i] = v_new
+            slab[p_off + i] = slab[p_off + i] - lr * v_new
+            i += 1
+        }
+    } else {
+        let v_wd = std.simd.f64x4.splat(wd)
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+            let vdp = std.simd.f64x4.add(vg, std.simd.f64x4.mul(v_wd, vp))
+            let vv_new = std.simd.f64x4.add(std.simd.f64x4.mul(v_mom, vv), vdp)
+            let vp_new = std.simd.f64x4.sub(vp, std.simd.f64x4.mul(v_lr, vv_new))
+            std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let dp = slab[g_off + i] + wd * p_val
+            let v_new = mom * slab[v_off + i] + dp
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_val - lr * v_new
+            i += 1
+        }
+    }
+}
+
+pub fn sgd_step_param(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+    grad: bloodspark.tensor.Tensor,
+    mut state: SgdParamState,
+    cfg: SgdConfig,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    if param.dtype != grad.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: grad.dtype }
+    }
+    let n = param.layout.numel
+    if n != grad.layout.numel {
+        fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+    }
+
+    let g = bloodspark.tensor.tensor_contiguous(mut pool, grad)?
+
+    if cfg.momentum == 0.0 {
+        match param.dtype {
+            .F32 => {
+                let p_span = bloodspark.storage.pool_resolve_f32(pool, param.id)?
+                let g_span = bloodspark.storage.pool_resolve_f32(pool, g.id)?
+                sgd_kernel_nomom_f32(
+                    mut pool.f32_slab,
+                    p_span.base + param.layout.offset,
+                    g_span.base + g.layout.offset,
+                    n,
+                    cfg.lr.to_f32(),
+                    cfg.weight_decay.to_f32(),
+                )
+            },
+            .F64 => {
+                let p_span = bloodspark.storage.pool_resolve_f64(pool, param.id)?
+                let g_span = bloodspark.storage.pool_resolve_f64(pool, g.id)?
+                sgd_kernel_nomom_f64(
+                    mut pool.f64_slab,
+                    p_span.base + param.layout.offset,
+                    g_span.base + g.layout.offset,
+                    n,
+                    cfg.lr,
+                    cfg.weight_decay,
+                )
+            },
+        }
+        return
+    }
+
+    if !state.velocity.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.velocity.layout.numel }
+    }
+    if state.velocity.layout.numel != n {
+        fail ParamGradMismatch { param_numel: n, grad_numel: state.velocity.layout.numel }
+    }
+
+    match param.dtype {
+        .F32 => {
+            let p_span = bloodspark.storage.pool_resolve_f32(pool, param.id)?
+            let g_span = bloodspark.storage.pool_resolve_f32(pool, g.id)?
+            let v_span = bloodspark.storage.pool_resolve_f32(pool, state.velocity.id)?
+            let p_off = p_span.base + param.layout.offset
+            let g_off = g_span.base + g.layout.offset
+            let v_off = v_span.base + state.velocity.layout.offset
+            if !state.has_stepped {
+                sgd_kernel_mom_first_f32(
+                    mut pool.f32_slab,
+                    p_off,
+                    g_off,
+                    v_off,
+                    n,
+                    cfg.lr.to_f32(),
+                    cfg.weight_decay.to_f32(),
+                )
+                state.has_stepped = true
+            } else {
+                sgd_kernel_mom_f32(
+                    mut pool.f32_slab,
+                    p_off,
+                    g_off,
+                    v_off,
+                    n,
+                    cfg.lr.to_f32(),
+                    cfg.momentum.to_f32(),
+                    cfg.weight_decay.to_f32(),
+                )
+            }
+        },
+        .F64 => {
+            let p_span = bloodspark.storage.pool_resolve_f64(pool, param.id)?
+            let g_span = bloodspark.storage.pool_resolve_f64(pool, g.id)?
+            let v_span = bloodspark.storage.pool_resolve_f64(pool, state.velocity.id)?
+            let p_off = p_span.base + param.layout.offset
+            let g_off = g_span.base + g.layout.offset
+            let v_off = v_span.base + state.velocity.layout.offset
+            if !state.has_stepped {
+                sgd_kernel_mom_first_f64(
+                    mut pool.f64_slab,
+                    p_off,
+                    g_off,
+                    v_off,
+                    n,
+                    cfg.lr,
+                    cfg.weight_decay,
+                )
+                state.has_stepped = true
+            } else {
+                sgd_kernel_mom_f64(
+                    mut pool.f64_slab,
+                    p_off,
+                    g_off,
+                    v_off,
+                    n,
+                    cfg.lr,
+                    cfg.momentum,
+                    cfg.weight_decay,
+                )
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AdamW (torch.optim.AdamW: decoupled weight decay + bias-corrected moments)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AdamWConfig {
+    pub lr: f64
+    pub beta1: f64
+    pub beta2: f64
+    pub eps: f64
+    pub weight_decay: f64
+}
+
+pub fn adamw_default(lr: f64) -> AdamWConfig {
+    AdamWConfig {
+        lr,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.01,
+    }
+}
+
+pub struct AdamWParamState {
+    pub m: bloodspark.tensor.Tensor
+    pub v: bloodspark.tensor.Tensor
+    pub step: u64
+}
+
+// Allocate zero-filled first/second moment buffers matching `param.dtype` and `param.layout.numel`.
+// Call BEFORE `pool_mark` so optimizer state persists across training steps.
+pub fn adamw_param_state_new(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+) -> AdamWParamState fails { bloodspark.layout.RankOverflow } {
+    let m = match param.dtype {
+        .F32 => bloodspark.tensor.tensor_zeros_f32(mut pool, [param.layout.numel])?,
+        .F64 => bloodspark.tensor.tensor_zeros_f64(mut pool, [param.layout.numel])?,
+    }
+    let v = match param.dtype {
+        .F32 => bloodspark.tensor.tensor_zeros_f32(mut pool, [param.layout.numel])?,
+        .F64 => bloodspark.tensor.tensor_zeros_f64(mut pool, [param.layout.numel])?,
+    }
+    AdamWParamState { m, v, step: 0 }
+}
+
+// Exact binary exponentiation for `beta^step` (avoids transcendental `exp(step * ln(beta))` drift).
+priv fn pow_u64(base: f64, exp: u64) -> f64 {
+    let res: f64 = 1.0
+    let b = base
+    let e = exp
+    while e > 0 {
+        if (e % 2) == 1 {
+            res = res * b
+        }
+        b = b * b
+        e = e / 2
+    }
+    res
+}
+
+priv fn adamw_kernel_f32(
+    mut slab: [f32],
+    p_off: u64,
+    g_off: u64,
+    m_off: u64,
+    v_off: u64,
+    n: u64,
+    decay: f32,
+    b1: f32,
+    one_minus_b1: f32,
+    b2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+) {
+    let v_decay = std.simd.f32x8.splat(decay)
+    let v_b1 = std.simd.f32x8.splat(b1)
+    let v_1mb1 = std.simd.f32x8.splat(one_minus_b1)
+    let v_b2 = std.simd.f32x8.splat(b2)
+    let v_1mb2 = std.simd.f32x8.splat(one_minus_b2)
+    let v_ss = std.simd.f32x8.splat(step_size)
+    let v_isbc2 = std.simd.f32x8.splat(inv_sqrt_bc2)
+    let v_eps = std.simd.f32x8.splat(eps)
+
+    let i: u64 = 0
+    while i + 8 <= n {
+        let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+        let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+        let vm = std.simd.f32x8.load_slice(slab, m_off + i)
+        let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+
+        let vp_dec = std.simd.f32x8.mul(vp, v_decay)
+        let vm_new = std.simd.f32x8.add(
+            std.simd.f32x8.mul(v_b1, vm),
+            std.simd.f32x8.mul(v_1mb1, vg),
+        )
+        let vg2 = std.simd.f32x8.mul(vg, vg)
+        let vv_new = std.simd.f32x8.add(
+            std.simd.f32x8.mul(v_b2, vv),
+            std.simd.f32x8.mul(v_1mb2, vg2),
+        )
+        let v_denom = std.simd.f32x8.add(
+            std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new), v_isbc2),
+            v_eps,
+        )
+        let v_upd = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new), v_denom)
+        let vp_new = std.simd.f32x8.sub(vp_dec, v_upd)
+
+        std.simd.f32x8.store_slice(vm_new, mut slab, m_off + i)
+        std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
+        std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+        i += 8
+    }
+    while i < n {
+        let p_dec = slab[p_off + i] * decay
+        let g_val = slab[g_off + i]
+        let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+        let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+        let denom = std.f32.sqrt(v_new) * inv_sqrt_bc2 + eps
+        slab[m_off + i] = m_new
+        slab[v_off + i] = v_new
+        slab[p_off + i] = p_dec - (step_size * m_new) / denom
+        i += 1
+    }
+}
+
+priv fn adamw_kernel_f64(
+    mut slab: [f64],
+    p_off: u64,
+    g_off: u64,
+    m_off: u64,
+    v_off: u64,
+    n: u64,
+    decay: f64,
+    b1: f64,
+    one_minus_b1: f64,
+    b2: f64,
+    one_minus_b2: f64,
+    step_size: f64,
+    inv_sqrt_bc2: f64,
+    eps: f64,
+) {
+    let v_decay = std.simd.f64x4.splat(decay)
+    let v_b1 = std.simd.f64x4.splat(b1)
+    let v_1mb1 = std.simd.f64x4.splat(one_minus_b1)
+    let v_b2 = std.simd.f64x4.splat(b2)
+    let v_1mb2 = std.simd.f64x4.splat(one_minus_b2)
+    let v_ss = std.simd.f64x4.splat(step_size)
+    let v_isbc2 = std.simd.f64x4.splat(inv_sqrt_bc2)
+    let v_eps = std.simd.f64x4.splat(eps)
+
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+        let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+        let vm = std.simd.f64x4.load_slice(slab, m_off + i)
+        let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+
+        let vp_dec = std.simd.f64x4.mul(vp, v_decay)
+        let vm_new = std.simd.f64x4.add(
+            std.simd.f64x4.mul(v_b1, vm),
+            std.simd.f64x4.mul(v_1mb1, vg),
+        )
+        let vg2 = std.simd.f64x4.mul(vg, vg)
+        let vv_new = std.simd.f64x4.add(
+            std.simd.f64x4.mul(v_b2, vv),
+            std.simd.f64x4.mul(v_1mb2, vg2),
+        )
+        let v_denom = std.simd.f64x4.add(
+            std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new), v_isbc2),
+            v_eps,
+        )
+        let v_upd = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new), v_denom)
+        let vp_new = std.simd.f64x4.sub(vp_dec, v_upd)
+
+        std.simd.f64x4.store_slice(vm_new, mut slab, m_off + i)
+        std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
+        std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+        i += 4
+    }
+    while i < n {
+        let p_dec = slab[p_off + i] * decay
+        let g_val = slab[g_off + i]
+        let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+        let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+        let denom = std.f64.sqrt(v_new) * inv_sqrt_bc2 + eps
+        slab[m_off + i] = m_new
+        slab[v_off + i] = v_new
+        slab[p_off + i] = p_dec - (step_size * m_new) / denom
+        i += 1
+    }
+}
+
+pub fn adamw_step_param(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+    grad: bloodspark.tensor.Tensor,
+    mut state: AdamWParamState,
+    cfg: AdamWConfig,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    if !state.m.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.m.layout.numel }
+    }
+    if !state.v.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: state.v.layout.numel }
+    }
+    if param.dtype != grad.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: param.dtype, got: grad.dtype }
+    }
+    let n = param.layout.numel
+    if n != grad.layout.numel {
+        fail ParamGradMismatch { param_numel: n, grad_numel: grad.layout.numel }
+    }
+    if state.m.layout.numel != n {
+        fail ParamGradMismatch { param_numel: n, grad_numel: state.m.layout.numel }
+    }
+    if state.v.layout.numel != n {
+        fail ParamGradMismatch { param_numel: n, grad_numel: state.v.layout.numel }
+    }
+
+    let g = bloodspark.tensor.tensor_contiguous(mut pool, grad)?
+    let next_step = state.step + 1
+    let decay = 1.0 - cfg.lr * cfg.weight_decay
+    let bc1 = 1.0 - pow_u64(cfg.beta1, next_step)
+    let bc2 = 1.0 - pow_u64(cfg.beta2, next_step)
+    let step_size = cfg.lr / bc1
+    let inv_sqrt_bc2 = 1.0 / std.f64.sqrt(bc2)
+    let one_minus_b1 = 1.0 - cfg.beta1
+    let one_minus_b2 = 1.0 - cfg.beta2
+
+    match param.dtype {
+        .F32 => {
+            let p_span = bloodspark.storage.pool_resolve_f32(pool, param.id)?
+            let g_span = bloodspark.storage.pool_resolve_f32(pool, g.id)?
+            let m_span = bloodspark.storage.pool_resolve_f32(pool, state.m.id)?
+            let v_span = bloodspark.storage.pool_resolve_f32(pool, state.v.id)?
+            state.step = next_step
+            adamw_kernel_f32(
+                mut pool.f32_slab,
+                p_span.base + param.layout.offset,
+                g_span.base + g.layout.offset,
+                m_span.base + state.m.layout.offset,
+                v_span.base + state.v.layout.offset,
+                n,
+                decay.to_f32(),
+                cfg.beta1.to_f32(),
+                one_minus_b1.to_f32(),
+                cfg.beta2.to_f32(),
+                one_minus_b2.to_f32(),
+                step_size.to_f32(),
+                inv_sqrt_bc2.to_f32(),
+                cfg.eps.to_f32(),
+            )
+        },
+        .F64 => {
+            let p_span = bloodspark.storage.pool_resolve_f64(pool, param.id)?
+            let g_span = bloodspark.storage.pool_resolve_f64(pool, g.id)?
+            let m_span = bloodspark.storage.pool_resolve_f64(pool, state.m.id)?
+            let v_span = bloodspark.storage.pool_resolve_f64(pool, state.v.id)?
+            state.step = next_step
+            adamw_kernel_f64(
+                mut pool.f64_slab,
+                p_span.base + param.layout.offset,
+                g_span.base + g.layout.offset,
+                m_span.base + state.m.layout.offset,
+                v_span.base + state.v.layout.offset,
+                n,
+                decay,
+                cfg.beta1,
+                one_minus_b1,
+                cfg.beta2,
+                one_minus_b2,
+                step_size,
+                inv_sqrt_bc2,
+                cfg.eps,
+            )
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (T1-T3): PyTorch Golden Oracles, @budget Zero-Alloc, Error Guards,
+//                and pkg/verify SIMD-vs-Scalar Property Checks
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_adamw_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+    grad: bloodspark.tensor.Tensor,
+    mut state: AdamWParamState,
+    cfg: AdamWConfig,
+    steps: u64,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    let i: u64 = 0
+    while i < steps {
+        adamw_step_param(mut pool, param, grad, mut state, cfg)?
+        i += 1
+    }
+    let p_data = bloodspark.tensor.tensor_data_f32(pool, param)?
+    p_data[0]
+}
+
+test "S2.3.3 (T2): Exact PyTorch 3-step golden oracle for SGD and AdamW (f64 tol=1e-12, f32 tol=1e-5)" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 512, 512)
+
+    // Parameters and optimizer state allocated BEFORE step_mark so they persist across resets
+    let p_sgd64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [1.0, -2.0, 0.5, 3.0])?
+    let p_sgd32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [1.0, -2.0, 0.5, 3.0])?
+    let st_sgd64 = sgd_param_state_new(mut pool, p_sgd64)?
+    let st_sgd32 = sgd_param_state_new(mut pool, p_sgd32)?
+
+    let p_adam64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [1.0, -2.0, 0.5, 3.0])?
+    let p_adam32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [1.0, -2.0, 0.5, 3.0])?
+    let st_adam64 = adamw_param_state_new(mut pool, p_adam64)?
+    let st_adam32 = adamw_param_state_new(mut pool, p_adam32)?
+
+    let sgd_cfg = SgdConfig { lr: 0.1, momentum: 0.9, weight_decay: 0.01 }
+    let adam_cfg = adamw_default(0.05)
+
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    // Step 1
+    let g1_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.2, -0.5, 1.0, -0.1])?
+    let g1_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [0.2, -0.5, 1.0, -0.1])?
+    sgd_step_param(mut pool, p_sgd64, g1_64, mut st_sgd64, sgd_cfg)?
+    sgd_step_param(mut pool, p_sgd32, g1_32, mut st_sgd32, sgd_cfg)?
+    adamw_step_param(mut pool, p_adam64, g1_64, mut st_adam64, adam_cfg)?
+    adamw_step_param(mut pool, p_adam32, g1_32, mut st_adam32, adam_cfg)?
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+
+    // Step 2
+    let g2_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [-0.3, 0.4, -0.2, 0.8])?
+    let g2_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [-0.3, 0.4, -0.2, 0.8])?
+    sgd_step_param(mut pool, p_sgd64, g2_64, mut st_sgd64, sgd_cfg)?
+    sgd_step_param(mut pool, p_sgd32, g2_32, mut st_sgd32, sgd_cfg)?
+    adamw_step_param(mut pool, p_adam64, g2_64, mut st_adam64, adam_cfg)?
+    adamw_step_param(mut pool, p_adam32, g2_32, mut st_adam32, adam_cfg)?
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+
+    // Step 3
+    let g3_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.5, 0.1, -0.6, -0.4])?
+    let g3_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [0.5, 0.1, -0.6, -0.4])?
+    sgd_step_param(mut pool, p_sgd64, g3_64, mut st_sgd64, sgd_cfg)?
+    sgd_step_param(mut pool, p_sgd32, g3_32, mut st_sgd32, sgd_cfg)?
+    adamw_step_param(mut pool, p_adam64, g3_64, mut st_adam64, adam_cfg)?
+    adamw_step_param(mut pool, p_adam32, g3_32, mut st_adam32, adam_cfg)?
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+
+    assert st_sgd64.has_stepped
+    assert st_sgd32.has_stepped
+    assert st_adam64.step == 3
+    assert st_adam32.step == 3
+
+    let exp_sgd: [f64; 4] = [0.947240779, -1.939439548, 0.3245572995, 2.898326407]
+    let exp_adam: [f64; 4] = [
+        0.94061376145257,
+        -1.9468595252016,
+        0.42295140066363,
+        3.00421682750825,
+    ]
+
+    let d_sgd64 = bloodspark.tensor.tensor_data_f64(pool, p_sgd64)?
+    let d_sgd32 = bloodspark.tensor.tensor_data_f32(pool, p_sgd32)?
+    let d_adam64 = bloodspark.tensor.tensor_data_f64(pool, p_adam64)?
+    let d_adam32 = bloodspark.tensor.tensor_data_f32(pool, p_adam32)?
+
+    let i: u64 = 0
+    while i < 4 {
+        assert std.f64.abs(d_sgd64[i] - exp_sgd[i]) < 1e-12
+        assert std.f32.abs(d_sgd32[i] - exp_sgd[i].to_f32()) < 1e-5
+        assert std.f64.abs(d_adam64[i] - exp_adam[i]) < 1e-12
+        assert std.f32.abs(d_adam32[i] - exp_adam[i].to_f32()) < 1e-5
+        i += 1
+    }
+}
+
+test "S2.3.3 (T1): @budget(max_heap_allocs: 0) over 20 warmed AdamW steps on [256] f32 + error guards" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 2048, 256)
+    let p_init = Vec.with_capacity<f32>(256)
+    let g_init = Vec.with_capacity<f32>(256)
+    let i: u64 = 0
+    while i < 256 {
+        p_init.push((i.to_f32() - 128.0) * 0.01)
+        g_init.push(((i % 17).to_f32() - 8.0) * 0.05)
+        i += 1
+    }
+
+    let param = bloodspark.tensor.tensor_from_slice_f32(mut pool, [256], p_init)?
+    let state = adamw_param_state_new(mut pool, param)?
+    let grad = bloodspark.tensor.tensor_from_slice_f32(mut pool, [256], g_init)?
+    let cfg = adamw_default(0.01)
+
+    // Warm up once, then run 20 steps under strict @budget(max_heap_allocs: 0)
+    adamw_step_param(mut pool, param, grad, mut state, cfg)?
+    let p0_after = zero_alloc_adamw_loop(mut pool, param, grad, mut state, cfg, 20)?
+    assert state.step == 21
+    assert p0_after != p_init[0]
+
+    // Non-contiguous grad materialization works seamlessly
+    let g2d = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let g2d_t = bloodspark.tensor.tensor_transpose(g2d, 0, 1)?
+    let p_nc = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    let st_nc = sgd_param_state_new(mut pool, p_nc)?
+    sgd_step_param(
+        mut pool,
+        p_nc,
+        g2d_t,
+        mut st_nc,
+        SgdConfig { lr: 1.0, momentum: 0.0, weight_decay: 0.0 },
+    )?
+    let d_nc = bloodspark.tensor.tensor_data_f64(pool, p_nc)?
+    // g2d_t = [[1, 4], [2, 5], [3, 6]] -> p_nc = -g2d_t
+    assert std.f64.abs(d_nc[0] - (-1.0)) < 1e-12
+    assert std.f64.abs(d_nc[1] - (-4.0)) < 1e-12
+    assert std.f64.abs(d_nc[5] - (-6.0)) < 1e-12
+
+    // Typed error guards: NonContiguousView on param, DtypeMismatch, ParamGradMismatch
+    let p_t = bloodspark.tensor.tensor_transpose(p_nc, 0, 1)?
+    let caught_nc = try {
+        sgd_step_param(
+            mut pool,
+            p_t,
+            g2d,
+            mut st_nc,
+            SgdConfig { lr: 0.1, momentum: 0.0, weight_decay: 0.0 },
+        )?
+        false
+    } catch {
+        bloodspark.layout.NonContiguousView { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        ParamGradMismatch { .. } => false
+    }
+    assert caught_nc
+
+    let g_wrong_dtype = bloodspark.tensor.tensor_zeros_f32(mut pool, [3, 2])?
+    let caught_dt = try {
+        sgd_step_param(
+            mut pool,
+            p_nc,
+            g_wrong_dtype,
+            mut st_nc,
+            SgdConfig { lr: 0.1, momentum: 0.0, weight_decay: 0.0 },
+        )?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.NonContiguousView { .. } => false
+        ParamGradMismatch { .. } => false
+    }
+    assert caught_dt
+
+    let g_wrong_len = bloodspark.tensor.tensor_zeros_f64(mut pool, [4])?
+    let caught_len = try {
+        sgd_step_param(
+            mut pool,
+            p_nc,
+            g_wrong_len,
+            mut st_nc,
+            SgdConfig { lr: 0.1, momentum: 0.0, weight_decay: 0.0 },
+        )?
+        false
+    } catch {
+        ParamGradMismatch { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.NonContiguousView { .. } => false
+    }
+    assert caught_len
+}
+
+test "S2.3.3 (T3): pkg/verify SIMD-vs-scalar parity across arbitrary lengths and decoupled decay law" {
+    let trials_done: u64 = 0
+    verify.property(verify.TrialOptions { trials: 50, name: "s2_3_3_optim_simd_laws" }) { mut t =>
+        let n = t.uint_span(1, 65)
+        let ok = try {
+            let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+            let p_vals64 = Vec.with_capacity<f64>(n)
+            let g_vals64 = Vec.with_capacity<f64>(n)
+            let p_vals32 = Vec.with_capacity<f32>(n)
+            let g_vals32 = Vec.with_capacity<f32>(n)
+            let z_vals64 = Vec.with_capacity<f64>(n)
+
+            let i: u64 = 0
+            while i < n {
+                let u = t.uint_span(0, 2000)
+                let v = t.uint_span(0, 2000)
+                let pf = (u.to_f64() - 1000.0) * 0.005
+                let gf = (v.to_f64() - 1000.0) * 0.002
+                p_vals64.push(pf)
+                g_vals64.push(gf)
+                p_vals32.push(pf.to_f32())
+                g_vals32.push(gf.to_f32())
+                z_vals64.push(0.0)
+                i += 1
+            }
+
+            // 1. AdamW f64 vs f32 SIMD parity across arbitrary vector length (SIMD + tail)
+            let p64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], p_vals64)?
+            let g64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], g_vals64)?
+            let st64 = adamw_param_state_new(mut pool, p64)?
+
+            let p32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], p_vals32)?
+            let g32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], g_vals32)?
+            let st32 = adamw_param_state_new(mut pool, p32)?
+
+            let cfg = adamw_default(0.02)
+            adamw_step_param(mut pool, p64, g64, mut st64, cfg)?
+            adamw_step_param(mut pool, p64, g64, mut st64, cfg)?
+            adamw_step_param(mut pool, p32, g32, mut st32, cfg)?
+            adamw_step_param(mut pool, p32, g32, mut st32, cfg)?
+
+            // 2. Zero-grad AdamW decoupled weight decay law: p_new == p * (1 - lr * wd)^2
+            let pz = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], p_vals64)?
+            let gz = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], z_vals64)?
+            let stz = adamw_param_state_new(mut pool, pz)?
+            adamw_step_param(mut pool, pz, gz, mut stz, cfg)?
+            adamw_step_param(mut pool, pz, gz, mut stz, cfg)?
+
+            let d64 = bloodspark.tensor.tensor_data_f64(pool, p64)?
+            let d32 = bloodspark.tensor.tensor_data_f32(pool, p32)?
+            let dz = bloodspark.tensor.tensor_data_f64(pool, pz)?
+            let decay2 = (1.0 - cfg.lr * cfg.weight_decay) * (1.0 - cfg.lr * cfg.weight_decay)
+
+            let all_ok = true
+            let j: u64 = 0
+            while j < n {
+                if std.f32.abs(d32[j] - d64[j].to_f32()) > 1e-4 {
+                    all_ok = false
+                }
+                let exp_z = p_vals64[j] * decay2
+                if std.f64.abs(dz[j] - exp_z) > 1e-12 {
+                    all_ok = false
+                }
+                j += 1
+            }
+            all_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+            ParamGradMismatch { .. } => false
+        }
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 50
+}
