@@ -73,3 +73,11 @@
 
 ## Gate 1.0 Reset (Dec 26, 2026)
 - **User call:** Rolled back `S1.0.1` and `S1.0.2` cleanly to restart `G1.0` from its first slice after a break—slowing down so every concept and Blood-native choice is crystal clear before moving forward.
+- **Explanation preference:** Always explain what each PyTorch operation does in plain English first (don't assume familiarity with less-common ops like `narrow`, `expand`, `view` vs `reshape`, etc.), then how PyTorch implements it and how BloodSpark does it.
+- **Path chosen (1b):** Skipped throwaway `G1.0` lab and separate `G1.0` micro-op yardstick; locked `G1.0` as a completed conceptual primer and moving straight into **`G1.1`** (building the real `Tensor` + `Layout` + `Storage` library one function at a time, benchmarking real ops directly as we build them in `G1.2`).
+
+## Gate 1.1 Design & Execution (Dec 26, 2026)
+- **3-Stage Per-Function Protocol locked in `AGENTS.md`:** Every ported function must be fully understood by the user and engineered via 3 stages: (1) plain-English PyTorch semantics + under-the-hood source/internals + clean 1:1 Blood port & measurement; (2) Blood-native upgrades (`Arena`/`StoragePool`, zero-copy borrows, `needs`/`fails`, refinements, `std.simd`); (3) algorithmic/hybrid upgrades (size-dispatched fast-paths, fusion, newer/better techniques PyTorch may overlook).
+- **Storage ownership LOCKED (Option A — `StoragePool` + `StorageId` via `needs`):** `StoragePool` is the single owner of raw buffers; `Tensor` holds `{ id, dtype, layout }` for true zero-copy shared views (`x` + `x.T` + autograd tape) with 0 refcounts, 0 heap allocs per view, and $O(1)$ `mark()`/`reset_to(mark)` step cleanup.
+- **`S1.1.1` LOCKED (`src/layout.blood`):** Stack-inline `Layout` (`MAX_RANK = 8`, non-`Copy` pointer-borrow), `layout_contiguous`, `layout_flat_index`, `compute_contiguous`, `@budget(max_heap_allocs: 0)` verified, 0 lint findings. Moving to **`S1.1.2`** (`Layout` zero-copy views).
+- **`G1.1` sliced (5 bite-sized slices):** `S1.1.1` Layout core → `S1.1.2` Layout zero-copy views → `S1.1.3` `StoragePool` + `Tensor` constructors → `S1.1.4` `Tensor` views + `contiguous()`/`reshape()` → `S1.1.5` `[Test]` Seam + Regression (`T1–T4`).

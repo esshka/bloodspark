@@ -1,0 +1,190 @@
+namespace bloodspark.layout
+
+// ---------------------------------------------------------------------------
+// S1.1.1: Core N-D Strided Layout (shape, strides, offset, flat_index)
+//
+// Blood-native design choices:
+//   - Stack-inline fixed capacity (MAX_RANK = 8): 0 heap allocs per Layout.
+//   - Intentionally NOT `@derive(Copy)`: Layout is 160 bytes, so Blood passes
+//     it by zero-copy read borrow (a single pointer) instead of copying 160 B.
+//   - Explicit typed `fails` errors instead of runtime exceptions.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RankOverflow {
+    pub got: u64
+    pub max: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct IndexOutOfBounds {
+    pub axis: u64
+    pub index: u64
+    pub dim: u64
+}
+
+@derive(Eq, Show)
+pub struct Layout {
+    pub rank: u64
+    pub offset: u64
+    pub numel: u64
+    pub shape: [u64; 8]
+    pub strides: [u64; 8]
+    pub contiguous: bool
+}
+
+pub fn compute_numel(rank: u64, shape: [u64; 8]) -> u64 {
+    let acc: u64 = 1
+    let i: u64 = 0
+    while i < rank {
+        acc = acc * shape[i]
+        i += 1
+    }
+    acc
+}
+
+// Row-major (C-order) contiguity check matching PyTorch:
+//   - numel <= 1 (0-D scalars, empty tensors, all-1 shapes) is always contiguous.
+//   - Axes with dim == 1 are skipped because their only valid index is 0.
+pub fn compute_contiguous(
+    rank: u64,
+    numel: u64,
+    shape: [u64; 8],
+    strides: [u64; 8],
+) -> bool {
+    if numel <= 1 {
+        return true
+    }
+    let expected: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        let dim = shape[idx]
+        if dim != 1 {
+            if strides[idx] != expected {
+                return false
+            }
+            expected = expected * dim
+        }
+        k -= 1
+    }
+    true
+}
+
+// Build a packed row-major Layout from a shape slice (e.g., [2, 3] -> strides [3, 1]).
+pub fn layout_contiguous(dims: [u64]) -> Layout fails { RankOverflow } {
+    if dims.len() > 8 {
+        fail RankOverflow { got: dims.len(), max: 8 }
+    }
+    let rank = dims.len()
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < rank {
+        shape[i] = dims[i]
+        i += 1
+    }
+    let numel = compute_numel(rank, shape)
+    let stride: u64 = 1
+    let k: u64 = rank
+    while k > 0 {
+        let idx = k - 1
+        strides[idx] = stride
+        if shape[idx] > 0 {
+            stride = stride * shape[idx]
+        }
+        k -= 1
+    }
+    Layout {
+        rank,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+// Map N-D coordinates to the 1D flat buffer index: offset + sum(coords[i] * strides[i]).
+pub fn layout_flat_index(
+    l: Layout,
+    coords: [u64],
+) -> u64 fails { RankOverflow, IndexOutOfBounds } {
+    if coords.len() != l.rank {
+        fail RankOverflow { got: coords.len(), max: l.rank }
+    }
+    let acc = l.offset
+    let i: u64 = 0
+    while i < l.rank {
+        if coords[i] >= l.shape[i] {
+            fail IndexOutOfBounds { axis: i, index: coords[i], dim: l.shape[i] }
+        }
+        acc += coords[i] * l.strides[i]
+        i += 1
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds } {
+    let l = layout_contiguous([2, 3, 4])?
+    layout_flat_index(l, [1, 2, 3])?
+}
+
+test "S1.1.1: contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty shapes" {
+    let ram: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+
+    // 2D [2, 3] -> strides [3, 1]
+    let l2 = layout_contiguous([2, 3])?
+    let idx_12 = layout_flat_index(l2, [1, 2])?
+    assert l2.rank == 2 && l2.numel == 6 && l2.contiguous == true
+    assert l2.strides[0] == 3 && l2.strides[1] == 1
+    assert idx_12 == 5 && ram[idx_12] == 60.0
+
+    // 3D [2, 3, 4] -> strides [12, 4, 1]
+    let l3 = layout_contiguous([2, 3, 4])?
+    let idx_123 = layout_flat_index(l3, [1, 2, 3])?
+    assert l3.numel == 24 && l3.strides[0] == 12 && l3.strides[1] == 4 && l3.strides[2] == 1
+    assert idx_123 == 23
+
+    // 0-D scalar [] -> numel=1, flat_index([]) == 0
+    let scalar = layout_contiguous([])?
+    let idx_s = layout_flat_index(scalar, [])?
+    assert scalar.rank == 0 && scalar.numel == 1 && scalar.contiguous == true && idx_s == 0
+
+    // Empty [0, 3] -> numel=0, contiguous=true
+    let empty = layout_contiguous([0, 3])?
+    assert empty.rank == 2 && empty.numel == 0 && empty.contiguous == true
+
+    // Zero-alloc proof
+    let allocs_before = std.perf.heap_allocs()
+    let b_idx = zero_alloc_lookup_check()?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert b_idx == 23 && allocs_delta == 0
+
+    let _ = dbg("2D [2,3] strides=[${l2.strides[0]},${l2.strides[1]}] [1,2]->idx=$idx_12 val=${ram[idx_12]}")
+    let _ = dbg("3D [2,3,4] strides=[${l3.strides[0]},${l3.strides[1]},${l3.strides[2]}] [1,2,3]->idx=$idx_123")
+    let _ = dbg("scalar numel=${scalar.numel} idx=$idx_s | empty numel=${empty.numel} contig=${empty.contiguous} | heap_allocs=$allocs_delta")
+}
+
+test "S1.1.1: typed fails catch RankOverflow and IndexOutOfBounds" {
+    let over: u64 = try {
+        let _ = layout_contiguous([1, 1, 1, 1, 1, 1, 1, 1, 1])?
+        0
+    } catch {
+        RankOverflow { got, .. } => got
+    }
+    assert over == 9
+
+    let l2 = layout_contiguous([2, 3])?
+    let oob_axis: u64 = try {
+        let _ = layout_flat_index(l2, [2, 0])?
+        99
+    } catch {
+        IndexOutOfBounds { axis, .. } => axis
+        RankOverflow { .. } => 98
+    }
+    assert oob_axis == 0
+
+    let _ = dbg("typed_fails: rank_overflow_got=$over oob_axis=$oob_axis")
+}
