@@ -680,6 +680,8 @@ pub fn tape_backward_into(
     bloodspark.layout.RankOverflow,
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
 } {
     if loss.tensor.layout.numel != 1 {
         fail NonScalarBackward { numel: loss.tensor.layout.numel }
@@ -838,24 +840,114 @@ pub fn tape_backward_into(
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },
-                // S2.1.2 & S2.1.3 ops wired in next slices
-                .Mean => {},
-                .Max => {},
-                .SumAxis => {},
-                .MeanAxis => {},
-                .MaxAxis => {},
-                .Relu => {},
-                .Sigmoid => {},
-                .Tanh => {},
-                .Silu => {},
-                .Softmax => {},
-                .LogSoftmax => {},
-                .MatMul => {},
-                .Transpose => {},
-                .Reshape => {},
-                .BroadcastTo => {},
-                .Unsqueeze => {},
-                .Squeeze => {},
+                // S2.1.2: Reductions, activations & softmax
+                .Mean => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_mean(mut pool, tape.nodes[idx].saved0, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Max => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_max(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].out, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .SumAxis => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_sum_axis(mut pool, tape.nodes[idx].saved0, dout, tape.nodes[idx].axis0, tape.nodes[idx].keepdim)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .MeanAxis => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_mean_axis(mut pool, tape.nodes[idx].saved0, dout, tape.nodes[idx].axis0, tape.nodes[idx].keepdim)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .MaxAxis => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_max_axis(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].out, dout, tape.nodes[idx].axis0, tape.nodes[idx].keepdim)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Relu => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_relu(mut pool, tape.nodes[idx].saved0, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Sigmoid => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_sigmoid(mut pool, tape.nodes[idx].out, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Tanh => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_tanh(mut pool, tape.nodes[idx].out, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Silu => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_silu(mut pool, tape.nodes[idx].saved0, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Softmax => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_softmax(mut pool, tape.nodes[idx].out, dout, tape.nodes[idx].axis0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .LogSoftmax => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_log_softmax(mut pool, tape.nodes[idx].out, dout, tape.nodes[idx].axis0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                // S2.1.3: MatMul & views
+                .MatMul => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_matmul_a(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.autograd.matmul_view.vjp_matmul_b(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .Transpose => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_transpose(dout, tape.nodes[idx].axis0, tape.nodes[idx].axis1)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Reshape => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_reshape(mut pool, dout, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .BroadcastTo => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_broadcast_to(mut pool, dout, tape.nodes[idx].saved0.layout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Unsqueeze => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_unsqueeze(dout, tape.nodes[idx].axis0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Squeeze => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.matmul_view.vjp_squeeze(dout, tape.nodes[idx].axis0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
             }
         }
 
@@ -878,6 +970,8 @@ pub fn tape_backward(
     bloodspark.layout.RankOverflow,
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
 } {
     let store = grad_store_with_capacity(tape.used)
     tape_backward_into(mut pool, tape, loss, mut store)?
@@ -917,6 +1011,8 @@ priv fn warmed_elemwise_bwd_step(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
 } {
     tape_reset(mut tape)
     let a = tape_param(mut tape, a_t)
@@ -1085,6 +1181,8 @@ test "S2.1.1 (T1): Zero-alloc warmed forward+backward+reset loop (@budget max_he
         bloodspark.layout.RankOverflow { .. } => false
         bloodspark.layout.AxisOutOfBounds { .. } => false
         bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.layout.CannotSqueezeNonUnitDim { .. } => false
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
     }
     assert caught_non_scalar == true
     let _ = dbg("S2.1.1 T1: 20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")

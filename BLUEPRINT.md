@@ -68,6 +68,7 @@ flowchart LR
   G2_1 --> S2_1_1["S2.1.1: Arena Wengert Tape, Var, GradStore, sum_to_shape & Elemwise/Unary VJPs"]
   G2_1 --> S2_1_2["S2.1.2: Reduction (sum/mean/max) & Activation/Softmax VJPs"]
   G2_1 --> S2_1_3["S2.1.3: MatMul (2D/N-D) & View VJPs + [Bench] 4-way Autograd"]
+  S2_1_3 -.-> U2_1_3["Upgrade: Zero-copy transposed GEMM in vjp_matmul + BLIS packing (beat NP 53us / PT MKL 178us)"]
   G2_1 --> S2_1_4["S2.1.4: [Test] Seam + Regression (T1-T4 0-alloc MLP autograd & parity)"]
   A2 --> G2_2["G2.2: [Test] pkg/verify Differential Grad-Checker (f64 finite-diff, T3)"]
   A2 --> G2_3["G2.3: Minimal nn, Losses & Optimizers (Linear, MSE/CE, SGD/AdamW, needs Rng) + [Bench]"]
@@ -97,8 +98,8 @@ flowchart LR
 
   %% ===== Status Classes =====
   class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,G2_0 locked;
-  class A2,G2_1,S2_1_1 active;
-  class S2_1_2,S2_1_3,S2_1_4,G2_2,G2_3,G2_4 pending;
+  class A2,G2_1,S2_1_1,S2_1_2,S2_1_3 active;
+  class S2_1_4,G2_2,G2_3,G2_4 pending;
   class A3,G3_1,G3_2,G3_3 pending;
-  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4 parked;
+  class U1_1_4,U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_3,M_MIRAGE,A4,G4_1,G4_2,G4_3,G4_4,G4_5,UPR,UPR1,UPR2,UPR3,UPR4 parked;
 ```
