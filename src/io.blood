@@ -1,0 +1,1140 @@
+namespace bloodspark.io
+
+// ---------------------------------------------------------------------------
+// S2.4.1: Binary Checkpoint I/O (BSPK v1 + SHA-256 + needs { std.sys.Fs })
+//
+// Blood-native design choices:
+//   - Effect separation: `encode_checkpoint` / `decode_checkpoint` are pure
+//     (zero I/O effects), while `save_checkpoint` / `load_checkpoint` declare
+//     explicit `needs { std.sys.Fs }` and write atomically via `Fs.write_atomic`.
+//   - Zero-mutation encode: `encode_checkpoint` takes an immutable `StoragePool`
+//     and streams both contiguous and strided non-contiguous views directly into
+//     `std.bytes.Bytes` without allocating temporary tensors on the pool.
+//   - Strong Arena rollback on decode failure: `decode_checkpoint` verifies the
+//     32-byte SHA-256 trailer BEFORE touching `StoragePool`, and rolls back to
+//     `pool_mark` if any structural error occurs mid-parse (zero slab leaks).
+//   - Self-describing little-endian wire format (`BSPK` v1):
+//       [0..4]     Magic: "BSPK" (0x42, 0x53, 0x50, 0x4B)
+//       [4..8]     Version: u32_le (= 1)
+//       [8..12]    Meta count: u32_le (M)
+//       [12..16]   Tensor count: u32_le (T)
+//       [16..]     M meta entries:   [key_len: u32_le][key_utf8][value: u64_le]
+//                  T tensor entries: [name_len: u32_le][name_utf8][dtype: u8]
+//                                    [rank: u8][shape: u64_le * rank]
+//                                    [data: IEEE-754 le u32/u64 * numel]
+//       [N-32..N]  SHA-256 digest of bytes [0..N-32]
+// ---------------------------------------------------------------------------
+
+pub const BSPK_VERSION: u32 = 1
+pub const BSPK_HEADER_BYTES: u64 = 16
+pub const BSPK_CHECKSUM_BYTES: u64 = 32
+pub const BSPK_MIN_BYTES: u64 = 48
+
+@derive(Copy, Eq, Show)
+pub struct InvalidMagic {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct UnsupportedVersion {
+    pub got: u32
+    pub supported: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TruncatedCheckpoint {
+    pub expected_min: u64
+    pub got: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChecksumMismatch {}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidDtypeTag {
+    pub tag: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidNameUtf8 {}
+
+@derive(Eq, Show)
+pub struct DuplicateTensorName {
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct DuplicateMetaKey {
+    pub key: str
+}
+
+@derive(Eq, Show)
+pub struct MissingTensor {
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct MissingMeta {
+    pub key: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrailingBytes {
+    pub remaining: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PayloadOverflow {}
+
+@derive(Eq, Show)
+pub struct InvalidLinearCheckpoint {
+    pub prefix: str
+}
+
+@derive(Eq, Show)
+pub struct InvalidOptimizerCheckpoint {
+    pub prefix: str
+}
+
+pub struct NamedTensor {
+    pub name: str
+    pub tensor: bloodspark.tensor.Tensor
+}
+
+pub struct NamedMetaU64 {
+    pub key: str
+    pub value: u64
+}
+
+pub struct Checkpoint {
+    pub tensors: Vec<NamedTensor>
+    pub meta_u64: Vec<NamedMetaU64>
+}
+
+priv fn clone_tensor_handle(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    let l = t.layout
+    let layout = bloodspark.layout.Layout {
+        rank: l.rank,
+        shape: l.shape,
+        strides: l.strides,
+        offset: l.offset,
+        numel: l.numel,
+        contiguous: l.contiguous,
+    }
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout,
+    }
+}
+
+pub fn checkpoint_new() -> Checkpoint {
+    Checkpoint {
+        tensors: Vec.new<NamedTensor>(),
+        meta_u64: Vec.new<NamedMetaU64>(),
+    }
+}
+
+pub fn checkpoint_add_tensor(
+    mut ckpt: Checkpoint,
+    name: str,
+    tensor: bloodspark.tensor.Tensor,
+) {
+    ckpt.tensors.push(NamedTensor { name: name.clone(), tensor: clone_tensor_handle(tensor) })
+}
+
+pub fn checkpoint_add_meta_u64(
+    mut ckpt: Checkpoint,
+    key: str,
+    value: u64,
+) {
+    ckpt.meta_u64.push(NamedMetaU64 { key: key.clone(), value })
+}
+
+pub fn checkpoint_add_linear(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    layer: bloodspark.nn.Linear,
+) {
+    ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: clone_tensor_handle(layer.weight) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: clone_tensor_handle(layer.bias) })
+}
+
+pub fn checkpoint_add_adamw_state(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    state: bloodspark.optim.AdamWParamState,
+) {
+    ckpt.tensors.push(NamedTensor { name: "$prefix.m", tensor: clone_tensor_handle(state.m) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.v", tensor: clone_tensor_handle(state.v) })
+    ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.step", value: state.step })
+}
+
+pub fn checkpoint_add_sgd_state(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    state: bloodspark.optim.SgdParamState,
+) {
+    ckpt.tensors.push(NamedTensor { name: "$prefix.velocity", tensor: clone_tensor_handle(state.velocity) })
+    let stepped: u64 = if state.has_stepped { 1 } else { 0 }
+    ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.has_stepped", value: stepped })
+}
+
+pub fn checkpoint_get_tensor(
+    ckpt: Checkpoint,
+    name: str,
+) -> bloodspark.tensor.Tensor fails { MissingTensor } {
+    let i: u64 = 0
+    while i < ckpt.tensors.len() {
+        if ckpt.tensors[i].name == name {
+            return clone_tensor_handle(ckpt.tensors[i].tensor)
+        }
+        i += 1
+    }
+    fail MissingTensor { name: name.clone() }
+}
+
+pub fn checkpoint_get_meta_u64(
+    ckpt: Checkpoint,
+    key: str,
+) -> u64 fails { MissingMeta } {
+    let i: u64 = 0
+    while i < ckpt.meta_u64.len() {
+        if ckpt.meta_u64[i].key == key {
+            return ckpt.meta_u64[i].value
+        }
+        i += 1
+    }
+    fail MissingMeta { key: key.clone() }
+}
+
+pub fn checkpoint_get_linear(
+    ckpt: Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.Linear fails { MissingTensor, InvalidLinearCheckpoint } {
+    let weight = checkpoint_get_tensor(ckpt, "$prefix.weight")?
+    let bias = checkpoint_get_tensor(ckpt, "$prefix.bias")?
+    if weight.layout.rank != 2 || bias.layout.rank != 1 || weight.dtype != bias.dtype {
+        fail InvalidLinearCheckpoint { prefix: prefix.clone() }
+    }
+    let in_features = weight.layout.shape[0]
+    let out_features = weight.layout.shape[1]
+    if in_features == 0 || out_features == 0 || bias.layout.shape[0] != out_features {
+        fail InvalidLinearCheckpoint { prefix: prefix.clone() }
+    }
+    bloodspark.nn.Linear { weight, bias, in_features, out_features }
+}
+
+pub fn checkpoint_get_adamw_state(
+    ckpt: Checkpoint,
+    prefix: str,
+) -> bloodspark.optim.AdamWParamState fails { MissingTensor, MissingMeta, InvalidOptimizerCheckpoint } {
+    let m = checkpoint_get_tensor(ckpt, "$prefix.m")?
+    let v = checkpoint_get_tensor(ckpt, "$prefix.v")?
+    let step = checkpoint_get_meta_u64(ckpt, "$prefix.step")?
+    if m.dtype != v.dtype || m.layout.rank != 1 || v.layout.rank != 1 || m.layout.numel != v.layout.numel {
+        fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+    bloodspark.optim.AdamWParamState { m, v, step }
+}
+
+pub fn checkpoint_get_sgd_state(
+    ckpt: Checkpoint,
+    prefix: str,
+) -> bloodspark.optim.SgdParamState fails { MissingTensor, MissingMeta, InvalidOptimizerCheckpoint } {
+    let velocity = checkpoint_get_tensor(ckpt, "$prefix.velocity")?
+    let stepped = checkpoint_get_meta_u64(ckpt, "$prefix.has_stepped")?
+    if velocity.layout.rank != 1 || stepped > 1 {
+        fail InvalidOptimizerCheckpoint { prefix: prefix.clone() }
+    }
+    bloodspark.optim.SgdParamState {
+        velocity,
+        has_stepped: stepped == 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { PayloadOverflow } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail PayloadOverflow {}
+    }
+    a * b
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { PayloadOverflow } {
+    if a > std.u64.MAX - b {
+        fail PayloadOverflow {}
+    }
+    a + b
+}
+
+priv fn check_unique_meta(meta: [NamedMetaU64]) fails { DuplicateMetaKey } {
+    let i: u64 = 0
+    while i < meta.len() {
+        let j: u64 = i + 1
+        while j < meta.len() {
+            if meta[i].key == meta[j].key {
+                fail DuplicateMetaKey { key: meta[j].key.clone() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn check_unique_tensors(tensors: [NamedTensor]) fails { DuplicateTensorName } {
+    let i: u64 = 0
+    while i < tensors.len() {
+        let j: u64 = i + 1
+        while j < tensors.len() {
+            if tensors[i].name == tensors[j].name {
+                fail DuplicateTensorName { name: tensors[j].name.clone() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn write_tensor_f32(
+    pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+    mut buf: std.bytes.Bytes,
+) fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    let span = bloodspark.storage.pool_resolve_f32(pool, t.id)?
+    let numel = t.layout.numel
+    if numel == 0 {
+        return
+    }
+    if t.layout.contiguous {
+        let base = span.base + t.layout.offset
+        let i: u64 = 0
+        while i < numel {
+            buf.push_u32_le(std.f32.to_bits(pool.f32_slab[base + i]))
+            i += 1
+        }
+        return
+    }
+    let rank = t.layout.rank
+    let coords: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let written: u64 = 0
+    while written < numel {
+        let rel = t.layout.offset
+        let d: u64 = 0
+        while d < rank {
+            rel += coords[d] * t.layout.strides[d]
+            d += 1
+        }
+        buf.push_u32_le(std.f32.to_bits(pool.f32_slab[span.base + rel]))
+        written += 1
+        if written < numel {
+            let ax = rank
+            while ax > 0 {
+                ax -= 1
+                coords[ax] += 1
+                if coords[ax] < t.layout.shape[ax] {
+                    break
+                }
+                coords[ax] = 0
+            }
+        }
+    }
+}
+
+priv fn write_tensor_f64(
+    pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+    mut buf: std.bytes.Bytes,
+) fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    let span = bloodspark.storage.pool_resolve_f64(pool, t.id)?
+    let numel = t.layout.numel
+    if numel == 0 {
+        return
+    }
+    if t.layout.contiguous {
+        let base = span.base + t.layout.offset
+        let i: u64 = 0
+        while i < numel {
+            buf.push_u64_le(std.f64.to_bits(pool.f64_slab[base + i]))
+            i += 1
+        }
+        return
+    }
+    let rank = t.layout.rank
+    let coords: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let written: u64 = 0
+    while written < numel {
+        let rel = t.layout.offset
+        let d: u64 = 0
+        while d < rank {
+            rel += coords[d] * t.layout.strides[d]
+            d += 1
+        }
+        buf.push_u64_le(std.f64.to_bits(pool.f64_slab[span.base + rel]))
+        written += 1
+        if written < numel {
+            let ax = rank
+            while ax > 0 {
+                ax -= 1
+                coords[ax] += 1
+                if coords[ax] < t.layout.shape[ax] {
+                    break
+                }
+                coords[ax] = 0
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Encode / Decode (zero I/O effects)
+// ---------------------------------------------------------------------------
+
+pub fn encode_checkpoint(
+    pool: bloodspark.storage.StoragePool,
+    ckpt: Checkpoint,
+) -> Vec<u8> fails {
+    DuplicateMetaKey,
+    DuplicateTensorName,
+    PayloadOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    check_unique_meta(ckpt.meta_u64)?
+    check_unique_tensors(ckpt.tensors)?
+
+    if ckpt.meta_u64.len() > 0xffff_ffff || ckpt.tensors.len() > 0xffff_ffff {
+        fail PayloadOverflow {}
+    }
+
+    // Pre-size exact byte capacity to avoid Vec reallocations during encode.
+    let total_bytes: u64 = BSPK_HEADER_BYTES + BSPK_CHECKSUM_BYTES
+    let mi: u64 = 0
+    while mi < ckpt.meta_u64.len() {
+        let klen = ckpt.meta_u64[mi].key.len()
+        if klen > 0xffff_ffff {
+            fail PayloadOverflow {}
+        }
+        total_bytes = checked_add_u64(total_bytes, checked_add_u64(12, klen)?)?
+        mi += 1
+    }
+    let ti: u64 = 0
+    while ti < ckpt.tensors.len() {
+        let entry = ckpt.tensors[ti]
+        let nlen = entry.name.len()
+        if nlen > 0xffff_ffff {
+            fail PayloadOverflow {}
+        }
+        let elem_bytes: u64 = match entry.tensor.dtype {
+            .F32 => 4,
+            .F64 => 8,
+        }
+        let data_bytes = checked_mul_u64(entry.tensor.layout.numel, elem_bytes)?
+        let shape_bytes = checked_mul_u64(entry.tensor.layout.rank, 8)?
+        let header_and_name = checked_add_u64(6, nlen)?
+        let entry_bytes = checked_add_u64(checked_add_u64(header_and_name, shape_bytes)?, data_bytes)?
+        total_bytes = checked_add_u64(total_bytes, entry_bytes)?
+        ti += 1
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    // Header: "BSPK" + version(1) + meta_count + tensor_count
+    buf.push_byte(0x42)
+    buf.push_byte(0x53)
+    buf.push_byte(0x50)
+    buf.push_byte(0x4B)
+    buf.push_u32_le(BSPK_VERSION)
+    buf.push_u32_le(ckpt.meta_u64.len().to_u32())
+    buf.push_u32_le(ckpt.tensors.len().to_u32())
+
+    // Metadata entries
+    let m: u64 = 0
+    while m < ckpt.meta_u64.len() {
+        let item = ckpt.meta_u64[m]
+        buf.push_u32_le(item.key.len().to_u32())
+        buf.push_str(item.key)
+        buf.push_u64_le(item.value)
+        m += 1
+    }
+
+    // Tensor entries
+    let t: u64 = 0
+    while t < ckpt.tensors.len() {
+        let item = ckpt.tensors[t]
+        buf.push_u32_le(item.name.len().to_u32())
+        buf.push_str(item.name)
+        let dtype_tag: u8 = match item.tensor.dtype {
+            .F32 => 0,
+            .F64 => 1,
+        }
+        buf.push_byte(dtype_tag)
+        buf.push_byte(item.tensor.layout.rank.to_u8())
+        let d: u64 = 0
+        while d < item.tensor.layout.rank {
+            buf.push_u64_le(item.tensor.layout.shape[d])
+            d += 1
+        }
+        match item.tensor.dtype {
+            .F32 => write_tensor_f32(pool, item.tensor, mut buf)?,
+            .F64 => write_tensor_f64(pool, item.tensor, mut buf)?,
+        }
+        t += 1
+    }
+
+    // Append 32-byte SHA-256 digest over payload [0..len]
+    let digest = std.crypto.sha256(buf.view_of())
+    buf.push_bytes(digest)
+    buf.into_vec()
+}
+
+priv fn decode_payload(
+    mut pool: bloodspark.storage.StoragePool,
+    payload: [u8],
+) -> Checkpoint fails {
+    InvalidMagic,
+    UnsupportedVersion,
+    TruncatedCheckpoint,
+    InvalidDtypeTag,
+    InvalidNameUtf8,
+    DuplicateMetaKey,
+    DuplicateTensorName,
+    TrailingBytes,
+    PayloadOverflow,
+    bloodspark.layout.RankOverflow,
+} {
+    let r = std.bytes.Reader.new(payload)
+
+    let .Some(b0) = r.u8() else { fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() } }
+    let .Some(b1) = r.u8() else { fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() } }
+    let .Some(b2) = r.u8() else { fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() } }
+    let .Some(b3) = r.u8() else { fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() } }
+    if b0 != 0x42 || b1 != 0x53 || b2 != 0x50 || b3 != 0x4B {
+        fail InvalidMagic { b0, b1, b2, b3 }
+    }
+
+    let .Some(version) = r.u32_le() else {
+        fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() }
+    }
+    if version != BSPK_VERSION {
+        fail UnsupportedVersion { got: version, supported: BSPK_VERSION }
+    }
+
+    let .Some(meta_count_u32) = r.u32_le() else {
+        fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() }
+    }
+    let .Some(tensor_count_u32) = r.u32_le() else {
+        fail TruncatedCheckpoint { expected_min: BSPK_HEADER_BYTES, got: payload.len() }
+    }
+    let meta_count = meta_count_u32.to_u64()
+    let tensor_count = tensor_count_u32.to_u64()
+
+    // Anti-OOM DoS guard: each meta entry needs >= 12 B (key_len:4 + val:8)
+    // and each tensor entry needs >= 6 B (name_len:4 + dtype:1 + rank:1).
+    let min_meta_bytes = checked_mul_u64(meta_count, 12)?
+    let min_tensor_bytes = checked_mul_u64(tensor_count, 6)?
+    let min_entries_bytes = checked_add_u64(min_meta_bytes, min_tensor_bytes)?
+    if r.remaining() < min_entries_bytes {
+        fail TruncatedCheckpoint { expected_min: checked_add_u64(r.pos(), min_entries_bytes)?, got: payload.len() }
+    }
+
+    let ckpt = Checkpoint {
+        tensors: Vec.with_capacity<NamedTensor>(tensor_count),
+        meta_u64: Vec.with_capacity<NamedMetaU64>(meta_count),
+    }
+
+    // Parse metadata entries
+    let m: u64 = 0
+    while m < meta_count {
+        let .Some(klen_u32) = r.u32_le() else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + 4, got: payload.len() }
+        }
+        let klen = klen_u32.to_u64()
+        let .Some(key_bytes) = r.take(klen) else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + klen, got: payload.len() }
+        }
+        let key = try {
+            std.text.from_utf8_slice(key_bytes)?
+        } catch {
+            std.Malformed { .. } => fail InvalidNameUtf8 {}
+        }
+        let .Some(val) = r.u64_le() else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + 8, got: payload.len() }
+        }
+        // Reject duplicate keys early
+        let prev_m: u64 = 0
+        while prev_m < ckpt.meta_u64.len() {
+            if ckpt.meta_u64[prev_m].key == key {
+                fail DuplicateMetaKey { key }
+            }
+            prev_m += 1
+        }
+        ckpt.meta_u64.push(NamedMetaU64 { key, value: val })
+        m += 1
+    }
+
+    // Parse tensor entries
+    let t: u64 = 0
+    while t < tensor_count {
+        let .Some(nlen_u32) = r.u32_le() else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + 4, got: payload.len() }
+        }
+        let nlen = nlen_u32.to_u64()
+        let .Some(name_bytes) = r.take(nlen) else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + nlen, got: payload.len() }
+        }
+        let name = try {
+            std.text.from_utf8_slice(name_bytes)?
+        } catch {
+            std.Malformed { .. } => fail InvalidNameUtf8 {}
+        }
+        let prev_t: u64 = 0
+        while prev_t < ckpt.tensors.len() {
+            if ckpt.tensors[prev_t].name == name {
+                fail DuplicateTensorName { name }
+            }
+            prev_t += 1
+        }
+
+        let .Some(dtype_tag) = r.u8() else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + 1, got: payload.len() }
+        }
+        let dtype: bloodspark.storage.DType = if dtype_tag == 0 {
+            .F32
+        } else if dtype_tag == 1 {
+            .F64
+        } else {
+            fail InvalidDtypeTag { tag: dtype_tag }
+        }
+
+        let .Some(rank_u8) = r.u8() else {
+            fail TruncatedCheckpoint { expected_min: r.pos() + 1, got: payload.len() }
+        }
+        let rank = rank_u8.to_u64()
+        if rank > 8 {
+            fail bloodspark.layout.RankOverflow { got: rank, max: 8 }
+        }
+
+        let dims = Vec.with_capacity<u64>(rank)
+        let numel: u64 = 1
+        let d: u64 = 0
+        while d < rank {
+            let .Some(dim) = r.u64_le() else {
+                fail TruncatedCheckpoint { expected_min: r.pos() + 8, got: payload.len() }
+            }
+            dims.push(dim)
+            numel = checked_mul_u64(numel, dim)?
+            d += 1
+        }
+
+        let elem_bytes: u64 = match dtype {
+            .F32 => 4,
+            .F64 => 8,
+        }
+        let need_bytes = checked_mul_u64(numel, elem_bytes)?
+        if r.remaining() < need_bytes {
+            fail TruncatedCheckpoint { expected_min: r.pos() + need_bytes, got: payload.len() }
+        }
+
+        let layout = bloodspark.layout.layout_contiguous(dims)?
+        let tensor = match dtype {
+            .F32 => {
+                let span = bloodspark.storage.pool_alloc_f32(mut pool, numel)
+                let i: u64 = 0
+                while i < numel {
+                    let .Some(bits) = r.u32_le() else {
+                        fail TruncatedCheckpoint { expected_min: r.pos() + 4, got: payload.len() }
+                    }
+                    pool.f32_slab[span.base + i] = std.f32.from_bits(bits)
+                    i += 1
+                }
+                bloodspark.tensor.Tensor { id: span.id, dtype: .F32, layout }
+            }
+            .F64 => {
+                let span = bloodspark.storage.pool_alloc_f64(mut pool, numel)
+                let i: u64 = 0
+                while i < numel {
+                    let .Some(bits) = r.u64_le() else {
+                        fail TruncatedCheckpoint { expected_min: r.pos() + 8, got: payload.len() }
+                    }
+                    pool.f64_slab[span.base + i] = std.f64.from_bits(bits)
+                    i += 1
+                }
+                bloodspark.tensor.Tensor { id: span.id, dtype: .F64, layout }
+            }
+        }
+        ckpt.tensors.push(NamedTensor { name, tensor })
+        t += 1
+    }
+
+    if r.remaining() != 0 {
+        fail TrailingBytes { remaining: r.remaining() }
+    }
+    ckpt
+}
+
+pub fn decode_checkpoint(
+    mut pool: bloodspark.storage.StoragePool,
+    raw: [u8],
+) -> Checkpoint fails {
+    InvalidMagic,
+    UnsupportedVersion,
+    TruncatedCheckpoint,
+    ChecksumMismatch,
+    InvalidDtypeTag,
+    InvalidNameUtf8,
+    DuplicateMetaKey,
+    DuplicateTensorName,
+    TrailingBytes,
+    PayloadOverflow,
+    bloodspark.layout.RankOverflow,
+} {
+    if raw.len() < BSPK_MIN_BYTES {
+        fail TruncatedCheckpoint { expected_min: BSPK_MIN_BYTES, got: raw.len() }
+    }
+    let payload_len = raw.len() - BSPK_CHECKSUM_BYTES
+    let payload = raw[0..payload_len]
+    let expected = std.crypto.sha256(payload)
+    let k: u64 = 0
+    while k < BSPK_CHECKSUM_BYTES {
+        if raw[payload_len + k] != expected[k] {
+            fail ChecksumMismatch {}
+        }
+        k += 1
+    }
+
+    // Strong Arena rollback: if structural parsing fails mid-checkpoint,
+    // reset StoragePool back to `mark` so zero partial tensors leak.
+    let mark = bloodspark.storage.pool_mark(pool)
+    try {
+        decode_payload(mut pool, payload)?
+    } catch {
+        InvalidMagic { b0, b1, b2, b3 } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail InvalidMagic { b0, b1, b2, b3 }
+        }
+        UnsupportedVersion { got, supported } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail UnsupportedVersion { got, supported }
+        }
+        TruncatedCheckpoint { expected_min, got } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail TruncatedCheckpoint { expected_min, got }
+        }
+        InvalidDtypeTag { tag } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail InvalidDtypeTag { tag }
+        }
+        InvalidNameUtf8 {} => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail InvalidNameUtf8 {}
+        }
+        DuplicateMetaKey { key } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail DuplicateMetaKey { key }
+        }
+        DuplicateTensorName { name } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail DuplicateTensorName { name }
+        }
+        TrailingBytes { remaining } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail TrailingBytes { remaining }
+        }
+        PayloadOverflow {} => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail PayloadOverflow {}
+        }
+        bloodspark.layout.RankOverflow { got, max } => {
+            bloodspark.storage.pool_reset(mut pool, mark)
+            fail bloodspark.layout.RankOverflow { got, max }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem Layer (explicit `needs { std.sys.Fs }`, crash-safe atomic write)
+// ---------------------------------------------------------------------------
+
+pub fn save_checkpoint(
+    pool: bloodspark.storage.StoragePool,
+    path: str,
+    ckpt: Checkpoint,
+) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    DuplicateMetaKey,
+    DuplicateTensorName,
+    PayloadOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let bytes = encode_checkpoint(pool, ckpt)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn load_checkpoint(
+    mut pool: bloodspark.storage.StoragePool,
+    path: str,
+) -> Checkpoint needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    InvalidMagic,
+    UnsupportedVersion,
+    TruncatedCheckpoint,
+    ChecksumMismatch,
+    InvalidDtypeTag,
+    InvalidNameUtf8,
+    DuplicateMetaKey,
+    DuplicateTensorName,
+    TrailingBytes,
+    PayloadOverflow,
+    bloodspark.layout.RankOverflow,
+} {
+    let raw = std.sys.Fs.read(path)?
+    decode_checkpoint(mut pool, raw)?
+}
+
+// ---------------------------------------------------------------------------
+// S2.4.1 Tests (T1-T3)
+// ---------------------------------------------------------------------------
+
+test "S2.4.1 (T1): MemFs & real TempDir atomic save/load round-trip" {
+    let pool1 = bloodspark.storage.pool_new()
+    let w = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [2, 3], [1.25, -2.5, 0.0, 3.75, -0.125, 42.0])?
+    let b = bloodspark.tensor.tensor_from_slice_f64(mut pool1, [2], [1.2345678901234567, -9.876543210987654])?
+
+    let ckpt = checkpoint_new()
+    checkpoint_add_tensor(mut ckpt, "w", w)
+    checkpoint_add_tensor(mut ckpt, "b", b)
+    checkpoint_add_meta_u64(mut ckpt, "step", 42)
+    checkpoint_add_meta_u64(mut ckpt, "epoch", 7)
+
+    // 1. In-memory filesystem effect (`provide { std.sys.MemFs }`)
+    provide { std.sys.MemFs } {
+        save_checkpoint(pool1, "/model.bspk", ckpt)?
+        let pool2 = bloodspark.storage.pool_new()
+        let loaded = load_checkpoint(mut pool2, "/model.bspk")?
+        let lw = checkpoint_get_tensor(loaded, "w")?
+        let lb = checkpoint_get_tensor(loaded, "b")?
+        assert checkpoint_get_meta_u64(loaded, "step")? == 42
+        assert checkpoint_get_meta_u64(loaded, "epoch")? == 7
+        assert lw.layout.rank == 2 && lw.layout.shape[0] == 2 && lw.layout.shape[1] == 3
+        assert lb.layout.rank == 1 && lb.layout.shape[0] == 2
+        let ws = bloodspark.storage.pool_resolve_f32(pool2, lw.id)?
+        let bs = bloodspark.storage.pool_resolve_f64(pool2, lb.id)?
+        assert std.f32.to_bits(pool2.f32_slab[ws.base + 0]) == std.f32.to_bits(1.25)
+        assert std.f32.to_bits(pool2.f32_slab[ws.base + 5]) == std.f32.to_bits(42.0)
+        assert std.f64.to_bits(pool2.f64_slab[bs.base + 0]) == std.f64.to_bits(1.2345678901234567)
+        assert std.f64.to_bits(pool2.f64_slab[bs.base + 1]) == std.f64.to_bits(-9.876543210987654)
+    }
+
+    // 2. Real host filesystem atomic write (`std.test.TempDir`)
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bloodspark_ckpt_")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("ckpt.bspk")?
+        save_checkpoint(pool1, path, ckpt)?
+        let pool3 = bloodspark.storage.pool_new()
+        let loaded = load_checkpoint(mut pool3, path)?
+        let lw = checkpoint_get_tensor(loaded, "w")?
+        let ws = bloodspark.storage.pool_resolve_f32(pool3, lw.id)?
+        assert std.f32.to_bits(pool3.f32_slab[ws.base + 3]) == std.f32.to_bits(3.75)
+    }
+}
+
+test "S2.4.1 (T2): Bit-exact IEEE-754 specials, 0-D scalar, empty tensor & non-contiguous views" {
+    let pool1 = bloodspark.storage.pool_new()
+    let neg_zero_f32: f32 = std.f32.from_bits(0x8000_0000)
+    let subnorm_f32: f32 = std.f32.from_bits(0x0000_0001)
+    let nan_f32: f32 = std.f32.from_bits(0x7fc0_1234)
+    let specials_f32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool1,
+        [5],
+        [neg_zero_f32, subnorm_f32, std.f32.INFINITY, std.f32.NEG_INFINITY, nan_f32],
+    )?
+
+    let neg_zero_f64: f64 = std.f64.from_bits(0x8000_0000_0000_0000)
+    let subnorm_f64: f64 = std.f64.from_bits(0x0000_0000_0000_0001)
+    let nan_f64: f64 = std.f64.from_bits(0x7ff8_1234_5678_9abc)
+    let specials_f64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool1,
+        [5],
+        [neg_zero_f64, subnorm_f64, std.f64.INFINITY, std.f64.NEG_INFINITY, nan_f64],
+    )?
+
+    let scalar = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [], [7.5])?
+    let empty = bloodspark.tensor.tensor_zeros_f32(mut pool1, [2, 0, 3])?
+
+    // Non-contiguous transposed + sliced view (encoded without mutating pool1!)
+    let mat = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let mat_t = bloodspark.tensor.tensor_transpose(mat, 0, 1)?
+    assert !mat_t.layout.contiguous
+
+    let mark_before = bloodspark.storage.pool_mark(pool1)
+    let ckpt = checkpoint_new()
+    checkpoint_add_tensor(mut ckpt, "spec32", specials_f32)
+    checkpoint_add_tensor(mut ckpt, "spec64", specials_f64)
+    checkpoint_add_tensor(mut ckpt, "scalar", scalar)
+    checkpoint_add_tensor(mut ckpt, "empty", empty)
+    checkpoint_add_tensor(mut ckpt, "mat_t", mat_t)
+
+    let encoded = encode_checkpoint(pool1, ckpt)?
+    let mark_after = bloodspark.storage.pool_mark(pool1)
+    // Zero pool mutation during encode!
+    assert mark_before.entries_used == mark_after.entries_used
+    assert mark_before.f32_used == mark_after.f32_used
+    assert mark_before.f64_used == mark_after.f64_used
+
+    let pool2 = bloodspark.storage.pool_new()
+    let dec = decode_checkpoint(mut pool2, encoded)?
+
+    let d32 = checkpoint_get_tensor(dec, "spec32")?
+    let s32 = bloodspark.storage.pool_resolve_f32(pool2, d32.id)?
+    assert std.f32.to_bits(pool2.f32_slab[s32.base + 0]) == 0x8000_0000
+    assert std.f32.to_bits(pool2.f32_slab[s32.base + 1]) == 0x0000_0001
+    assert std.f32.to_bits(pool2.f32_slab[s32.base + 2]) == std.f32.to_bits(std.f32.INFINITY)
+    assert std.f32.to_bits(pool2.f32_slab[s32.base + 3]) == std.f32.to_bits(std.f32.NEG_INFINITY)
+    assert std.f32.to_bits(pool2.f32_slab[s32.base + 4]) == 0x7fc0_1234
+
+    let d64 = checkpoint_get_tensor(dec, "spec64")?
+    let s64 = bloodspark.storage.pool_resolve_f64(pool2, d64.id)?
+    assert std.f64.to_bits(pool2.f64_slab[s64.base + 0]) == 0x8000_0000_0000_0000
+    assert std.f64.to_bits(pool2.f64_slab[s64.base + 1]) == 0x0000_0000_0000_0001
+    assert std.f64.to_bits(pool2.f64_slab[s64.base + 2]) == std.f64.to_bits(std.f64.INFINITY)
+    assert std.f64.to_bits(pool2.f64_slab[s64.base + 3]) == std.f64.to_bits(std.f64.NEG_INFINITY)
+    assert std.f64.to_bits(pool2.f64_slab[s64.base + 4]) == 0x7ff8_1234_5678_9abc
+
+    let dsc = checkpoint_get_tensor(dec, "scalar")?
+    assert dsc.layout.rank == 0 && dsc.layout.numel == 1
+    let ssc = bloodspark.storage.pool_resolve_f32(pool2, dsc.id)?
+    assert pool2.f32_slab[ssc.base] == 7.5
+
+    let demp = checkpoint_get_tensor(dec, "empty")?
+    assert demp.layout.rank == 3 && demp.layout.numel == 0 && demp.layout.shape[1] == 0
+
+    // Transposed [3, 2]: [[1, 4], [2, 5], [3, 6]] materialized cleanly on load
+    let dmt = checkpoint_get_tensor(dec, "mat_t")?
+    assert dmt.layout.contiguous && dmt.layout.rank == 2 && dmt.layout.shape[0] == 3 && dmt.layout.shape[1] == 2
+    let smt = bloodspark.storage.pool_resolve_f32(pool2, dmt.id)?
+    assert pool2.f32_slab[smt.base + 0] == 1.0
+    assert pool2.f32_slab[smt.base + 1] == 4.0
+    assert pool2.f32_slab[smt.base + 2] == 2.0
+    assert pool2.f32_slab[smt.base + 3] == 5.0
+    assert pool2.f32_slab[smt.base + 4] == 3.0
+    assert pool2.f32_slab[smt.base + 5] == 6.0
+}
+
+test "S2.4.1 (T3): Corruption detection (SHA-256, magic, version, truncation, trailing, dupes) + Arena rollback" {
+    let pool1 = bloodspark.storage.pool_new()
+    let t = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [4], [1.0, 2.0, 3.0, 4.0])?
+    let ckpt = checkpoint_new()
+    checkpoint_add_tensor(mut ckpt, "x", t)
+    checkpoint_add_meta_u64(mut ckpt, "k", 99)
+    let good = encode_checkpoint(pool1, ckpt)?
+
+    // 1. Single bit flip in payload -> ChecksumMismatch
+    let flipped = Vec.with_capacity<u8>(good.len())
+    let i: u64 = 0
+    while i < good.len() {
+        flipped.push(good[i])
+        i += 1
+    }
+    flipped[20] = flipped[20] ^ 0x01
+    let pool_bad = bloodspark.storage.pool_new()
+    let got_csum = try {
+        let _ = decode_checkpoint(mut pool_bad, flipped)?
+        false
+    } catch {
+        ChecksumMismatch {} => true
+        _ => ?
+    }
+    assert got_csum
+
+    // 2. Truncated below minimum header+checksum -> TruncatedCheckpoint
+    let got_trunc = try {
+        let _ = decode_checkpoint(mut pool_bad, good[0..10])?
+        false
+    } catch {
+        TruncatedCheckpoint { .. } => true
+        _ => ?
+    }
+    assert got_trunc
+
+    // 3. Re-signed bad magic -> InvalidMagic + 0 leaked pool entries
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_str("NOPE")
+    bad_magic.push_u32_le(1)
+    bad_magic.push_u32_le(0)
+    bad_magic.push_u32_le(0)
+    let d1 = std.crypto.sha256(bad_magic.view_of())
+    bad_magic.push_bytes(d1)
+    let got_magic = try {
+        let _ = decode_checkpoint(mut pool_bad, bad_magic.view_of())?
+        false
+    } catch {
+        InvalidMagic { .. } => true
+        _ => ?
+    }
+    assert got_magic
+
+    // 4. Re-signed unsupported version -> UnsupportedVersion
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_str("BSPK")
+    bad_ver.push_u32_le(99)
+    bad_ver.push_u32_le(0)
+    bad_ver.push_u32_le(0)
+    let d2 = std.crypto.sha256(bad_ver.view_of())
+    bad_ver.push_bytes(d2)
+    let got_ver = try {
+        let _ = decode_checkpoint(mut pool_bad, bad_ver.view_of())?
+        false
+    } catch {
+        UnsupportedVersion { got, .. } => got == 99
+        _ => ?
+    }
+    assert got_ver
+
+    // 5. Re-signed trailing garbage -> TrailingBytes AND strong Arena rollback!
+    let mark0 = bloodspark.storage.pool_mark(pool_bad)
+    let trail = std.bytes.Bytes.new()
+    trail.push_bytes(good[0..good.len() - BSPK_CHECKSUM_BYTES])
+    trail.push_byte(0xAA)
+    let d3 = std.crypto.sha256(trail.view_of())
+    trail.push_bytes(d3)
+    let got_trail = try {
+        let _ = decode_checkpoint(mut pool_bad, trail.view_of())?
+        false
+    } catch {
+        TrailingBytes { remaining } => remaining == 1
+        _ => ?
+    }
+    assert got_trail
+    let mark1 = bloodspark.storage.pool_mark(pool_bad)
+    assert mark0.entries_used == mark1.entries_used
+    assert mark0.f32_used == mark1.f32_used
+    assert mark0.f64_used == mark1.f64_used
+
+    // 6. Duplicate tensor name rejected on encode
+    let dup_ckpt = checkpoint_new()
+    checkpoint_add_tensor(mut dup_ckpt, "same", t)
+    checkpoint_add_tensor(mut dup_ckpt, "same", t)
+    let got_dup = try {
+        let _ = encode_checkpoint(pool1, dup_ckpt)?
+        false
+    } catch {
+        DuplicateTensorName { .. } => true
+        _ => ?
+    }
+    assert got_dup
+
+    // 7. Anti-OOM DoS guard: re-signed header claiming 0xFFFF_FFFF entries fails fast without allocating
+    let dos_buf = std.bytes.Bytes.new()
+    dos_buf.push_str("BSPK")
+    dos_buf.push_u32_le(1)
+    dos_buf.push_u32_le(0xffff_ffff)
+    dos_buf.push_u32_le(0xffff_ffff)
+    let d4 = std.crypto.sha256(dos_buf.view_of())
+    dos_buf.push_bytes(d4)
+    let got_dos = try {
+        let _ = decode_checkpoint(mut pool_bad, dos_buf.view_of())?
+        false
+    } catch {
+        TruncatedCheckpoint { .. } => true
+        _ => ?
+    }
+    assert got_dos
+}
+
+test "S2.4.1 (T3): pkg/verify 60-trial random shape & dtype bit-exact round-trip" {
+    verify.property(verify.TrialOptions { trials: 60, name: "s2_4_1_checkpoint_roundtrip" }) { mut t =>
+        let pool1 = bloodspark.storage.pool_new()
+        let d0 = t.uint_span(1, 5)
+        let d1 = t.uint_span(1, 5)
+        let numel = d0 * d1
+        let use_f64 = t.uint_span(0, 1) == 1
+        let do_transpose = t.uint_span(0, 1) == 1
+        let meta_v = t.uint_span(0, 100000)
+
+        let ckpt = checkpoint_new()
+        checkpoint_add_meta_u64(mut ckpt, "step", meta_v)
+
+        if use_f64 {
+            let data = Vec.with_capacity<f64>(numel)
+            let i: u64 = 0
+            while i < numel {
+                let v = (t.uint_span(0, 2000).to_f64() - 1000.0) * 0.125
+                data.push(v)
+                i += 1
+            }
+            let base = bloodspark.tensor.tensor_from_slice_f64(mut pool1, [d0, d1], data)?
+            let src = if do_transpose {
+                bloodspark.tensor.tensor_transpose(base, 0, 1)?
+            } else {
+                base
+            }
+            checkpoint_add_tensor(mut ckpt, "param", src)
+            let raw = encode_checkpoint(pool1, ckpt)?
+
+            let pool2 = bloodspark.storage.pool_new()
+            let dec = decode_checkpoint(mut pool2, raw)?
+            let got_meta = checkpoint_get_meta_u64(dec, "step")?
+            let loaded = checkpoint_get_tensor(dec, "param")?
+            let ref_c = bloodspark.tensor.tensor_contiguous(mut pool1, src)?
+            let rs = bloodspark.storage.pool_resolve_f64(pool1, ref_c.id)?
+            let ls = bloodspark.storage.pool_resolve_f64(pool2, loaded.id)?
+            let eq = got_meta == meta_v
+                && loaded.layout.rank == ref_c.layout.rank
+                && loaded.layout.numel == ref_c.layout.numel
+            let k: u64 = 0
+            while eq && k < numel {
+                if std.f64.to_bits(pool1.f64_slab[rs.base + k]) != std.f64.to_bits(pool2.f64_slab[ls.base + k]) {
+                    eq = false
+                }
+                k += 1
+            }
+            eq
+        } else {
+            let data = Vec.with_capacity<f32>(numel)
+            let i: u64 = 0
+            while i < numel {
+                let v = (t.uint_span(0, 2000).to_f32() - 1000.0) * 0.125
+                data.push(v)
+                i += 1
+            }
+            let base = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [d0, d1], data)?
+            let src = if do_transpose {
+                bloodspark.tensor.tensor_transpose(base, 0, 1)?
+            } else {
+                base
+            }
+            checkpoint_add_tensor(mut ckpt, "param", src)
+            let raw = encode_checkpoint(pool1, ckpt)?
+
+            let pool2 = bloodspark.storage.pool_new()
+            let dec = decode_checkpoint(mut pool2, raw)?
+            let got_meta = checkpoint_get_meta_u64(dec, "step")?
+            let loaded = checkpoint_get_tensor(dec, "param")?
+            let ref_c = bloodspark.tensor.tensor_contiguous(mut pool1, src)?
+            let rs = bloodspark.storage.pool_resolve_f32(pool1, ref_c.id)?
+            let ls = bloodspark.storage.pool_resolve_f32(pool2, loaded.id)?
+            let eq = got_meta == meta_v
+                && loaded.layout.rank == ref_c.layout.rank
+                && loaded.layout.numel == ref_c.layout.numel
+            let k: u64 = 0
+            while eq && k < numel {
+                if std.f32.to_bits(pool1.f32_slab[rs.base + k]) != std.f32.to_bits(pool2.f32_slab[ls.base + k]) {
+                    eq = false
+                }
+                k += 1
+            }
+            eq
+        }
+    }
+}
