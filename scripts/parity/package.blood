@@ -1,0 +1,7 @@
+Package {
+    name: "bloodspark_parity"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodspark", source: .Path { path: "../.." } }
+    ]
+}

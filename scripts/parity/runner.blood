@@ -1,0 +1,495 @@
+namespace bloodspark_parity
+
+// ---------------------------------------------------------------------------
+// Live PyTorch Differential Parity Runner (Blood 0.0.23)
+//
+// Invocation:
+//   <runner_bin> <input_cases_path> <output_results_path>
+//
+// Input (`cases.txt`, one case per line, `|`-separated, 8 fields):
+//   id|op|dtype|shape_a|vals_a|shape_b|vals_b|param
+//
+// Output (`out.txt`, one result per line, `|`-separated, 4 fields):
+//   - Tensor ok:       id|OK|<shape>|<vals>
+//   - Scalar idx ok:   id|OK_IDX|SCALAR|<u64>
+//   - Vec idx ok:      id|OK_IDX|<len>|<i0,i1,...>  (or EMPTY if len 0)
+//   - Typed error:     id|ERR|<ErrorTypeName>
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ProtocolError {
+    pub msg: str
+}
+
+priv fn parse_f32_val(s: str) -> f32 fails { std.Malformed } {
+    if s == "NaN" || s == "nan" || s == "+NaN" || s == "-NaN" {
+        return std.f32.NAN
+    }
+    if s == "Inf" || s == "+Inf" || s == "inf" || s == "+inf" {
+        return std.f32.INFINITY
+    }
+    if s == "-Inf" || s == "-inf" {
+        return std.f32.NEG_INFINITY
+    }
+    std.num.parse_f32(s)?
+}
+
+priv fn parse_f64_val(s: str) -> f64 fails { std.Malformed } {
+    if s == "NaN" || s == "nan" || s == "+NaN" || s == "-NaN" {
+        return std.f64.NAN
+    }
+    if s == "Inf" || s == "+Inf" || s == "inf" || s == "+inf" {
+        return std.f64.INFINITY
+    }
+    if s == "-Inf" || s == "-inf" {
+        return std.f64.NEG_INFINITY
+    }
+    std.num.parse_f64(s)?
+}
+
+priv fn push_f32_val(mut out: str, x: f32) {
+    if std.f32.is_nan(x) {
+        std.text.push(mut out, "NaN")
+    } else if std.f32.is_infinite(x) {
+        if x < 0.0 {
+            std.text.push(mut out, "-Inf")
+        } else {
+            std.text.push(mut out, "Inf")
+        }
+    } else {
+        std.text.push_f32_shortest(mut out, x)
+    }
+}
+
+priv fn push_f64_val(mut out: str, x: f64) {
+    if std.f64.is_nan(x) {
+        std.text.push(mut out, "NaN")
+    } else if std.f64.is_infinite(x) {
+        if x < 0.0 {
+            std.text.push(mut out, "-Inf")
+        } else {
+            std.text.push(mut out, "Inf")
+        }
+    } else {
+        std.text.push_f64_shortest(mut out, x)
+    }
+}
+
+priv fn parse_shape(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    if s == "SCALAR" {
+        return Vec.new<u64>()
+    }
+    let parts = std.text.split(s, ",")
+    let dims = Vec.with_capacity<u64>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        dims.push(std.num.parse_u64(parts[i])?)
+        i += 1
+    }
+    dims
+}
+
+priv fn parse_f32_vals(s: str) -> Vec<f32> fails { std.Malformed } {
+    if s == "EMPTY" {
+        return Vec.new<f32>()
+    }
+    let parts = std.text.split(s, ",")
+    let vals = Vec.with_capacity<f32>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        vals.push(parse_f32_val(parts[i])?)
+        i += 1
+    }
+    vals
+}
+
+priv fn parse_f64_vals(s: str) -> Vec<f64> fails { std.Malformed } {
+    if s == "EMPTY" {
+        return Vec.new<f64>()
+    }
+    let parts = std.text.split(s, ",")
+    let vals = Vec.with_capacity<f64>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        vals.push(parse_f64_val(parts[i])?)
+        i += 1
+    }
+    vals
+}
+
+priv fn parse_tensor(
+    mut pool: bloodspark.storage.StoragePool,
+    is_f64: bool,
+    shape_s: str,
+    vals_s: str,
+) -> bloodspark.tensor.Tensor fails {
+    std.Malformed,
+    std.Overflow,
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let dims = parse_shape(shape_s)?
+    if is_f64 {
+        let vals = parse_f64_vals(vals_s)?
+        bloodspark.from_slice_f64(mut pool, dims.view_of(), vals.view_of())?
+    } else {
+        let vals = parse_f32_vals(vals_s)?
+        bloodspark.from_slice_f32(mut pool, dims.view_of(), vals.view_of())?
+    }
+}
+
+priv fn parse_axis_keepdim(param: str) -> (u64, bool) fails {
+    std.Malformed,
+    std.Overflow,
+    ProtocolError,
+} {
+    let parts = std.text.split(param, ",")
+    if parts.len() != 2 {
+        fail ProtocolError { msg: "expected axis,keepdim" }
+    }
+    let axis = std.num.parse_u64(parts[0])?
+    let keepdim = if parts[1] == "1" {
+        true
+    } else if parts[1] == "0" {
+        false
+    } else {
+        fail ProtocolError { msg: "keepdim must be 0 or 1" }
+    }
+    (axis, keepdim)
+}
+
+priv fn format_tensor_result(
+    mut pool: bloodspark.storage.StoragePool,
+    case_id: str,
+    t: bloodspark.tensor.Tensor,
+    is_f64: bool,
+) -> str fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    let tc = if t.layout.contiguous {
+        bloodspark.tensor_clone(t)
+    } else {
+        bloodspark.contiguous(mut pool, t)?
+    }
+    let rank = tc.layout.rank
+    let numel = tc.layout.numel
+    let out = std.text.with_capacity(64 + numel * 16)
+    std.text.push(mut out, case_id)
+    std.text.push(mut out, "|OK|")
+    if rank == 0 {
+        std.text.push(mut out, "SCALAR")
+    } else {
+        let d: u64 = 0
+        while d < rank {
+            if d > 0 {
+                std.text.push(mut out, ",")
+            }
+            std.text.push_u64(mut out, tc.layout.shape[d])
+            d += 1
+        }
+    }
+    std.text.push(mut out, "|")
+    if numel == 0 {
+        std.text.push(mut out, "EMPTY")
+    } else if is_f64 {
+        let data = bloodspark.data_f64(pool, tc)?
+        let i: u64 = 0
+        while i < data.len() {
+            if i > 0 {
+                std.text.push(mut out, ",")
+            }
+            push_f64_val(mut out, data[i])
+            i += 1
+        }
+    } else {
+        let data = bloodspark.data_f32(pool, tc)?
+        let i: u64 = 0
+        while i < data.len() {
+            if i > 0 {
+                std.text.push(mut out, ",")
+            }
+            push_f32_val(mut out, data[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn format_idx_vec_result(case_id: str, idxs: Vec<u64>) -> str {
+    let out = std.text.with_capacity(64 + idxs.len() * 8)
+    std.text.push(mut out, case_id)
+    std.text.push(mut out, "|OK_IDX|")
+    std.text.push_u64(mut out, idxs.len())
+    std.text.push(mut out, "|")
+    if idxs.len() == 0 {
+        std.text.push(mut out, "EMPTY")
+    } else {
+        let i: u64 = 0
+        while i < idxs.len() {
+            if i > 0 {
+                std.text.push(mut out, ",")
+            }
+            std.text.push_u64(mut out, idxs[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn run_case(
+    mut pool: bloodspark.storage.StoragePool,
+    fields: Vec<str>,
+) -> str fails {
+    std.Malformed,
+    std.Overflow,
+    ProtocolError,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let case_id = fields[0]
+    let op = fields[1]
+    let dtype_s = fields[2]
+    let shape_a = fields[3]
+    let vals_a = fields[4]
+    let shape_b = fields[5]
+    let vals_b = fields[6]
+    let param = fields[7]
+
+    let is_f64 = if dtype_s == "f64" {
+        true
+    } else if dtype_s == "f32" {
+        false
+    } else {
+        fail ProtocolError { msg: "unknown dtype" }
+    }
+
+    let a = parse_tensor(mut pool, is_f64, shape_a, vals_a)?
+
+    // --- Unary (5) ---
+    if op == "neg" {
+        let y = bloodspark.neg(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "abs" {
+        let y = bloodspark.abs(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "sqrt" {
+        let y = bloodspark.sqrt(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "exp" {
+        let y = bloodspark.exp(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "log" {
+        let y = bloodspark.log(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    // --- Binary (4) ---
+    if op == "add" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.add(mut pool, a, b)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "sub" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.sub(mut pool, a, b)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "mul" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.mul(mut pool, a, b)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "div" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.div(mut pool, a, b)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    // --- Scalar (2) ---
+    if op == "add_scalar" {
+        let y = if is_f64 {
+            let s = parse_f64_val(param)?
+            bloodspark.add_scalar_f64(mut pool, a, s)?
+        } else {
+            let s = parse_f32_val(param)?
+            bloodspark.add_scalar_f32(mut pool, a, s)?
+        }
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "mul_scalar" {
+        let y = if is_f64 {
+            let s = parse_f64_val(param)?
+            bloodspark.mul_scalar_f64(mut pool, a, s)?
+        } else {
+            let s = parse_f32_val(param)?
+            bloodspark.mul_scalar_f32(mut pool, a, s)?
+        }
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    // --- Reduce (8) ---
+    if op == "sum" {
+        let y = bloodspark.sum(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "mean" {
+        let y = bloodspark.mean(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "max" {
+        let y = bloodspark.max(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "argmax" {
+        let idx = bloodspark.argmax(pool, a)?
+        let out = std.text.with_capacity(64)
+        std.text.push(mut out, case_id)
+        std.text.push(mut out, "|OK_IDX|SCALAR|")
+        std.text.push_u64(mut out, idx)
+        return out
+    }
+    if op == "sum_axis" {
+        let (axis, keepdim) = parse_axis_keepdim(param)?
+        let y = bloodspark.sum_axis(mut pool, a, axis, keepdim)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "mean_axis" {
+        let (axis, keepdim) = parse_axis_keepdim(param)?
+        let y = bloodspark.mean_axis(mut pool, a, axis, keepdim)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "max_axis" {
+        let (axis, keepdim) = parse_axis_keepdim(param)?
+        let y = bloodspark.max_axis(mut pool, a, axis, keepdim)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "argmax_axis" {
+        let axis = std.num.parse_u64(param)?
+        let idxs = bloodspark.argmax_axis(pool, a, axis)?
+        return format_idx_vec_result(case_id, idxs)
+    }
+
+    // --- Activation (6) ---
+    if op == "relu" {
+        let y = bloodspark.relu(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "sigmoid" {
+        let y = bloodspark.sigmoid(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "tanh" {
+        let y = bloodspark.tanh(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "silu" {
+        let y = bloodspark.silu(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "softmax" {
+        let axis = std.num.parse_u64(param)?
+        let y = bloodspark.softmax(mut pool, a, axis)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "log_softmax" {
+        let axis = std.num.parse_u64(param)?
+        let y = bloodspark.log_softmax(mut pool, a, axis)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    // --- Matmul (1) ---
+    if op == "matmul" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.matmul(mut pool, a, b)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    fail ProtocolError { msg: "unknown op" }
+}
+
+priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> str {
+    let fields = std.text.split(line, "|")
+    if fields.len() != 8 {
+        let cid = if fields.len() > 0 { fields[0] } else { "UNKNOWN" }
+        return "${cid}|ERR|ProtocolError"
+    }
+    let case_id = fields[0]
+    try {
+        run_case(mut pool, fields)?
+    } catch {
+        bloodspark.layout.RankOverflow { .. } => "${case_id}|ERR|RankOverflow"
+        bloodspark.layout.AxisOutOfBounds { .. } => "${case_id}|ERR|AxisOutOfBounds"
+        bloodspark.layout.BroadcastIncompatible { .. } => "${case_id}|ERR|BroadcastIncompatible"
+        bloodspark.layout.NonContiguousView { .. } => "${case_id}|ERR|NonContiguousView"
+        bloodspark.tensor.DataLengthMismatch { .. } => "${case_id}|ERR|DataLengthMismatch"
+        bloodspark.storage.InvalidStorageId { .. } => "${case_id}|ERR|InvalidStorageId"
+        bloodspark.storage.DtypeMismatch { .. } => "${case_id}|ERR|DtypeMismatch"
+        bloodspark.ops.reduce.EmptyReduction { .. } => "${case_id}|ERR|EmptyReduction"
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => "${case_id}|ERR|MatmulShapeMismatch"
+        std.Malformed => "${case_id}|ERR|Malformed"
+        std.Overflow => "${case_id}|ERR|Overflow"
+        ProtocolError { .. } => "${case_id}|ERR|ProtocolError"
+    }
+}
+
+priv fn run_file(in_path: str, out_path: str) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let raw = std.sys.Fs.read_text(in_path)?
+    let lines = std.text.lines(raw)
+    let pool = bloodspark.pool_with_capacity(256, 65536, 65536)
+    let out_buf = std.bytes.Bytes.with_capacity(65536)
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = std.text.trim(lines[i])
+        if !trimmed.is_empty() {
+            let mark = bloodspark.pool_mark(pool)
+            let res_line = run_case_safe(mut pool, trimmed)
+            bloodspark.pool_reset(mut pool, mark)
+            out_buf.push_str(res_line)
+            out_buf.push_byte(10)
+        }
+        i += 1
+    }
+
+    std.sys.Fs.write_atomic(out_path, out_buf.view_of())?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: runner <input_cases_path> <output_results_path>")
+        return 2
+    }
+    let in_path = args[0]
+    let out_path = args[1]
+
+    try {
+        run_file(in_path, out_path)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("parity runner I/O error")
+            1
+        }
+        std.Malformed => {
+            std.sys.Stdio.eprintln("parity runner UTF-8 error reading input file")
+            1
+        }
+    }
+}
