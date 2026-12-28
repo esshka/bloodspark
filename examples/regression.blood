@@ -1,0 +1,425 @@
+namespace bloodspark_examples.regression
+
+// ---------------------------------------------------------------------------
+// S3.1.1: Pure-Blood Regression Proof (Linear + Nonlinear Sine MLP)
+//
+// End-to-end runnable example using only the flat `bloodspark.*` public API:
+//   1. Multivariate Linear Regression (`y = [2.0, -3.5, 1.25] * x + 0.75`)
+//      -> recovers exact ground-truth weights & bias with 0 heap allocs/step.
+//   2. Nonlinear Sine-Wave Regression (`y = sin(2*pi*x)` on `[-1, 1]`)
+//      -> 1 -> 32 -> 32 -> 1 SiLU MLP + AdamW, evaluated tape-free on an
+//         unseen held-out grid, with 0 heap allocs/step.
+//   3. Deterministic Seeded Replay (`provide { bloodspark.rng.SeededRandom }`)
+//      -> proves bit-exact (`f32.to_bits`) reproducibility across fresh runs.
+//
+// Run: `blood run bloodspark_examples.regression.main --release`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LinearProofResult {
+    pub initial_loss: f32
+    pub final_loss: f32
+    pub w0: f32
+    pub w1: f32
+    pub w2: f32
+    pub bias: f32
+    pub max_param_err: f32
+    pub elapsed_ms: f64
+}
+
+pub struct SineProofResult {
+    pub initial_loss: f32
+    pub final_loss: f32
+    pub test_mse: f32
+    pub test_max_err: f32
+    pub sample_pred_bits: u32
+    pub sample_x: Vec<f32>
+    pub sample_true: Vec<f32>
+    pub sample_pred: Vec<f32>
+    pub elapsed_ms: f64
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linear_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.Linear,
+    x_t: bloodspark.tensor.Tensor,
+    y_t: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let x = bloodspark.tape_const(mut tape, x_t)
+    let y = bloodspark.tape_const(mut tape, y_t)
+    let lv = bloodspark.linear_bind(mut tape, layer)
+    let pred = bloodspark.linear_forward(mut pool, mut tape, lv, x)?
+    let loss = bloodspark.mse_loss(mut pool, mut tape, pred, y)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, mark)
+    loss_val
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sine_mlp_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    l3: bloodspark.nn.Linear,
+    x_t: bloodspark.tensor.Tensor,
+    y_t: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let x = bloodspark.tape_const(mut tape, x_t)
+    let y = bloodspark.tape_const(mut tape, y_t)
+    let v1 = bloodspark.linear_bind(mut tape, l1)
+    let v2 = bloodspark.linear_bind(mut tape, l2)
+    let v3 = bloodspark.linear_bind(mut tape, l3)
+
+    let z1 = bloodspark.linear_forward(mut pool, mut tape, v1, x)?
+    let h1 = bloodspark.var_silu(mut pool, mut tape, z1)?
+    let z2 = bloodspark.linear_forward(mut pool, mut tape, v2, h1)?
+    let h2 = bloodspark.var_silu(mut pool, mut tape, z2)?
+    let pred = bloodspark.linear_forward(mut pool, mut tape, v3, h2)?
+
+    let loss = bloodspark.mse_loss(mut pool, mut tape, pred, y)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, mark)
+    loss_val
+}
+
+pub fn run_linear_regression(
+    seed: u64,
+    steps: u64,
+) -> LinearProofResult fails {
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    let n: u64 = 256
+    let true_w0: f32 = 2.0
+    let true_w1: f32 = -3.5
+    let true_w2: f32 = 1.25
+    let true_b: f32 = 0.75
+
+    // Pre-size arena slab, tape, and grad store so every training step allocates 0 bytes on the heap.
+    let pool = bloodspark.pool_with_capacity(256, 65536, 1024)
+    let tape = bloodspark.tape_with_capacity(64)
+    let grads = bloodspark.grad_store_with_capacity(64)
+
+    let (x_t, layer) = provide { bloodspark.rng.SeededRandom(seed) } {
+        let x = bloodspark.randn_f32(mut pool, [n, 3])?
+        let l = bloodspark.linear_init_f32(mut pool, 3, 1)?
+        (x, l)
+    }
+
+    // Build exact targets y = W*x + b from the generated design matrix.
+    let y_data = Vec.with_capacity<f32>(n)
+    let x_slice = bloodspark.data_f32(pool, x_t)?
+    let i: u64 = 0
+    while i < n {
+        let base = i * 3
+        let target = true_w0 * x_slice[base] + true_w1 * x_slice[base + 1] + true_w2 * x_slice[base + 2] + true_b
+        y_data.push(target)
+        i += 1
+    }
+    let y_t = bloodspark.from_slice_f32(mut pool, [n, 1], y_data.view_of())?
+
+    let cfg = bloodspark.adamw_default(0.05)
+    cfg.weight_decay = 0.0
+    let opt = bloodspark.adamw_new(cfg)
+    bloodspark.adamw_add_linear(mut pool, mut opt, layer)?
+
+    let mark = bloodspark.pool_mark(pool)
+    let t0 = std.perf.now_ns()
+    let initial_loss: f32 = 0.0
+    let final_loss: f32 = 0.0
+    let step: u64 = 0
+    while step < steps {
+        let loss = linear_train_step(mut pool, mut tape, mut grads, mut opt, layer, x_t, y_t, mark)?
+        if step == 0 {
+            initial_loss = loss
+        }
+        final_loss = loss
+        step += 1
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1e6
+
+    let w_slice = bloodspark.data_f32(pool, layer.weight)?
+    let b_slice = bloodspark.data_f32(pool, layer.bias)?
+    let w0 = w_slice[0]
+    let w1 = w_slice[1]
+    let w2 = w_slice[2]
+    let bias = b_slice[0]
+
+    let max_err = max_f32(
+        max_f32(abs_f32(w0 - true_w0), abs_f32(w1 - true_w1)),
+        max_f32(abs_f32(w2 - true_w2), abs_f32(bias - true_b)),
+    )
+
+    LinearProofResult {
+        initial_loss: initial_loss,
+        final_loss: final_loss,
+        w0: w0,
+        w1: w1,
+        w2: w2,
+        bias: bias,
+        max_param_err: max_err,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+pub fn run_sine_regression(
+    seed: u64,
+    steps: u64,
+) -> SineProofResult fails {
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    let n_train: u64 = 256
+    let n_test: u64 = 64
+    let two_pi: f64 = 6.28318530717958647692
+
+    let pool = bloodspark.pool_with_capacity(512, 524288, 1024)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+
+    // Train grid: 256 evenly spaced points on [-1.0, 1.0]
+    let x_train_vec = Vec.with_capacity<f32>(n_train)
+    let y_train_vec = Vec.with_capacity<f32>(n_train)
+    let i: u64 = 0
+    while i < n_train {
+        let x_val = -1.0 + 2.0 * (i.to_f64() / (n_train - 1).to_f64())
+        let y_val = std.f64.sin(two_pi * x_val)
+        x_train_vec.push(x_val.to_f32())
+        y_train_vec.push(y_val.to_f32())
+        i += 1
+    }
+    let x_train = bloodspark.from_slice_f32(mut pool, [n_train, 1], x_train_vec.view_of())?
+    let y_train = bloodspark.from_slice_f32(mut pool, [n_train, 1], y_train_vec.view_of())?
+
+    // Held-out test grid: 64 half-step-shifted unseen points inside (-1.0, 1.0)
+    let x_test_vec = Vec.with_capacity<f32>(n_test)
+    let y_test_vec = Vec.with_capacity<f32>(n_test)
+    let j: u64 = 0
+    while j < n_test {
+        let x_val = -1.0 + 2.0 * ((j.to_f64() + 0.5) / n_test.to_f64())
+        let y_val = std.f64.sin(two_pi * x_val)
+        x_test_vec.push(x_val.to_f32())
+        y_test_vec.push(y_val.to_f32())
+        j += 1
+    }
+    let x_test = bloodspark.from_slice_f32(mut pool, [n_test, 1], x_test_vec.view_of())?
+
+    let (l1, l2, l3) = provide { bloodspark.rng.SeededRandom(seed) } {
+        let a = bloodspark.linear_init_f32(mut pool, 1, 32)?
+        let b = bloodspark.linear_init_f32(mut pool, 32, 32)?
+        let c = bloodspark.linear_init_f32(mut pool, 32, 1)?
+        (a, b, c)
+    }
+
+    let cfg = bloodspark.adamw_default(0.01)
+    cfg.weight_decay = 0.0
+    let opt = bloodspark.adamw_new(cfg)
+    bloodspark.adamw_add_linear(mut pool, mut opt, l1)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, l2)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, l3)?
+
+    let mark = bloodspark.pool_mark(pool)
+    let t0 = std.perf.now_ns()
+    let initial_loss: f32 = 0.0
+    let final_loss: f32 = 0.0
+    let step: u64 = 0
+    while step < steps {
+        let loss = sine_mlp_train_step(mut pool, mut tape, mut grads, mut opt, l1, l2, l3, x_train, y_train, mark)?
+        if step == 0 {
+            initial_loss = loss
+        }
+        final_loss = loss
+        step += 1
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1e6
+
+    // Tape-free inference on held-out test grid
+    let z1 = bloodspark.linear_eval(mut pool, l1, x_test)?
+    let h1 = bloodspark.silu(mut pool, z1)?
+    let z2 = bloodspark.linear_eval(mut pool, l2, h1)?
+    let h2 = bloodspark.silu(mut pool, z2)?
+    let pred_t = bloodspark.linear_eval(mut pool, l3, h2)?
+    let preds = bloodspark.data_f32(pool, pred_t)?
+
+    let sq_sum: f64 = 0.0
+    let max_err: f32 = 0.0
+    let k: u64 = 0
+    while k < n_test {
+        let diff = abs_f32(preds[k] - y_test_vec[k])
+        if diff > max_err {
+            max_err = diff
+        }
+        sq_sum += diff.to_f64() * diff.to_f64()
+        k += 1
+    }
+    let test_mse = (sq_sum / n_test.to_f64()).to_f32()
+    let sample_bits = std.f32.to_bits(preds[n_test / 4])
+
+    let sample_x = Vec.with_capacity<f32>(8)
+    let sample_true = Vec.with_capacity<f32>(8)
+    let sample_pred = Vec.with_capacity<f32>(8)
+    let s: u64 = 0
+    while s < n_test {
+        sample_x.push(x_test_vec[s])
+        sample_true.push(y_test_vec[s])
+        sample_pred.push(preds[s])
+        s += 8
+    }
+
+    SineProofResult {
+        initial_loss: initial_loss,
+        final_loss: final_loss,
+        test_mse: test_mse,
+        test_max_err: max_err,
+        sample_pred_bits: sample_bits,
+        sample_x: sample_x,
+        sample_true: sample_true,
+        sample_pred: sample_pred,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out("=== BloodSpark Pure-Blood Regression Proof (v0.1) ===\n\n")?
+
+        // 1. Multivariate Linear Regression
+        let lin_steps: u64 = 300
+        let lin = run_linear_regression(42, lin_steps)?
+        std.sys.Stdio.write_out("[1] Multivariate Linear Regression (y = [2.0, -3.5, 1.25]*x + 0.75, N=256, 300 steps, 0 heap allocs/step)\n")?
+        std.sys.Stdio.write_out("  MSE loss     : ${lin.initial_loss} -> ${lin.final_loss}\n")?
+        std.sys.Stdio.write_out("  Recovered W  : [${lin.w0}, ${lin.w1}, ${lin.w2}]  (true: [2.0, -3.5, 1.25])\n")?
+        std.sys.Stdio.write_out("  Recovered b  : ${lin.bias}  (true: 0.75)\n")?
+        std.sys.Stdio.write_out("  Max param err: ${lin.max_param_err}\n")?
+        std.sys.Stdio.write_out("  Time         : ${lin.elapsed_ms} ms\n\n")?
+
+        // 2. Nonlinear Sine-Wave Regression
+        let sine_steps: u64 = 600
+        let sine = run_sine_regression(1337, sine_steps)?
+        let us_per_step = sine.elapsed_ms * 1000.0 / sine_steps.to_f64()
+        std.sys.Stdio.write_out("[2] Nonlinear Sine MLP (1->32->32->1 SiLU + AdamW, N=256, 600 steps, 0 heap allocs/step)\n")?
+        std.sys.Stdio.write_out("  Train MSE    : ${sine.initial_loss} -> ${sine.final_loss}\n")?
+        std.sys.Stdio.write_out("  Test MSE     : ${sine.test_mse}  (max abs err: ${sine.test_max_err})\n")?
+        std.sys.Stdio.write_out("  Time         : ${sine.elapsed_ms} ms (${us_per_step} us/step)\n")?
+        std.sys.Stdio.write_out("  Held-out samples (8 of 64 unseen x in (-1, 1)):\n")?
+        std.sys.Stdio.write_out("    x            | true sin(2pi*x) | pred            | abs_err\n")?
+        let si: u64 = 0
+        while si < sine.sample_x.len() {
+            let xv = sine.sample_x[si]
+            let tv = sine.sample_true[si]
+            let pv = sine.sample_pred[si]
+            let ev = abs_f32(pv - tv)
+            std.sys.Stdio.write_out("    ${xv} | ${tv} | ${pv} | ${ev}\n")?
+            si += 1
+        }
+        std.sys.Stdio.write_out("\n")?
+
+        // 3. Deterministic Seeded Replay
+        let sine_replay = run_sine_regression(1337, sine_steps)?
+        let loss_match = std.f32.to_bits(sine.final_loss) == std.f32.to_bits(sine_replay.final_loss)
+        let pred_match = sine.sample_pred_bits == sine_replay.sample_pred_bits
+        std.sys.Stdio.write_out("[3] Deterministic Seeded Replay (SeededRandom(1337))\n")?
+        std.sys.Stdio.write_out("  Loss bits    : ${std.f32.to_bits(sine.final_loss)} == ${std.f32.to_bits(sine_replay.final_loss)} (exact=${loss_match})\n")?
+        std.sys.Stdio.write_out("  Pred bits    : ${sine.sample_pred_bits} == ${sine_replay.sample_pred_bits} (exact=${pred_match})\n")?
+
+        loss_match && pred_match && lin.max_param_err < 1e-3 && sine.test_mse < 1e-3
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Regression proof failed with unexpected error")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "S3.1.1 (T1/T2): Pure-Blood linear + nonlinear sine regression & bit-exact seeded replay" {
+    let lin = run_linear_regression(42, 300)?
+    assert lin.final_loss < 1e-6
+    assert lin.max_param_err < 1e-3
+
+    let s1 = run_sine_regression(1337, 600)?
+    let s2 = run_sine_regression(1337, 600)?
+    assert s1.final_loss < 1e-3
+    assert s1.test_mse < 1e-3
+    assert std.f32.to_bits(s1.final_loss) == std.f32.to_bits(s2.final_loss)
+    assert s1.sample_pred_bits == s2.sample_pred_bits
+}
