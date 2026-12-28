@@ -359,8 +359,11 @@ pub fn layout_broadcast_to(
     }
 }
 
-// Strict zero-copy reshape (PyTorch `x.view(new_dims)`):
-// Requires contiguity and preserves `l.offset` (critical for views of contiguous slices).
+// Zero-copy reshape matching PyTorch `x.view(new_dims)` (`at::detail::computeStride`):
+//   - Fast-path for contiguous or empty tensors: packed row-major strides, preserving `l.offset`.
+//   - General non-contiguous path: groups maximal contiguous chunks of `l` (ignoring unit dims)
+//     and splits/merges them across `new_dims` right-to-left without copying storage.
+//   - Fails with `NonContiguousView` only when `new_dims` crosses a non-contiguous chunk boundary.
 pub fn layout_view(
     l: Layout,
     new_dims: [u64],
@@ -379,28 +382,84 @@ pub fn layout_view(
     if new_numel != l.numel {
         fail ShapeMismatch { expected_numel: l.numel, got_numel: new_numel }
     }
-    if !l.contiguous {
-        fail NonContiguousView { numel: l.numel }
+
+    if l.contiguous || new_numel == 0 {
+        let packed = layout_from_shape_arr(rank, shape)
+        return Layout {
+            rank: packed.rank,
+            offset: l.offset,
+            numel: packed.numel,
+            shape: packed.shape,
+            strides: packed.strides,
+            contiguous: true,
+        }
     }
 
+    // PyTorch `computeStride` right-to-left chunk matching on non-contiguous layouts
     let strides: [u64; 8] = [0; 8]
-    let stride: u64 = 1
-    let k: u64 = rank
-    while k > 0 {
-        let idx = k - 1
-        strides[idx] = stride
-        if shape[idx] > 0 {
-            stride = stride * shape[idx]
+    let view_rem: u64 = rank
+    let old_rem: u64 = l.rank
+    let last_stride: u64 = 1
+
+    while old_rem > 0 {
+        let od = old_rem - 1
+        if l.shape[od] == 1 {
+            old_rem -= 1
+        } else {
+            let chunk_base_stride = l.strides[od]
+            let chunk_numel = l.shape[od]
+            old_rem -= 1
+            while old_rem > 0 {
+                let prev = old_rem - 1
+                if l.shape[prev] == 1 {
+                    old_rem -= 1
+                } else if l.strides[prev] == chunk_numel * chunk_base_stride {
+                    chunk_numel = chunk_numel * l.shape[prev]
+                    old_rem -= 1
+                } else {
+                    break
+                }
+            }
+
+            let cur_stride = chunk_base_stride
+            let rem = chunk_numel
+            while rem > 1 {
+                if view_rem == 0 {
+                    fail NonContiguousView { numel: l.numel }
+                }
+                let vd = view_rem - 1
+                let nd = shape[vd]
+                if nd == 1 {
+                    strides[vd] = cur_stride
+                    view_rem -= 1
+                } else if rem % nd != 0 {
+                    fail NonContiguousView { numel: l.numel }
+                } else {
+                    strides[vd] = cur_stride
+                    cur_stride = cur_stride * nd
+                    rem = rem / nd
+                    view_rem -= 1
+                }
+            }
+            last_stride = cur_stride
         }
-        k -= 1
     }
+
+    // Any remaining leading dimensions in `new_dims` have size 1 (since total numel matches).
+    while view_rem > 0 {
+        let vd = view_rem - 1
+        strides[vd] = last_stride
+        view_rem -= 1
+    }
+
+    let contiguous = compute_contiguous(rank, new_numel, shape, strides)
     Layout {
         rank,
         offset: l.offset,
         numel: new_numel,
         shape,
         strides,
-        contiguous: true,
+        contiguous,
     }
 }
 

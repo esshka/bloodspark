@@ -304,9 +304,10 @@ pub fn tensor_contiguous(
 }
 
 // Forgiving reshape (PyTorch `x.reshape(new_dims)`):
+//   - Attempts zero-copy `layout_view` first (succeeds on contiguous AND PyTorch
+//     view-compatible non-contiguous slices with 0 slab allocations).
 //   - Validates `new_dims` BEFORE allocating so failed reshapes waste 0 slab bytes.
-//   - Zero-copy `view` when `t` is already contiguous (preserving `offset`).
-//   - Materializes via `tensor_contiguous` then reinterprets when non-contiguous.
+//   - Falls back to `tensor_contiguous` + reinterpret only when view-incompatible.
 pub fn tensor_reshape(
     mut pool: bloodspark.storage.StoragePool,
     t: Tensor,
@@ -317,26 +318,25 @@ pub fn tensor_reshape(
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
 } {
-    let packed_target = bloodspark.layout.layout_contiguous(new_dims)?
-    if packed_target.numel != t.layout.numel {
-        fail bloodspark.layout.ShapeMismatch {
-            expected_numel: t.layout.numel,
-            got_numel: packed_target.numel,
+    let maybe_view: Option<bloodspark.layout.Layout> = try {
+        .Some(bloodspark.layout.layout_view(t.layout, new_dims)?)
+    } catch {
+        bloodspark.layout.NonContiguousView { .. } => .None
+        bloodspark.layout.RankOverflow { got, max } => {
+            fail bloodspark.layout.RankOverflow { got, max }
+        }
+        bloodspark.layout.ShapeMismatch { expected_numel, got_numel } => {
+            fail bloodspark.layout.ShapeMismatch { expected_numel, got_numel }
         }
     }
-    if t.layout.contiguous {
-        let view_layout = bloodspark.layout.Layout {
-            rank: packed_target.rank,
-            offset: t.layout.offset,
-            numel: packed_target.numel,
-            shape: packed_target.shape,
-            strides: packed_target.strides,
-            contiguous: true,
+    match maybe_view {
+        .Some(view_layout) => Tensor { id: t.id, dtype: t.dtype, layout: view_layout }
+        .None => {
+            let packed_target = bloodspark.layout.layout_contiguous(new_dims)?
+            let contig = tensor_contiguous(mut pool, t)?
+            Tensor { id: contig.id, dtype: contig.dtype, layout: packed_target }
         }
-        return Tensor { id: t.id, dtype: t.dtype, layout: view_layout }
     }
-    let contig = tensor_contiguous(mut pool, t)?
-    Tensor { id: contig.id, dtype: contig.dtype, layout: packed_target }
 }
 
 // Deterministic seeded Random layer for reproducible tests
