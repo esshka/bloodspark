@@ -280,3 +280,39 @@ test "layout_slice rejects u64-overflowing len*step and compute_numel_checked ca
     assert compute_numel(3, zero_tail_shape) == 0
     assert compute_numel_checked(3, zero_tail_shape)? == 0
 }
+
+test "layout_view matches PyTorch computeStride on view-compatible non-contiguous slices" {
+    // x: [2, 3, 4] contiguous (strides [12, 4, 1]) -> y = x[:, :2, :] ([2, 2, 4], strides [12, 4, 1])
+    let x = layout_contiguous([2, 3, 4])?
+    let y = layout_slice(x, 1, 0, 2, 1)?
+    assert !y.contiguous
+
+    // Merging the contiguous inner [2, 4] into [8] succeeds zero-copy with strides [12, 1]
+    let v_ok = layout_view(y, [2, 8])?
+    assert v_ok.shape[0] == 2 && v_ok.shape[1] == 8
+    assert v_ok.strides[0] == 12 && v_ok.strides[1] == 1
+    assert !v_ok.contiguous
+    assert layout_flat_index(v_ok, [1, 5])? == layout_flat_index(y, [1, 1, 1])?
+
+    // Inserting unit dims around non-contiguous chunks preserves strides
+    let v_unit = layout_view(y, [1, 2, 1, 8, 1])?
+    assert v_unit.strides[1] == 12 && v_unit.strides[3] == 1
+    assert layout_flat_index(v_unit, [0, 1, 0, 5, 0])? == layout_flat_index(y, [1, 1, 1])?
+
+    // Splitting a contiguous inner dim on a transposed tensor succeeds zero-copy
+    let z = layout_transpose(x, 0, 1)? // [3, 2, 4], strides [4, 12, 1]
+    let zv = layout_view(z, [3, 2, 2, 2])?
+    assert zv.strides[0] == 4 && zv.strides[1] == 12 && zv.strides[2] == 2 && zv.strides[3] == 1
+    assert layout_flat_index(zv, [2, 1, 1, 1])? == layout_flat_index(z, [2, 1, 3])?
+
+    // Crossing a non-contiguous chunk boundary ([2, 2, 4] -> [4, 4]) still fails NonContiguousView
+    let caught: bool = try {
+        let _ = layout_view(y, [4, 4])?
+        false
+    } catch {
+        NonContiguousView { .. } => true
+        RankOverflow { .. } => false
+        ShapeMismatch { .. } => false
+    }
+    assert caught == true
+}

@@ -322,3 +322,18 @@ test "empty-dim strides match PyTorch in *_like and eye(0), and arange rejects I
     }
     assert inf_caught == true
 }
+
+test "tensor_reshape stays zero-copy on view-compatible non-contiguous slices" {
+    let pool = bloodspark.storage.pool_with_capacity(16, 128, 16)
+    let x = tensor_arange_f32(mut pool, 0.0, 24.0, 1.0)?
+    let x3 = tensor_view(x, [2, 3, 4])?
+    let y = tensor_slice(x3, 1, 0, 2, 1)?
+    assert !y.layout.contiguous
+
+    let mark = bloodspark.storage.pool_mark(pool)
+    let r = tensor_reshape(mut pool, y, [2, 8])?
+    // Must reuse exact same StorageId and allocate 0 bytes on the pool
+    assert r.id == y.id
+    assert bloodspark.storage.pool_mark(pool) == mark
+    assert tensor_get_f32(pool, r, [1, 5])? == tensor_get_f32(pool, y, [1, 1, 1])?
+}

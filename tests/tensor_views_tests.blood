@@ -178,7 +178,6 @@ test "pkg/verify proves view == contiguous == reshape across 200 random 3D tenso
 
             let contig = bloodspark.tensor.tensor_contiguous(mut pool, view)?
             let flat = bloodspark.tensor.tensor_reshape(mut pool, view, [view.layout.numel])?
-            let flat_data = bloodspark.tensor.tensor_data_f32(pool, flat)?
 
             // Pick a random valid coordinate inside `view` and check all 3 match bit-for-bit
             let c0 = t.uint_span(0, view.layout.shape[0] - 1)
@@ -187,7 +186,7 @@ test "pkg/verify proves view == contiguous == reshape across 200 random 3D tenso
             let v_val = bloodspark.tensor.tensor_get_f32(pool, view, [c0, c1, c2])?
             let c_val = bloodspark.tensor.tensor_get_f32(pool, contig, [c0, c1, c2])?
             let lin = (c0 * view.layout.shape[1] + c1) * view.layout.shape[2] + c2
-            let f_val = flat_data[lin]
+            let f_val = bloodspark.tensor.tensor_get_f32(pool, flat, [lin])?
 
             // f64 broadcast -> contiguous law
             let row_vals = Vec.with_capacity<f64>(d2)
@@ -211,7 +210,6 @@ test "pkg/verify proves view == contiguous == reshape across 200 random 3D tenso
             bloodspark.layout.SliceOutOfBounds { .. } => false
             bloodspark.layout.BroadcastIncompatible { .. } => false
             bloodspark.layout.ShapeMismatch { .. } => false
-            bloodspark.layout.NonContiguousView { .. } => false
             bloodspark.layout.IndexOutOfBounds { .. } => false
             bloodspark.tensor.DataLengthMismatch { .. } => false
             bloodspark.storage.InvalidStorageId { .. } => false
