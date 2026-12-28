@@ -81,8 +81,30 @@ TOLERANCES: dict[str, tuple[float, float]] = {
 }
 
 # Known, intentionally accepted divergences keyed by case id -> rationale.
-# Kept empty so every real divergence is surfaced during auditing.
-EXPECTED_DIFFS: dict[str, str] = {}
+EXPECTED_DIFFS: dict[str, str] = {
+    # Empty mean / mean_axis: BloodSpark returns typed EmptyReduction instead of silent NaN.
+    "mean__f32__empty_1d": "Strict contract: empty mean returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean__f32__empty_3d": "Strict contract: empty mean returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean__f64__empty_1d": "Strict contract: empty mean returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean__f64__empty_3d": "Strict contract: empty mean returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean_axis__f32__empty_1d_ax0": "Strict contract: empty mean_axis returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean_axis__f32__empty_3d_ax1_zero_dim": "Strict contract: empty mean_axis returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean_axis__f64__empty_1d_ax0": "Strict contract: empty mean_axis returns ERR(EmptyReduction) instead of silent NaN.",
+    "mean_axis__f64__empty_3d_ax1_zero_dim": "Strict contract: empty mean_axis returns ERR(EmptyReduction) instead of silent NaN.",
+    # 0-D scalar axis=0: BloodSpark strictly enforces axis < rank (AxisOutOfBounds).
+    "sum_axis__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "sum_axis__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "mean_axis__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "mean_axis__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "max_axis__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "max_axis__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "argmax_axis__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "argmax_axis__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "softmax__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "softmax__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "log_softmax__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    "log_softmax__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+}
 
 NAN = float("nan")
 INF = float("inf")
