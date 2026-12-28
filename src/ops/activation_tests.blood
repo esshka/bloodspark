@@ -3,6 +3,56 @@ namespace bloodspark.ops.activation
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_activation_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    mark: bloodspark.storage.StorageMark,
+    x32: bloodspark.tensor.Tensor,
+    x64: bloodspark.tensor.Tensor,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let a = tensor_relu(mut pool, x32)?
+        let b = tensor_sigmoid(mut pool, a)?
+        let c = tensor_tanh(mut pool, b)?
+        let d = tensor_silu(mut pool, c)?
+        let e = tensor_softmax(mut pool, d, 1)?
+        let f = tensor_log_softmax(mut pool, d, 1)?
+        let ed = bloodspark.tensor.tensor_data_f32(pool, e)?
+        let fd = bloodspark.tensor.tensor_data_f32(pool, f)?
+        acc += ed[0].to_f64() + fd[0].to_f64()
+
+        let a6 = tensor_relu(mut pool, x64)?
+        let b6 = tensor_sigmoid(mut pool, a6)?
+        let c6 = tensor_tanh(mut pool, b6)?
+        let d6 = tensor_silu(mut pool, c6)?
+        let e6 = tensor_softmax(mut pool, d6, 1)?
+        let f6 = tensor_log_softmax(mut pool, d6, 1)?
+        let ed6 = bloodspark.tensor.tensor_data_f64(pool, e6)?
+        let fd6 = bloodspark.tensor.tensor_data_f64(pool, f6)?
+        acc += ed6[0] + fd6[0]
+
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
 test "pkg/verify proves relu >= 0 and softmax probability simplex laws" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
     let mark = bloodspark.storage.pool_mark(pool)

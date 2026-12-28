@@ -8,8 +8,8 @@ namespace bloodspark.ops.matmul
 //   - Batch dimensions (0..rank - 2) broadcast right-aligned via NumPy rules.
 //   - Non-contiguous inputs materialize into StoragePool before the GEMM kernel
 //     so every inner load is unit-stride for AVX2 `f32x8` / `f64x4` FMA.
-//   - Cache-blocked (MC/KC/NC) + register-blocked 4x16 (f32) and 4x8 (f64)
-//     micro-kernels hold 8 YMM accumulators across the full KC loop.
+//   - Cache-blocked (MC/KC/NC) + register-blocked 6x16 (f32, 12 YMM accumulators)
+//     and 4x8 (f64, 8 YMM accumulators) micro-kernels across the full KC loop.
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -769,17 +769,6 @@ pub fn cpu_dot_contiguous_f64(
     total
 }
 
-priv fn scalar_0d_layout() -> bloodspark.layout.Layout {
-    bloodspark.layout.Layout {
-        rank: 0,
-        offset: 0,
-        numel: 1,
-        shape: [0; 8],
-        strides: [0; 8],
-        contiguous: true,
-    }
-}
-
 priv fn unsqueeze_1d_row_view(v: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
     let k = v.layout.shape[0]
     let st = v.layout.strides[0]
@@ -897,7 +886,7 @@ priv fn matmul_dot_1d(
             }
             let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
             pool.f32_slab[dst.base] = val
-            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_0d_layout() }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: bloodspark.layout.layout_scalar() }
         },
         .F64 => {
             let a_span = bloodspark.storage.pool_resolve_f64(pool, a.id)?
@@ -928,7 +917,7 @@ priv fn matmul_dot_1d(
             }
             let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
             pool.f64_slab[dst.base] = val
-            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_0d_layout() }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_scalar() }
         },
     }
 }
@@ -1203,168 +1192,4 @@ pub fn tensor_matmul(
         return drop_packed_axis_view(c_2d, c_2d.layout.rank - 2)
     }
     matmul_nd_ge2(mut pool, a, b)?
-}
-
-// ---------------------------------------------------------------------------
-// Tests (T1-T3): Naive Reference Oracle, Transposes, Batched Broadcast,
-// Typed Errors, @budget Zero-Alloc Proof, and pkg/verify Associativity
-// ---------------------------------------------------------------------------
-
-priv fn ref_gemm_f32(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
-    let out = Vec.with_capacity<f32>(m * n)
-    let i: u64 = 0
-    while i < m {
-        let j: u64 = 0
-        while j < n {
-            let acc: f32 = 0.0
-            let p: u64 = 0
-            while p < k {
-                acc = acc + a[i * k + p] * b[p * n + j]
-                p += 1
-            }
-            out.push(acc)
-            j += 1
-        }
-        i += 1
-    }
-    out
-}
-
-priv fn ref_gemm_f64(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> {
-    let out = Vec.with_capacity<f64>(m * n)
-    let i: u64 = 0
-    while i < m {
-        let j: u64 = 0
-        while j < n {
-            let acc: f64 = 0.0
-            let p: u64 = 0
-            while p < k {
-                acc = acc + a[i * k + p] * b[p * n + j]
-                p += 1
-            }
-            out.push(acc)
-            j += 1
-        }
-        i += 1
-    }
-    out
-}
-
-priv fn gen_pattern_f32(len: u64, salt: u64) -> Vec<f32> {
-    let v = Vec.with_capacity<f32>(len)
-    let i: u64 = 0
-    while i < len {
-        let x = ((i * 7 + salt * 13) % 19).to_f32() - 9.0
-        v.push(x * 0.125)
-        i += 1
-    }
-    v
-}
-
-priv fn gen_pattern_f64(len: u64, salt: u64) -> Vec<f64> {
-    let v = Vec.with_capacity<f64>(len)
-    let i: u64 = 0
-    while i < len {
-        let x = ((i * 11 + salt * 17) % 23).to_f64() - 11.0
-        v.push(x * 0.125)
-        i += 1
-    }
-    v
-}
-
-priv fn check_2d_f32(m: u64, k: u64, n: u64, salt: u64) -> f32 fails {
-    bloodspark.layout.RankOverflow,
-    bloodspark.tensor.DataLengthMismatch,
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.NonContiguousView,
-} {
-    let pool = bloodspark.storage.pool_new()
-    let av = gen_pattern_f32(m * k, salt)
-    let bv = gen_pattern_f32(k * n, salt + 3)
-    let a = bloodspark.tensor.tensor_from_slice_f32(mut pool, [m, k], av)?
-    let b = bloodspark.tensor.tensor_from_slice_f32(mut pool, [k, n], bv)?
-    let c = tensor_matmul(mut pool, a, b)?
-    assert c.layout.rank == 2 && c.layout.shape[0] == m && c.layout.shape[1] == n
-    let got = bloodspark.tensor.tensor_data_f32(pool, c)?
-    let expected = ref_gemm_f32(av, bv, m, k, n)
-
-    let max_diff: f32 = 0.0
-    let idx: u64 = 0
-    while idx < m * n {
-        let diff = std.f32.abs(got[idx] - expected[idx])
-        if diff > max_diff {
-            max_diff = diff
-        }
-        idx += 1
-    }
-    max_diff
-}
-
-priv fn check_2d_f64(m: u64, k: u64, n: u64, salt: u64) -> f64 fails {
-    bloodspark.layout.RankOverflow,
-    bloodspark.tensor.DataLengthMismatch,
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.NonContiguousView,
-} {
-    let pool = bloodspark.storage.pool_new()
-    let av = gen_pattern_f64(m * k, salt)
-    let bv = gen_pattern_f64(k * n, salt + 5)
-    let a = bloodspark.tensor.tensor_from_slice_f64(mut pool, [m, k], av)?
-    let b = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, n], bv)?
-    let c = tensor_matmul(mut pool, a, b)?
-    assert c.layout.rank == 2 && c.layout.shape[0] == m && c.layout.shape[1] == n
-    let got = bloodspark.tensor.tensor_data_f64(pool, c)?
-    let expected = ref_gemm_f64(av, bv, m, k, n)
-
-    let max_diff: f64 = 0.0
-    let idx: u64 = 0
-    while idx < m * n {
-        let diff = std.f64.abs(got[idx] - expected[idx])
-        if diff > max_diff {
-            max_diff = diff
-        }
-        idx += 1
-    }
-    max_diff
-}
-
-
-
-
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_matmul_loop(
-    mut pool: bloodspark.storage.StoragePool,
-    a32: bloodspark.tensor.Tensor,
-    b32: bloodspark.tensor.Tensor,
-    a64: bloodspark.tensor.Tensor,
-    b64: bloodspark.tensor.Tensor,
-    mark: bloodspark.storage.StorageMark,
-    steps: u64,
-) -> f64 fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.NonContiguousView,
-} {
-    let acc: f64 = 0.0
-    let s: u64 = 0
-    while s < steps {
-        let c32 = tensor_matmul(mut pool, a32, b32)?
-        let d32 = bloodspark.tensor.tensor_data_f32(pool, c32)?
-        let v32 = d32[0].to_f64()
-        let c64 = tensor_matmul(mut pool, a64, b64)?
-        let d64 = bloodspark.tensor.tensor_data_f64(pool, c64)?
-        acc = acc + v32 + d64[0]
-        bloodspark.storage.pool_reset(mut pool, mark)
-        s += 1
-    }
-    acc
 }

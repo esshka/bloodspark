@@ -160,31 +160,65 @@ pub fn layout_contiguous(dims: [u64]) -> Layout fails { RankOverflow } {
     }
     let rank = dims.len()
     let shape: [u64; 8] = [0; 8]
-    let strides: [u64; 8] = [0; 8]
     let i: u64 = 0
     while i < rank {
         shape[i] = dims[i]
         i += 1
     }
-    let numel = compute_numel(rank, shape)
-    let stride: u64 = 1
-    let k: u64 = rank
-    while k > 0 {
-        let idx = k - 1
-        strides[idx] = stride
-        if shape[idx] > 0 {
-            stride = stride * shape[idx]
-        }
-        k -= 1
-    }
+    layout_from_shape_arr(rank, shape)
+}
+
+// Return a 0-D scalar contiguous Layout (rank 0, numel 1, offset 0).
+pub fn layout_scalar() -> Layout {
     Layout {
-        rank,
+        rank: 0,
         offset: 0,
-        numel,
-        shape,
-        strides,
+        numel: 1,
+        shape: [0; 8],
+        strides: [0; 8],
         contiguous: true,
     }
+}
+
+// Return true iff `a` and `b` have the same rank and identical shape dimensions.
+pub fn layout_same_shape(a: Layout, b: Layout) -> bool {
+    if a.rank != b.rank {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.rank {
+        if a.shape[i] != b.shape[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Return the product of `layout.shape[0..axis]` (1 if `axis == 0`).
+pub fn layout_axis_outer_prod(layout: Layout, axis: u64) -> u64 {
+    let end = if axis < layout.rank { axis } else { layout.rank }
+    let acc: u64 = 1
+    let i: u64 = 0
+    while i < end {
+        acc = acc * layout.shape[i]
+        i += 1
+    }
+    acc
+}
+
+// Return the product of `layout.shape[(axis+1)..layout.rank]` (1 if `axis + 1 >= layout.rank`).
+pub fn layout_axis_inner_prod(layout: Layout, axis: u64) -> u64 {
+    if axis >= layout.rank {
+        return 1
+    }
+    let acc: u64 = 1
+    let i: u64 = axis + 1
+    while i < layout.rank {
+        acc = acc * layout.shape[i]
+        i += 1
+    }
+    acc
 }
 
 // Map N-D coordinates to the 1D flat buffer index: offset + sum(coords[i] * strides[i]).
@@ -298,14 +332,11 @@ pub fn layout_slice(
 
 // Broadcast to `target` by aligning from the right and setting expanded axes to stride 0
 // (PyTorch `x.expand(target)`).
-pub fn layout_broadcast_to(
+priv fn broadcast_to_arr(
     l: Layout,
-    target: [u64],
-) -> Layout fails { RankOverflow, BroadcastIncompatible } {
-    if target.len() > 8 {
-        fail RankOverflow { got: target.len(), max: 8 }
-    }
-    let dst_rank = target.len()
+    dst_rank: u64,
+    target_shape: [u64; 8],
+) -> Layout fails { BroadcastIncompatible } {
     if dst_rank < l.rank {
         fail BroadcastIncompatible {
             src_rank: l.rank,
@@ -321,7 +352,7 @@ pub fn layout_broadcast_to(
 
     let i: u64 = 0
     while i < dst_rank {
-        let td = target[i]
+        let td = target_shape[i]
         if i < pad {
             shape[i] = td
             strides[i] = 0
@@ -357,6 +388,23 @@ pub fn layout_broadcast_to(
         strides,
         contiguous,
     }
+}
+
+pub fn layout_broadcast_to(
+    l: Layout,
+    target: [u64],
+) -> Layout fails { RankOverflow, BroadcastIncompatible } {
+    if target.len() > 8 {
+        fail RankOverflow { got: target.len(), max: 8 }
+    }
+    let dst_rank = target.len()
+    let target_shape: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < dst_rank {
+        target_shape[i] = target[i]
+        i += 1
+    }
+    broadcast_to_arr(l, dst_rank, target_shape)?
 }
 
 // Zero-copy reshape matching PyTorch `x.view(new_dims)` (`at::detail::computeStride`):
@@ -649,56 +697,7 @@ pub fn layout_broadcast_shapes(a: Layout, b: Layout) -> Layout fails { Broadcast
 
 // Zero-copy broadcast of `l` to match the shape of `target` (avoids needing a slice of target dims).
 pub fn layout_broadcast_to_layout(l: Layout, target: Layout) -> Layout fails { BroadcastIncompatible } {
-    let dst_rank = target.rank
-    if dst_rank < l.rank {
-        fail BroadcastIncompatible {
-            src_rank: l.rank,
-            dst_rank,
-            axis: 0,
-            src_dim: 0,
-            dst_dim: 0,
-        }
-    }
-    let pad = dst_rank - l.rank
-    let shape: [u64; 8] = [0; 8]
-    let strides: [u64; 8] = [0; 8]
-    let i: u64 = 0
-    while i < dst_rank {
-        let td = target.shape[i]
-        if i < pad {
-            shape[i] = td
-            strides[i] = 0
-        } else {
-            let src_i = i - pad
-            let sd = l.shape[src_i]
-            if sd == td {
-                shape[i] = td
-                strides[i] = l.strides[src_i]
-            } else if sd == 1 {
-                shape[i] = td
-                strides[i] = 0
-            } else {
-                fail BroadcastIncompatible {
-                    src_rank: l.rank,
-                    dst_rank,
-                    axis: i,
-                    src_dim: sd,
-                    dst_dim: td,
-                }
-            }
-        }
-        i += 1
-    }
-    let numel = compute_numel(dst_rank, shape)
-    let contiguous = compute_contiguous(dst_rank, numel, shape, strides)
-    Layout {
-        rank: dst_rank,
-        offset: l.offset,
-        numel,
-        shape,
-        strides,
-        contiguous,
-    }
+    broadcast_to_arr(l, target.rank, target.shape)?
 }
 
 // Output packed Layout after reducing `l` along `axis` (with optional `keepdim`).
@@ -733,14 +732,6 @@ pub fn layout_reduce_axis(
     }
 }
 
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds } {
-    let l = layout_contiguous([2, 3, 4])?
-    layout_flat_index(l, [1, 2, 3])?
-}
-
-
-
 pub fn layout_clone(l: Layout) -> Layout {
     Layout {
         rank: l.rank,
@@ -750,32 +741,4 @@ pub fn layout_clone(l: Layout) -> Layout {
         strides: l.strides,
         contiguous: l.contiguous,
     }
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_views_chain() -> u64 fails {
-    RankOverflow,
-    AxisOutOfBounds,
-    SliceOutOfBounds,
-    BroadcastIncompatible,
-    ShapeMismatch,
-    NonContiguousView,
-    InvalidPermute,
-    CannotSqueezeNonUnitDim,
-    IndexOutOfBounds,
-} {
-    let base = layout_contiguous([2, 3])?
-    let t = layout_transpose(base, 0, 1)?
-    let s = layout_slice(base, 1, 1, 2, 1)?
-    let b = layout_broadcast_to(layout_contiguous([3])?, [2, 3])?
-    let v = layout_view(base, [3, 2])?
-    let p = layout_permute(base, [1, 0])?
-    let u = layout_unsqueeze(p, 1)?
-    let sq = layout_squeeze(u, 1)?
-    let alias_bit: u64 = if layout_has_zero_stride(b) && !layout_has_zero_stride(sq) { 1 } else { 0 }
-    layout_flat_index(t, [2, 1])?
-        + layout_flat_index(s, [1, 0])?
-        + layout_flat_index(b, [1, 2])?
-        + layout_flat_index(v, [2, 1])?
-        + alias_bit
 }

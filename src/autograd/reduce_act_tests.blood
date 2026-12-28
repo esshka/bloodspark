@@ -1,5 +1,15 @@
 namespace bloodspark.autograd.reduce_act
 
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
 test "PyTorch golden oracle for reductions, activations, softmax, and log_softmax (f64 + f32)" {
     let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
     let tape = bloodspark.autograd.tape_with_capacity(128)

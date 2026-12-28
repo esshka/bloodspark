@@ -4,7 +4,7 @@ namespace bloodspark.tensor
 // Unified N-D Tensor Struct & Constructors (f32 + f64)
 //
 // Tensor is a lightweight handle `{ id: StorageId, dtype: DType, layout: Layout }`.
-// Raw buffers live in `StoragePool`; zero-copy views () only change `layout`.
+// Raw buffers live in `StoragePool`; zero-copy views only change `layout`.
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -106,6 +106,13 @@ pub fn tensor_from_slice_f64(
     Tensor { id, dtype: .F64, layout }
 }
 
+priv fn seed_rng() -> std.rand.Rng needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    std.rand.seeded(seed)
+}
+
 // Standard normal N(0, 1) tensor using Blood's explicit `needs { std.sys.Random }` effect.
 // Zero hidden global RNG state: swap in a seeded layer via `provide` for bit-identical runs.
 pub fn tensor_randn_f32(
@@ -113,10 +120,7 @@ pub fn tensor_randn_f32(
     dims: [u64],
 ) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
     let layout = bloodspark.layout.layout_contiguous(dims)?
-    let raw = std.sys.Random.bytes(8)?
-    let r = std.bytes.Reader.new(raw)
-    let seed = r.u64_le() ?? 0
-    let rng = std.rand.seeded(seed)
+    let rng = seed_rng()?
     let span = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
@@ -131,10 +135,7 @@ pub fn tensor_randn_f64(
     dims: [u64],
 ) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
     let layout = bloodspark.layout.layout_contiguous(dims)?
-    let raw = std.sys.Random.bytes(8)?
-    let r = std.bytes.Reader.new(raw)
-    let seed = r.u64_le() ?? 0
-    let rng = std.rand.seeded(seed)
+    let rng = seed_rng()?
     let span = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
@@ -339,15 +340,6 @@ pub fn tensor_reshape(
     }
 }
 
-// Deterministic seeded Random layer for reproducible tests
-priv layer TestSeededRandom(seed: u64): std.sys.Random {
-    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        std.rand.stream_bytes(seed, n)
-    }
-}
-
-
-
 // Zero-copy shallow handle copy (shares the exact same `StorageId` in `StoragePool`).
 // Unlike PyTorch's `x.clone()`, this does NOT allocate or copy buffer elements — it
 // duplicates the lightweight `{ id, dtype, layout }` descriptor because `Tensor` is non-`Copy`.
@@ -397,10 +389,7 @@ pub fn tensor_rand_f32(
     dims: [u64],
 ) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
     let layout = bloodspark.layout.layout_contiguous(dims)?
-    let raw = std.sys.Random.bytes(8)?
-    let r = std.bytes.Reader.new(raw)
-    let seed = r.u64_le() ?? 0
-    let rng = std.rand.seeded(seed)
+    let rng = seed_rng()?
     let span = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
@@ -415,10 +404,7 @@ pub fn tensor_rand_f64(
     dims: [u64],
 ) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
     let layout = bloodspark.layout.layout_contiguous(dims)?
-    let raw = std.sys.Random.bytes(8)?
-    let r = std.bytes.Reader.new(raw)
-    let seed = r.u64_le() ?? 0
-    let rng = std.rand.seeded(seed)
+    let rng = seed_rng()?
     let span = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
@@ -555,33 +541,4 @@ pub fn tensor_item_f64(
     }
     let data = bloodspark.storage.pool_slice_f64(pool, t.id)?
     data[t.layout.offset]
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_views_and_contig_loop(
-    mut pool: bloodspark.storage.StoragePool,
-    base: Tensor,
-    mark: bloodspark.storage.StorageMark,
-    steps: u64,
-) -> f32 fails {
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.SliceOutOfBounds,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.ShapeMismatch,
-    bloodspark.layout.NonContiguousView,
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-} {
-    let acc: f32 = 0.0
-    let s: u64 = 0
-    while s < steps {
-        let t = tensor_transpose(base, 0, 2)?
-        let sl = tensor_slice(t, 1, 1, 2, 1)?
-        let r = tensor_reshape(mut pool, sl, [4, 4])?
-        let raw = tensor_data_f32(pool, r)?
-        acc += raw[0] + raw[15]
-        bloodspark.storage.pool_reset(mut pool, mark)
-        s += 1
-    }
-    acc
 }

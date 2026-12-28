@@ -3,6 +3,65 @@ namespace bloodspark.ops.reduce
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reduce_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    x32: bloodspark.tensor.Tensor,
+    x64: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    EmptyReduction,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let s32 = tensor_sum(mut pool, x32)?
+        let m32 = tensor_mean(mut pool, x32)?
+        let x32_max = tensor_max(mut pool, x32)?
+        let a0 = tensor_sum_axis(mut pool, x32, 0, false)?
+        let a1 = tensor_mean_axis(mut pool, x32, 1, true)?
+        let mx0 = tensor_max_axis(mut pool, x32, 0, false)?
+        let s64 = tensor_sum(mut pool, x64)?
+        let a64 = tensor_sum_axis(mut pool, x64, 0, false)?
+
+        acc += bloodspark.tensor.tensor_get_f32(pool, s32, [])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f32(pool, m32, [])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f32(pool, x32_max, [])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f32(pool, a0, [0])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f32(pool, a1, [0, 0])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f32(pool, mx0, [0])?.to_f64()
+        acc += bloodspark.tensor.tensor_get_f64(pool, s64, [])?
+        acc += bloodspark.tensor.tensor_get_f64(pool, a64, [0])?
+
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_argmax_step(
+    pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    mut buf: [u64],
+) -> u64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    EmptyReduction,
+} {
+    let full_idx = tensor_argmax(pool, x)?
+    tensor_argmax_axis_into(pool, x, 1, mut buf)?
+    full_idx + buf[0]
+}
+
 test "pkg/verify proves sum(sum_axis(x, axis, false)) == sum(x) and max(max_axis(x, axis, false)) == max(x)" {
     let trials_done: u64 = 0
 
@@ -45,9 +104,9 @@ test "pkg/verify proves sum(sum_axis(x, axis, false)) == sum(x) and max(max_axis
             let ax_mx64 = tensor_max_axis(mut pool, x64_tr, ax, false)?
             let nested_mx64 = bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, ax_mx64)?, [])?
 
-            let s32_ok = abs_f32(nested_s32 - full_s32) < 1e-4
+            let s32_ok = std.f32.abs(nested_s32 - full_s32) < 1e-4
             let mx32_ok = nested_mx32 == full_mx32
-            let s64_ok = abs_f64(nested_s64 - full_s64) < 1e-11
+            let s64_ok = std.f64.abs(nested_s64 - full_s64) < 1e-11
             let mx64_ok = nested_mx64 == full_mx64
             s32_ok && mx32_ok && s64_ok && mx64_ok
         } catch {
@@ -189,8 +248,8 @@ test "full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty
     let mx70 = tensor_max(mut pool, t70)?
     assert s70.layout.rank == 0 && s70.layout.numel == 1
     // sum_{i=0}^{69} (i - 20) = 69*70/2 - 1400 = 2415 - 1400 = 1015.0
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s70, [])? - 1015.0) < 1e-4
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, m70, [])? - 14.5) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s70, [])? - 1015.0) < 1e-4
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, m70, [])? - 14.5) < 1e-5
     assert bloodspark.tensor.tensor_get_f32(pool, mx70, [])? == 49.0
 
     // 2. 39-element all-negative f64 (hits 4x unrolled 16-wide + 4-wide + scalar tail)
@@ -205,8 +264,8 @@ test "full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty
     let m39 = tensor_mean(mut pool, t39)?
     let mx39 = tensor_max(mut pool, t39)?
     // sum_{j=0}^{38} (j - 50) = 38*39/2 - 1950 = 741 - 1950 = -1209.0
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s39, [])? - (-1209.0)) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, m39, [])? - (-31.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, s39, [])? - (-1209.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, m39, [])? - (-31.0)) < 1e-12
     assert bloodspark.tensor.tensor_get_f64(pool, mx39, [])? == -12.0
 
     // 3. 0-D scalar tensor
@@ -231,8 +290,8 @@ test "full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty
     let t3d = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], mat24)?
     let tr = bloodspark.tensor.tensor_transpose(t3d, 0, 2)?
     assert !tr.layout.contiguous
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, tensor_sum(mut pool, tr)?, [])? - 276.0) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, tensor_mean(mut pool, tr)?, [])? - 11.5) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, tensor_sum(mut pool, tr)?, [])? - 276.0) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, tensor_mean(mut pool, tr)?, [])? - 11.5) < 1e-12
     assert bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, tr)?, [])? == 23.0
 
     // Broadcast view (stride == 0 on inner axis): [3, 1] -> [3, 5]
@@ -240,7 +299,7 @@ test "full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty
     let b_view = bloodspark.tensor.tensor_broadcast_to(b_src, [3, 5])?
     assert !b_view.layout.contiguous
     // sum = 5 * (-2.0 + 4.5 + 1.5) = 20.0
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, tensor_sum(mut pool, b_view)?, [])? - 20.0) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, tensor_sum(mut pool, b_view)?, [])? - 20.0) < 1e-5
     assert bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, b_view)?, [])? == 4.5
 }
 
@@ -262,10 +321,10 @@ test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and 
     let mn_d0 = tensor_mean_axis(mut pool, m32, 0, false)?
     assert s_d0.layout.rank == 1 && s_d0.layout.shape[0] == 18
     assert s_d0_kd.layout.rank == 2 && s_d0_kd.layout.shape[0] == 1 && s_d0_kd.layout.shape[1] == 18
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0, [0])? - (-32.0)) < 1e-5
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0, [17])? - 36.0) < 1e-5
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0_kd, [0, 17])? - 36.0) < 1e-5
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, mn_d0, [0])? - (-8.0)) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s_d0, [0])? - (-32.0)) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s_d0, [17])? - 36.0) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s_d0_kd, [0, 17])? - 36.0) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, mn_d0, [0])? - (-8.0)) < 1e-5
     assert bloodspark.tensor.tensor_get_f32(pool, mx_d0, [0])? == 19.0
     assert bloodspark.tensor.tensor_get_f32(pool, mx_d0, [17])? == 36.0
 
@@ -273,8 +332,8 @@ test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and 
     let mx_d1_kd = tensor_max_axis(mut pool, m32, 1, true)?
     assert s_d1.layout.rank == 1 && s_d1.layout.shape[0] == 4
     assert mx_d1_kd.layout.rank == 2 && mx_d1_kd.layout.shape[0] == 4 && mx_d1_kd.layout.shape[1] == 1
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d1, [0])? - (-477.0)) < 1e-4
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d1, [3])? - 495.0) < 1e-4
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s_d1, [0])? - (-477.0)) < 1e-4
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, s_d1, [3])? - 495.0) < 1e-4
     assert bloodspark.tensor.tensor_get_f32(pool, mx_d1_kd, [0, 0])? == -18.0
     assert bloodspark.tensor.tensor_get_f32(pool, mx_d1_kd, [3, 0])? == 36.0
 
@@ -291,14 +350,14 @@ test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and 
     let mx64_0 = tensor_max_axis(mut pool, m64, 0, false)?
     let s64_1 = tensor_sum_axis(mut pool, m64, 1, false)?
     let mx64_1 = tensor_max_axis(mut pool, m64, 1, false)?
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_0, [0])? - (-135.0)) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_0, [8])? - (-95.0)) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [0])? - (-27.0)) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [8])? - (-19.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, s64_0, [0])? - (-135.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, s64_0, [8])? - (-95.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [0])? - (-27.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [8])? - (-19.0)) < 1e-12
     assert bloodspark.tensor.tensor_get_f64(pool, mx64_0, [0])? == -9.0
     assert bloodspark.tensor.tensor_get_f64(pool, mx64_0, [8])? == -1.0
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_1, [0])? - (-369.0)) < 1e-12
-    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_1, [4])? - (-45.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, s64_1, [0])? - (-369.0)) < 1e-12
+    assert std.f64.abs(bloodspark.tensor.tensor_get_f64(pool, s64_1, [4])? - (-45.0)) < 1e-12
     assert bloodspark.tensor.tensor_get_f64(pool, mx64_1, [0])? == -37.0
     assert bloodspark.tensor.tensor_get_f64(pool, mx64_1, [4])? == -1.0
 
@@ -322,8 +381,8 @@ test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and 
     assert bloodspark.tensor.tensor_get_f32(pool, r1, [0, 0, 0])? == 12.0
     assert bloodspark.tensor.tensor_get_f32(pool, r1, [1, 0, 3])? == 57.0
     assert r2.layout.rank == 2 && r2.layout.shape[0] == 2 && r2.layout.shape[1] == 3
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, r2, [0, 0])? - 1.5) < 1e-5
-    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, r2, [1, 2])? - 21.5) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, r2, [0, 0])? - 1.5) < 1e-5
+    assert std.f32.abs(bloodspark.tensor.tensor_get_f32(pool, r2, [1, 2])? - 21.5) < 1e-5
     assert r2_max.layout.rank == 3 && r2_max.layout.shape[2] == 1
     assert bloodspark.tensor.tensor_get_f32(pool, r2_max, [0, 0, 0])? == 3.0
     assert bloodspark.tensor.tensor_get_f32(pool, r2_max, [1, 2, 0])? == 23.0
@@ -351,8 +410,8 @@ test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and 
         assert ds_v.len() == ds_c.len()
         let p: u64 = 0
         while p < ds_v.len() {
-            assert abs_f32(ds_v[p] - ds_c[p]) < 1e-5
-            assert abs_f32(dmn_v[p] - dmn_c[p]) < 1e-5
+            assert std.f32.abs(ds_v[p] - ds_c[p]) < 1e-5
+            assert std.f32.abs(dmn_v[p] - dmn_c[p]) < 1e-5
             assert dmx_v[p] == dmx_c[p]
             p += 1
         }

@@ -340,23 +340,3 @@ pub fn linear_eval(
         mm
     }
 }
-
-// ---------------------------------------------------------------------------
-// 
-// ---------------------------------------------------------------------------
-
-priv layer TestSeededRandom(seed: u64): std.sys.Random {
-    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        std.rand.stream_bytes(seed, n)
-    }
-}
-
-priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}

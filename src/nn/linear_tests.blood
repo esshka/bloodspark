@@ -3,6 +3,22 @@ namespace bloodspark.nn
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+priv layer TestSeededRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
 test "pkg/verify Linear shape, bound, and bias-gradient invariants across random dims" {
     let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
     let mark = bloodspark.storage.pool_mark(pool)

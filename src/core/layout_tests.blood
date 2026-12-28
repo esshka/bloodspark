@@ -302,3 +302,62 @@ test "layout_view matches PyTorch computeStride on view-compatible non-contiguou
     }
     assert caught == true
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds } {
+    let l = layout_contiguous([2, 3, 4])?
+    layout_flat_index(l, [1, 2, 3])?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_views_chain() -> u64 fails {
+    RankOverflow,
+    AxisOutOfBounds,
+    SliceOutOfBounds,
+    BroadcastIncompatible,
+    ShapeMismatch,
+    NonContiguousView,
+    InvalidPermute,
+    CannotSqueezeNonUnitDim,
+    IndexOutOfBounds,
+} {
+    let base = layout_contiguous([2, 3])?
+    let t = layout_transpose(base, 0, 1)?
+    let s = layout_slice(base, 1, 1, 2, 1)?
+    let b = layout_broadcast_to(layout_contiguous([3])?, [2, 3])?
+    let v = layout_view(base, [3, 2])?
+    let p = layout_permute(base, [1, 0])?
+    let u = layout_unsqueeze(p, 1)?
+    let sq = layout_squeeze(u, 1)?
+    let alias_bit: u64 = if layout_has_zero_stride(b) && !layout_has_zero_stride(sq) { 1 } else { 0 }
+    layout_flat_index(t, [2, 1])?
+        + layout_flat_index(s, [1, 0])?
+        + layout_flat_index(b, [1, 2])?
+        + layout_flat_index(v, [2, 1])?
+        + alias_bit
+}
+
+test "layout_scalar, layout_same_shape, and axis outer/inner products" {
+    let s = layout_scalar()
+    assert s.rank == 0 && s.numel == 1 && s.offset == 0 && s.contiguous == true
+    assert s == layout_contiguous([])?
+
+    let a = layout_contiguous([2, 3, 4])?
+    let b = layout_transpose(layout_contiguous([3, 2, 4])?, 0, 1)?
+    let c = layout_contiguous([2, 3])?
+    let d = layout_contiguous([2, 4, 3])?
+    assert layout_same_shape(a, b) == true
+    assert layout_same_shape(a, c) == false
+    assert layout_same_shape(a, d) == false
+
+    assert layout_axis_outer_prod(a, 0) == 1
+    assert layout_axis_outer_prod(a, 1) == 2
+    assert layout_axis_outer_prod(a, 2) == 6
+    assert layout_axis_outer_prod(a, 3) == 24
+
+    assert layout_axis_inner_prod(a, 0) == 12
+    assert layout_axis_inner_prod(a, 1) == 4
+    assert layout_axis_inner_prod(a, 2) == 1
+    assert layout_axis_inner_prod(a, 3) == 1
+    assert layout_axis_inner_prod(s, 0) == 1
+}

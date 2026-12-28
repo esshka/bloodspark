@@ -175,44 +175,6 @@ pub fn var_log_softmax(
 // Internal Helpers for VJP Kernels
 // ===========================================================================
 
-priv fn stable_sigmoid_f32(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + std.f32.exp(-x))
-    } else {
-        let e = std.f32.exp(x)
-        e / (1.0 + e)
-    }
-}
-
-priv fn stable_sigmoid_f64(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + std.f64.exp(-x))
-    } else {
-        let e = std.f64.exp(x)
-        e / (1.0 + e)
-    }
-}
-
-priv fn axis_outer_prod(l: bloodspark.layout.Layout, axis: u64) -> u64 {
-    let acc: u64 = 1
-    let i: u64 = 0
-    while i < axis {
-        acc = acc * l.shape[i]
-        i += 1
-    }
-    acc
-}
-
-priv fn axis_inner_prod(l: bloodspark.layout.Layout, axis: u64) -> u64 {
-    let acc: u64 = 1
-    let i = axis + 1
-    while i < l.rank {
-        acc = acc * l.shape[i]
-        i += 1
-    }
-    acc
-}
-
 priv fn vjp_max_f32(
     mut pool: bloodspark.storage.StoragePool,
     x: bloodspark.tensor.Tensor,
@@ -317,9 +279,9 @@ priv fn vjp_max_axis_f32(
     let ob = o_span.base + oc.layout.offset
     let db = d_span.base + dc.layout.offset
 
-    let outer = axis_outer_prod(xc.layout, axis)
+    let outer = bloodspark.layout.layout_axis_outer_prod(xc.layout, axis)
     let axis_len = xc.layout.shape[axis]
-    let inner = axis_inner_prod(xc.layout, axis)
+    let inner = bloodspark.layout.layout_axis_inner_prod(xc.layout, axis)
 
     let o: u64 = 0
     while o < outer {
@@ -379,9 +341,9 @@ priv fn vjp_max_axis_f64(
     let ob = o_span.base + oc.layout.offset
     let db = d_span.base + dc.layout.offset
 
-    let outer = axis_outer_prod(xc.layout, axis)
+    let outer = bloodspark.layout.layout_axis_outer_prod(xc.layout, axis)
     let axis_len = xc.layout.shape[axis]
-    let inner = axis_inner_prod(xc.layout, axis)
+    let inner = bloodspark.layout.layout_axis_inner_prod(xc.layout, axis)
 
     let o: u64 = 0
     while o < outer {
@@ -610,7 +572,7 @@ priv fn vjp_silu_f32(
     }
     while i < n {
         let xv = pool.f32_slab[xb + i]
-        let s = stable_sigmoid_f32(xv)
+        let s = bloodspark.ops.activation.scalar_sigmoid_f32(xv)
         pool.f32_slab[dst.base + i] = pool.f32_slab[db + i] * s * (1.0 + xv * (1.0 - s))
         i += 1
     }
@@ -637,7 +599,7 @@ priv fn vjp_silu_f64(
     let i: u64 = 0
     while i < n {
         let xv = pool.f64_slab[xb + i]
-        let s = stable_sigmoid_f64(xv)
+        let s = bloodspark.ops.activation.scalar_sigmoid_f64(xv)
         pool.f64_slab[dst.base + i] = pool.f64_slab[db + i] * s * (1.0 + xv * (1.0 - s))
         i += 1
     }
@@ -688,7 +650,6 @@ pub fn vjp_max(
 }
 
 pub fn vjp_sum_axis(
-    mut pool: bloodspark.storage.StoragePool,
     x: bloodspark.tensor.Tensor,
     dout: bloodspark.tensor.Tensor,
     axis: u64,
@@ -698,7 +659,6 @@ pub fn vjp_sum_axis(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
-    let _ = pool.f32_slab.len()
     let d_layout = if keepdim {
         bloodspark.layout.layout_clone(dout.layout)
     } else {
@@ -860,18 +820,4 @@ pub fn vjp_log_softmax(
     let p = bloodspark.ops.unary.tensor_exp(mut pool, out)?
     let ps = bloodspark.ops.elemwise.tensor_mul(mut pool, p, s)?
     bloodspark.ops.elemwise.tensor_sub(mut pool, dout, ps)?
-}
-
-// ===========================================================================
-// PyTorch Golden Oracle (f64 + f32) & Max Tie-Splitting
-// ===========================================================================
-
-priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
 }

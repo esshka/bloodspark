@@ -3,6 +3,58 @@ namespace bloodspark.autograd
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_elemwise_bwd_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    mut grads: GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    a_t: bloodspark.tensor.Tensor,
+    b_t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    NonScalarBackward,
+    InvalidNodeId,
+    MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    tape_reset(mut tape)
+    let a = tape_param(mut tape, a_t)
+    let b = tape_param(mut tape, b_t)
+    let t1 = var_add(mut pool, mut tape, a, b)?
+    let t2 = var_sub(mut pool, mut tape, a, b)?
+    let t3 = var_mul(mut pool, mut tape, t1, t2)?
+    let t3s = var_mul_scalar_f32(mut pool, mut tape, t3, 0.1)?
+    let t4 = var_exp(mut pool, mut tape, t3s)?
+    let loss = var_sum(mut pool, mut tape, t4)?
+    tape_backward_into(mut pool, tape, loss, mut grads)?
+    let ga = grad_of(grads, a)?
+    let ga_slice = bloodspark.tensor.tensor_data_f32(pool, ga)?
+    let v = ga_slice[0]
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    v
+}
+
+priv fn poly_exp_scalar(v: f64) -> f64 {
+    v * v + std.f64.exp(0.3 * v)
+}
+
 test "pkg/verify finite-diff check on fan-out polynomial + transcendental graph" {
     let pool = bloodspark.storage.pool_with_capacity(64, 64, 4096)
     let mark = bloodspark.storage.pool_mark(pool)

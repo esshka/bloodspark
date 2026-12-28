@@ -3,6 +3,29 @@ namespace bloodspark.optim
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_adamw_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    param: bloodspark.tensor.Tensor,
+    grad: bloodspark.tensor.Tensor,
+    mut state: AdamWParamState,
+    cfg: AdamWConfig,
+    steps: u64,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+    ParamGradMismatch,
+} {
+    let i: u64 = 0
+    while i < steps {
+        adamw_step_param(mut pool, param, grad, mut state, cfg)?
+        i += 1
+    }
+    let p_data = bloodspark.tensor.tensor_data_f32(pool, param)?
+    p_data[0]
+}
+
 test "pkg/verify SIMD-vs-scalar parity across arbitrary lengths and decoupled decay law" {
     let trials_done: u64 = 0
     verify.property(verify.TrialOptions { trials: 50, name: "s2_3_3_optim_simd_laws" }) { mut t =>

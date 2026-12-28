@@ -1,5 +1,24 @@
 namespace bloodspark.storage
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_step_loop(mut pool: StoragePool, mark: StorageMark, steps: u64) -> f32 fails {
+    InvalidStorageId,
+    DtypeMismatch,
+} {
+    let acc: f32 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let tmp32 = pool_alloc_fill_f32(mut pool, 64, 1.5)
+        let tmp64 = pool_alloc_fill_f64(mut pool, 32, 2.25)
+        let s32 = pool_slice_f32(pool, tmp32)?
+        let s64 = pool_slice_f64(pool, tmp64)?
+        acc += s32[0] + s64[0].to_f32()
+        pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
 test "StoragePool O(1) mark/reset achieves 0 heap allocs across 50 steps & catches stale handles" {
     let pool = pool_with_capacity(16, 256, 128)
     // Persistent weights allocated BEFORE mark

@@ -268,16 +268,6 @@ priv fn resolve_meta(pool: StoragePool, id: StorageId) -> StorageMeta fails { In
     meta
 }
 
-pub fn pool_dtype(pool: StoragePool, id: StorageId) -> DType fails { InvalidStorageId } {
-    let meta = resolve_meta(pool, id)?
-    meta.dtype
-}
-
-pub fn pool_len(pool: StoragePool, id: StorageId) -> u64 fails { InvalidStorageId } {
-    let meta = resolve_meta(pool, id)?
-    meta.len
-}
-
 // Validate a StorageId + dtype and return its slab span `{ id, base, len }` for direct backend kernels.
 pub fn pool_resolve_f32(
     pool: StoragePool,
@@ -539,23 +529,4 @@ pub fn pool_materialize_strided_f64(
     }
 
     push_entry(mut pool, .F64, dst_base, len)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn zero_alloc_step_loop(mut pool: StoragePool, mark: StorageMark, steps: u64) -> f32 fails {
-    InvalidStorageId,
-    DtypeMismatch,
-} {
-    let acc: f32 = 0.0
-    let s: u64 = 0
-    while s < steps {
-        let tmp32 = pool_alloc_fill_f32(mut pool, 64, 1.5)
-        let tmp64 = pool_alloc_fill_f64(mut pool, 32, 2.25)
-        let s32 = pool_slice_f32(pool, tmp32)?
-        let s64 = pool_slice_f64(pool, tmp64)?
-        acc += s32[0] + s64[0].to_f32()
-        pool_reset(mut pool, mark)
-        s += 1
-    }
-    acc
 }

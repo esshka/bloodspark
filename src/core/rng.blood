@@ -26,7 +26,3 @@ pub layer SeededRandom(seed: u64): std.sys.Random {
         std.rand.stream_bytes(sub_seed, n)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Stateful Independence + Bit-Exact Reproducibility
-// ---------------------------------------------------------------------------

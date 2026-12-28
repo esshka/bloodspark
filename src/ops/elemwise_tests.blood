@@ -3,6 +3,41 @@ namespace bloodspark.ops.elemwise
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_elemwise_steps(
+    mut pool: bloodspark.storage.StoragePool,
+    a32: bloodspark.tensor.Tensor,
+    b32: bloodspark.tensor.Tensor,
+    bias32: bloodspark.tensor.Tensor,
+    a64: bloodspark.tensor.Tensor,
+    b64: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let sum32 = tensor_add(mut pool, a32, b32)?
+        let shifted32 = tensor_add(mut pool, sum32, bias32)?
+        let scaled32 = tensor_mul(mut pool, shifted32, a32)?
+
+        let diff64 = tensor_sub(mut pool, a64, b64)?
+        let quot64 = tensor_div(mut pool, diff64, b64)?
+
+        let d32 = bloodspark.tensor.tensor_data_f32(pool, scaled32)?
+        let d64 = bloodspark.tensor.tensor_data_f64(pool, quot64)?
+        acc += d32[0].to_f64() + d32[18].to_f64() + d64[0] + d64[12]
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
 test "pkg/verify commutativity and distributivity across 100 random shapes" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
     let mark = bloodspark.storage.pool_mark(pool)

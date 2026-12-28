@@ -22,17 +22,6 @@ pub struct EmptyReduction {
     pub numel: u64
 }
 
-priv fn scalar_layout() -> bloodspark.layout.Layout {
-    bloodspark.layout.Layout {
-        rank: 0,
-        offset: 0,
-        numel: 1,
-        shape: [0; 8],
-        strides: [0; 8],
-        contiguous: true,
-    }
-}
-
 priv fn fill_f32(mut slab: [f32], start: u64, n: u64, val: f32) {
     let v = std.simd.f32x8.splat(val)
     let i: u64 = 0
@@ -1023,26 +1012,6 @@ priv fn cpu_max_axis_strided_f64(
     }
 }
 
-priv fn axis_outer_prod(layout: bloodspark.layout.Layout, axis: u64) -> u64 {
-    let prod: u64 = 1
-    let i: u64 = 0
-    while i < axis {
-        prod = prod * layout.shape[i]
-        i += 1
-    }
-    prod
-}
-
-priv fn axis_inner_prod(layout: bloodspark.layout.Layout, axis: u64) -> u64 {
-    let prod: u64 = 1
-    let i: u64 = axis + 1
-    while i < layout.rank {
-        prod = prod * layout.shape[i]
-        i += 1
-    }
-    prod
-}
-
 // ---------------------------------------------------------------------------
 // Public Tensor API: Full-Tensor Reductions (return 0-D scalar Tensor)
 // ---------------------------------------------------------------------------
@@ -1064,7 +1033,7 @@ priv fn sum_full_f32(
     }
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
     pool.f32_slab[dst.base] = total
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: bloodspark.layout.layout_scalar() }
 }
 
 priv fn sum_full_f64(
@@ -1084,7 +1053,7 @@ priv fn sum_full_f64(
     }
     let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
     pool.f64_slab[dst.base] = total
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_scalar() }
 }
 
 pub fn tensor_sum(
@@ -1119,7 +1088,7 @@ priv fn mean_full_f32(
     }
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
     pool.f32_slab[dst.base] = total / x.layout.numel.to_f32()
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: bloodspark.layout.layout_scalar() }
 }
 
 priv fn mean_full_f64(
@@ -1141,7 +1110,7 @@ priv fn mean_full_f64(
     }
     let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
     pool.f64_slab[dst.base] = total / x.layout.numel.to_f64()
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_scalar() }
 }
 
 pub fn tensor_mean(
@@ -1177,7 +1146,7 @@ priv fn max_full_f32(
     }
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
     pool.f32_slab[dst.base] = best
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: bloodspark.layout.layout_scalar() }
 }
 
 priv fn max_full_f64(
@@ -1199,7 +1168,7 @@ priv fn max_full_f64(
     }
     let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
     pool.f64_slab[dst.base] = best
-    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_scalar() }
 }
 
 pub fn tensor_max(
@@ -1240,8 +1209,8 @@ priv fn sum_axis_f32(
         return bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
     }
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1279,8 +1248,8 @@ priv fn sum_axis_f64(
         return bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
     }
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1336,8 +1305,8 @@ priv fn mean_axis_f32(
     }
     let denom = axis_len.to_f32()
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1378,8 +1347,8 @@ priv fn mean_axis_f64(
     }
     let denom = axis_len.to_f64()
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1437,8 +1406,8 @@ priv fn max_axis_f32(
         return bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
     }
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1476,8 +1445,8 @@ priv fn max_axis_f64(
         return bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
     }
     if x.layout.contiguous {
-        let outer = axis_outer_prod(x.layout, axis)
-        let inner = axis_inner_prod(x.layout, axis)
+        let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+        let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
         let src_start = src_span.base + x.layout.offset
         if inner == 1 {
             let o: u64 = 0
@@ -1961,8 +1930,8 @@ priv fn argmax_axis_fill_unchecked(
                 return
             }
             if x.layout.contiguous {
-                let outer = axis_outer_prod(x.layout, axis)
-                let inner = axis_inner_prod(x.layout, axis)
+                let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+                let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
                 let src_start = span.base + x.layout.offset
                 if inner == 1 {
                     let o: u64 = 0
@@ -1986,8 +1955,8 @@ priv fn argmax_axis_fill_unchecked(
                 return
             }
             if x.layout.contiguous {
-                let outer = axis_outer_prod(x.layout, axis)
-                let inner = axis_inner_prod(x.layout, axis)
+                let outer = bloodspark.layout.layout_axis_outer_prod(x.layout, axis)
+                let inner = bloodspark.layout.layout_axis_inner_prod(x.layout, axis)
                 let src_start = span.base + x.layout.offset
                 if inner == 1 {
                     let o: u64 = 0
@@ -2059,80 +2028,4 @@ pub fn tensor_argmax_axis(
     }
     argmax_axis_fill_unchecked(pool, x, axis, out_layout.numel, mut out)?
     out
-}
-
-// ---------------------------------------------------------------------------
-// Tests (T1 - T3)
-// ---------------------------------------------------------------------------
-
-priv fn abs_f32(x: f32) -> f32 {
-    if x < 0.0 { -x } else { x }
-}
-
-priv fn abs_f64(x: f64) -> f64 {
-    if x < 0.0 { -x } else { x }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_reduce_loop(
-    mut pool: bloodspark.storage.StoragePool,
-    x32: bloodspark.tensor.Tensor,
-    x64: bloodspark.tensor.Tensor,
-    mark: bloodspark.storage.StorageMark,
-    steps: u64,
-) -> f64 fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.IndexOutOfBounds,
-    EmptyReduction,
-} {
-    let acc: f64 = 0.0
-    let s: u64 = 0
-    while s < steps {
-        let s32 = tensor_sum(mut pool, x32)?
-        let m32 = tensor_mean(mut pool, x32)?
-        let x32_max = tensor_max(mut pool, x32)?
-        let a0 = tensor_sum_axis(mut pool, x32, 0, false)?
-        let a1 = tensor_mean_axis(mut pool, x32, 1, true)?
-        let mx0 = tensor_max_axis(mut pool, x32, 0, false)?
-        let s64 = tensor_sum(mut pool, x64)?
-        let a64 = tensor_sum_axis(mut pool, x64, 0, false)?
-
-        acc += bloodspark.tensor.tensor_get_f32(pool, s32, [])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f32(pool, m32, [])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f32(pool, x32_max, [])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f32(pool, a0, [0])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f32(pool, a1, [0, 0])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f32(pool, mx0, [0])?.to_f64()
-        acc += bloodspark.tensor.tensor_get_f64(pool, s64, [])?
-        acc += bloodspark.tensor.tensor_get_f64(pool, a64, [0])?
-
-        bloodspark.storage.pool_reset(mut pool, mark)
-        s += 1
-    }
-    acc
-}
-
-
-
-
-
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_argmax_step(
-    pool: bloodspark.storage.StoragePool,
-    x: bloodspark.tensor.Tensor,
-    mut buf: [u64],
-) -> u64 fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.ShapeMismatch,
-    EmptyReduction,
-} {
-    let full_idx = tensor_argmax(pool, x)?
-    tensor_argmax_axis_into(pool, x, 1, mut buf)?
-    full_idx + buf[0]
 }

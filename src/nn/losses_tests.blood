@@ -3,6 +3,89 @@ namespace bloodspark.losses
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_ce_bwd_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    logits_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+) -> f32 fails {
+    InvalidLogitsRank,
+    TargetLengthMismatch,
+    TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let logits = bloodspark.autograd.tape_param(mut tape, logits_t)
+    let loss = cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let g_t = bloodspark.autograd.grad_of(grads, logits)?
+    let g_c = bloodspark.tensor.tensor_contiguous(mut pool, g_t)?
+    let g_slice = bloodspark.tensor.tensor_data_f32(pool, g_c)?
+    let v = g_slice[0]
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_huber_bwd_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    step_mark: bloodspark.storage.StorageMark,
+    pred_t: bloodspark.tensor.Tensor,
+    targ_t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    InvalidLossDelta,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let p = bloodspark.autograd.tape_param(mut tape, pred_t)
+    let t = bloodspark.autograd.tape_const(mut tape, targ_t)
+    let loss = huber_loss(mut pool, mut tape, p, t, 0.15)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let g_t = bloodspark.autograd.grad_of(grads, p)?
+    let g_c = bloodspark.tensor.tensor_contiguous(mut pool, g_t)?
+    let g_slice = bloodspark.tensor.tensor_data_f32(pool, g_c)?
+    let v = g_slice[0]
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+    v
+}
+
 test "pkg/verify shift-invariance and non-negativity of cross_entropy_indices" {
     let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
     let mark = bloodspark.storage.pool_mark(pool)

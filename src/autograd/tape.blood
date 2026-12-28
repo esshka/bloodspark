@@ -115,10 +115,6 @@ pub struct GradStore {
 // Stack-copy helpers (Tensor/Layout are intentionally non-Copy for borrow perf)
 // ---------------------------------------------------------------------------
 
-pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
-    bloodspark.layout.layout_clone(l)
-}
-
 pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
     bloodspark.tensor.tensor_clone(t)
 }
@@ -436,20 +432,6 @@ pub fn grad_of(store: GradStore, v: Var) -> bloodspark.tensor.Tensor fails { Mis
 // Broadcast Un-broadcasting (`sum_to_shape`) & Zero-Copy Scalar Broadcast
 // ---------------------------------------------------------------------------
 
-priv fn shapes_equal(a: bloodspark.layout.Layout, b: bloodspark.layout.Layout) -> bool {
-    if a.rank != b.rank {
-        return false
-    }
-    let i: u64 = 0
-    while i < a.rank {
-        if a.shape[i] != b.shape[i] {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
 // Zero-copy broadcast of a 0-D scalar tensor to match `target` shape (stride-0 view).
 pub fn broadcast_scalar_to_layout(
     scalar: bloodspark.tensor.Tensor,
@@ -481,7 +463,7 @@ pub fn sum_to_shape(
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.AxisOutOfBounds,
 } {
-    if shapes_equal(grad.layout, target) {
+    if bloodspark.layout.layout_same_shape(grad.layout, target) {
         return tensor_clone(grad)
     }
     if target.rank == 0 {
@@ -972,7 +954,7 @@ pub fn tape_backward_into(
                 },
                 .SumAxis => {
                     if in0_rg {
-                        let g0 = bloodspark.autograd.reduce_act.vjp_sum_axis(mut pool, tape.nodes[idx].saved0, dout, tape.nodes[idx].axis0, tape.nodes[idx].keepdim)?
+                        let g0 = bloodspark.autograd.reduce_act.vjp_sum_axis(tape.nodes[idx].saved0, dout, tape.nodes[idx].axis0, tape.nodes[idx].keepdim)?
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },
@@ -1135,63 +1117,4 @@ pub fn tape_backward(
     let store = grad_store_with_capacity(tape.used)
     tape_backward_into(mut pool, tape, loss, mut store)?
     store
-}
-
-// ---------------------------------------------------------------------------
-// PyTorch Golden Parity, Fan-out, Zero-Alloc @budget,
-// and pkg/verify Finite-Difference Property Check
-// ---------------------------------------------------------------------------
-
-priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn warmed_elemwise_bwd_step(
-    mut pool: bloodspark.storage.StoragePool,
-    mut tape: Tape,
-    mut grads: GradStore,
-    step_mark: bloodspark.storage.StorageMark,
-    a_t: bloodspark.tensor.Tensor,
-    b_t: bloodspark.tensor.Tensor,
-) -> f32 fails {
-    NonScalarBackward,
-    InvalidNodeId,
-    MissingGrad,
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.NonContiguousView,
-    bloodspark.layout.CannotSqueezeNonUnitDim,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-} {
-    tape_reset(mut tape)
-    let a = tape_param(mut tape, a_t)
-    let b = tape_param(mut tape, b_t)
-    let t1 = var_add(mut pool, mut tape, a, b)?
-    let t2 = var_sub(mut pool, mut tape, a, b)?
-    let t3 = var_mul(mut pool, mut tape, t1, t2)?
-    let t3s = var_mul_scalar_f32(mut pool, mut tape, t3, 0.1)?
-    let t4 = var_exp(mut pool, mut tape, t3s)?
-    let loss = var_sum(mut pool, mut tape, t4)?
-    tape_backward_into(mut pool, tape, loss, mut grads)?
-    let ga = grad_of(grads, a)?
-    let ga_slice = bloodspark.tensor.tensor_data_f32(pool, ga)?
-    let v = ga_slice[0]
-    bloodspark.storage.pool_reset(mut pool, step_mark)
-    v
-}
-
-
-
-priv fn poly_exp_scalar(v: f64) -> f64 {
-    v * v + std.f64.exp(0.3 * v)
 }

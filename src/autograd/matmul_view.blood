@@ -430,39 +430,6 @@ pub fn vjp_permute_packed(
     }
 }
 
-// Public zero-copy inverse-permute VJP (does not touch `StoragePool`).
-pub fn vjp_permute(
-    dout: bloodspark.tensor.Tensor,
-    order: [u64],
-) -> bloodspark.tensor.Tensor fails {
-    bloodspark.layout.InvalidPermute,
-} {
-    let rank = dout.layout.rank
-    if order.len() != rank {
-        fail bloodspark.layout.InvalidPermute {
-            rank,
-            got_len: order.len(),
-            bad_axis: 0,
-        }
-    }
-    let seen: [bool; 8] = [false; 8]
-    let i: u64 = 0
-    while i < rank {
-        let ax = order[i]
-        if ax >= rank || seen[ax] {
-            fail bloodspark.layout.InvalidPermute {
-                rank,
-                got_len: order.len(),
-                bad_axis: ax,
-            }
-        }
-        seen[ax] = true
-        i += 1
-    }
-    let packed_inv = pack_inv_perm(order, rank)
-    vjp_permute_packed(dout, packed_inv, rank)
-}
-
 priv fn slice_copy_chunk_f32(mut slab: [f32], src_pos: u64, dst_pos: u64, n: u64) {
     let i: u64 = 0
     while i + 8 <= n {
@@ -612,57 +579,4 @@ pub fn vjp_slice(
             bloodspark.tensor.Tensor { id: dst_id, dtype: .F64, layout: out_layout }
         },
     }
-}
-
-// ---------------------------------------------------------------------------
-// PyTorch Golden Oracle (f64 tol=1e-12, f32 tol=1e-5)
-// ---------------------------------------------------------------------------
-
-priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-priv fn abs_diff_f32(a: f32, b: f32) -> f32 {
-    let d = a - b
-    if d < 0.0 { -d } else { d }
-}
-
-
-
-@budget(max_heap_allocs: 0)
-priv fn warmed_permute_slice_dot_step(
-    mut pool: bloodspark.storage.StoragePool,
-    mut tape: bloodspark.autograd.Tape,
-    mut grads: bloodspark.autograd.GradStore,
-    mark: bloodspark.storage.StorageMark,
-    x_t: bloodspark.tensor.Tensor,
-    v_t: bloodspark.tensor.Tensor,
-) -> f32 fails {
-    bloodspark.autograd.NonScalarBackward,
-    bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.SliceOutOfBounds,
-    bloodspark.layout.InvalidPermute,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.NonContiguousView,
-    bloodspark.layout.CannotSqueezeNonUnitDim,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-} {
-    bloodspark.autograd.tape_reset(mut tape)
-    let x = bloodspark.autograd.tape_param(mut tape, x_t)
-    let v = bloodspark.autograd.tape_param(mut tape, v_t)
-    let p = var_permute(mut tape, x, [1, 0])?
-    let s = var_slice(mut tape, p, 0, 1, 2, 1)?
-    let mv = var_matmul(mut pool, mut tape, s, v)?
-    let loss = var_matmul(mut pool, mut tape, mv, mv)?
-    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
-    let gx_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, x)?)?
-    let g0 = bloodspark.tensor.tensor_data_f32(pool, gx_c)?[0]
-    bloodspark.storage.pool_reset(mut pool, mark)
-    g0
 }

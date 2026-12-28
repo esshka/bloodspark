@@ -807,14 +807,6 @@ pub fn sgd_new(cfg: SgdConfig) -> Sgd {
     }
 }
 
-pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd {
-    Sgd {
-        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
-        states: Vec.with_capacity<SgdParamState>(cap),
-        cfg,
-    }
-}
-
 pub fn sgd_add_param(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: Sgd,
@@ -917,14 +909,6 @@ pub fn adamw_new(cfg: AdamWConfig) -> AdamW {
     }
 }
 
-pub fn adamw_with_capacity(cfg: AdamWConfig, cap: u64) -> AdamW {
-    AdamW {
-        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
-        states: Vec.with_capacity<AdamWParamState>(cap),
-        cfg,
-    }
-}
-
 pub fn adamw_add_param(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: AdamW,
@@ -1021,32 +1005,4 @@ pub fn adamw_step_tape(
         i += 1
     }
     stepped
-}
-
-// ---------------------------------------------------------------------------
-// Tests (T1-T3): PyTorch Golden Oracles, @budget Zero-Alloc, Error Guards,
-//                and pkg/verify SIMD-vs-Scalar Property Checks
-// ---------------------------------------------------------------------------
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_adamw_loop(
-    mut pool: bloodspark.storage.StoragePool,
-    param: bloodspark.tensor.Tensor,
-    grad: bloodspark.tensor.Tensor,
-    mut state: AdamWParamState,
-    cfg: AdamWConfig,
-    steps: u64,
-) -> f32 fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.NonContiguousView,
-    ParamGradMismatch,
-} {
-    let i: u64 = 0
-    while i < steps {
-        adamw_step_param(mut pool, param, grad, mut state, cfg)?
-        i += 1
-    }
-    let p_data = bloodspark.tensor.tensor_data_f32(pool, param)?
-    p_data[0]
 }

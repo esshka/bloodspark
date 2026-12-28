@@ -114,23 +114,6 @@ pub struct Checkpoint {
     pub meta_u64: Vec<NamedMetaU64>
 }
 
-priv fn clone_tensor_handle(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
-    let l = t.layout
-    let layout = bloodspark.layout.Layout {
-        rank: l.rank,
-        shape: l.shape,
-        strides: l.strides,
-        offset: l.offset,
-        numel: l.numel,
-        contiguous: l.contiguous,
-    }
-    bloodspark.tensor.Tensor {
-        id: t.id,
-        dtype: t.dtype,
-        layout,
-    }
-}
-
 pub fn checkpoint_new() -> Checkpoint {
     Checkpoint {
         tensors: Vec.new<NamedTensor>(),
@@ -143,7 +126,7 @@ pub fn checkpoint_add_tensor(
     name: str,
     tensor: bloodspark.tensor.Tensor,
 ) {
-    ckpt.tensors.push(NamedTensor { name: name.clone(), tensor: clone_tensor_handle(tensor) })
+    ckpt.tensors.push(NamedTensor { name: name.clone(), tensor: bloodspark.tensor.tensor_clone(tensor) })
 }
 
 pub fn checkpoint_add_meta_u64(
@@ -159,9 +142,9 @@ pub fn checkpoint_add_linear(
     prefix: str,
     layer: bloodspark.nn.Linear,
 ) {
-    ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: clone_tensor_handle(layer.weight) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: bloodspark.tensor.tensor_clone(layer.weight) })
     if layer.has_bias {
-        ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: clone_tensor_handle(layer.bias) })
+        ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: bloodspark.tensor.tensor_clone(layer.bias) })
     } else {
         ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.has_bias", value: 0 })
     }
@@ -172,8 +155,8 @@ pub fn checkpoint_add_adamw_state(
     prefix: str,
     state: bloodspark.optim.AdamWParamState,
 ) {
-    ckpt.tensors.push(NamedTensor { name: "$prefix.m", tensor: clone_tensor_handle(state.m) })
-    ckpt.tensors.push(NamedTensor { name: "$prefix.v", tensor: clone_tensor_handle(state.v) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.m", tensor: bloodspark.tensor.tensor_clone(state.m) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.v", tensor: bloodspark.tensor.tensor_clone(state.v) })
     ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.step", value: state.step })
 }
 
@@ -182,7 +165,7 @@ pub fn checkpoint_add_sgd_state(
     prefix: str,
     state: bloodspark.optim.SgdParamState,
 ) {
-    ckpt.tensors.push(NamedTensor { name: "$prefix.velocity", tensor: clone_tensor_handle(state.velocity) })
+    ckpt.tensors.push(NamedTensor { name: "$prefix.velocity", tensor: bloodspark.tensor.tensor_clone(state.velocity) })
     let stepped: u64 = if state.has_stepped { 1 } else { 0 }
     ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.has_stepped", value: stepped })
 }
@@ -194,7 +177,7 @@ pub fn checkpoint_get_tensor(
     let i: u64 = 0
     while i < ckpt.tensors.len() {
         if ckpt.tensors[i].name == name {
-            return clone_tensor_handle(ckpt.tensors[i].tensor)
+            return bloodspark.tensor.tensor_clone(ckpt.tensors[i].tensor)
         }
         i += 1
     }
