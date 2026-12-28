@@ -4,6 +4,16 @@ End-to-end training benchmarks for three small coordinate MLPs used in real-time
 
 Runner: `benchmarks/.venv/bin/python benchmarks/neural_shaders/run.py --tag <label>` (verifies 10-step exact-weight lockstep parity `< 1e-5` before timing).
 
+## Files
+
+| File | Description |
+| :--- | :--- |
+| [`train.blood`](./train.blood) | BloodSpark training harness for `SkyNet`, `CloudNet`, and `TerrainNet` |
+| [`bench_pytorch.py`](./bench_pytorch.py) | Matched PyTorch CPU baseline and 10-step lockstep parity reference |
+| [`export_data.py`](./export_data.py) | Dataset exporter for the coordinate-MLP benchmark inputs |
+| [`run.py`](./run.py) | Orchestrator verifying parity, running timings, and recording results |
+| [`results.json`](./results.json) | Recorded benchmark outputs and progression history |
+
 ## Workloads
 
 | Model | Architecture | Params | Activations | Loss | Optimizer & Schedule | Batch × Epochs |

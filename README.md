@@ -98,6 +98,7 @@ NumPy runs a handwritten backward pass over OpenBLAS (`1T`); PyTorch uses MKL (`
 - [`examples/`](./examples/README.md) — regression and MNIST classifiers
 - [`tests/`](./tests/) — PyTorch/NumPy numerical parity, `pkg/verify` finite-difference gradient checks, and integration suites
 - [`benchmarks/`](./benchmarks/README.md) — reproducible benchmarks across Blood, C, Rust, `candle`, NumPy, and PyTorch
+- [`scripts/`](./scripts/) — `verify_release.sh` release gate and `parity/` live PyTorch differential harness
 - [`docs/roadmap.md`](./docs/roadmap.md) — current boundaries, remaining kernel gaps, and planned milestones
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) & [`AGENTS.md`](./AGENTS.md) — contributor workflow and coding-agent rules
 

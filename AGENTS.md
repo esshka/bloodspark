@@ -14,6 +14,7 @@ Instructions for coding agents working in **BloodSpark**.
   ```sh
   benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step
   ```
+- **Live PyTorch parity diff:** `benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py`
 
 ## Codebase Map
 
@@ -23,7 +24,7 @@ Instructions for coding agents working in **BloodSpark**.
 - `src/autograd/` — reverse-mode `Tape`, `GradStore`, VJPs, and `f64` finite-difference `gradcheck`
 - `src/nn/` — `Linear`, losses (`mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_indices`), `Sgd` & `AdamW`
 - `src/io/` — atomic SHA-256 `BSPK` v1 binary checkpoints
-- `tests/` & `src/**/*_tests.blood` — unit, PyTorch/NumPy parity, `pkg/verify` property, and integration tests
+- `tests/` (`api/`, `integration/`, `invariants/`, `language/`, `parity/`) & `src/**/*_tests.blood` — unit, PyTorch/NumPy parity, `pkg/verify` property, and integration tests
 
 ## Hard Invariants
 

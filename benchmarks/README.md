@@ -2,6 +2,13 @@
 
 Reproducible benchmarks comparing **BloodSpark** against **C**, **Rust**, **Rust `candle`**, **NumPy**, and **PyTorch CPU** under matched strict-IEEE-754 compiler flags (no `-ffast-math`).
 
+## Layout
+
+- `run.py` & `results.jsonl` — micro-benchmark runner and recorded historical results
+- `blood/`, `c/`, `rust/`, `python/`, `candle/` — per-engine micro-benchmark implementations (plus `candle` MNIST)
+- `mnist/` — 5-epoch MNIST runner, PyTorch/NumPy script, and `results.json`
+- `neural_shaders/` — coordinate-MLP training benchmarks and `results.json`
+
 ## Methodology
 
 - **Compiler flags (`x86_64` Linux):**
