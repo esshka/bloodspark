@@ -1,0 +1,649 @@
+namespace bloodspark_examples.mnist
+
+// ---------------------------------------------------------------------------
+// S3.1.2: Pure-Blood MNIST Digit Classifier (784 -> 128 -> 10 MLP)
+//
+// End-to-end pure-Blood deep learning proof:
+//   - Parses raw MNIST IDX binary files directly via `needs { std.sys.Fs }`
+//     (zero Python, zero C/FFI, zero external runtime dependencies).
+//   - Trains a 784 -> 128 -> 10 ReLU MLP with fused `cross_entropy_indices`
+//     and multi-parameter `AdamW` at `@budget(max_heap_allocs: 0)` per step.
+//   - Saves a SHA-256 verified atomic `BSPK` checkpoint, reloads it into a
+//     fresh `StoragePool`, and proves bit-exact held-out test accuracy.
+//
+// Setup: `./examples/fetch_mnist.sh data/mnist`
+// Run  : `blood run bloodspark_examples.mnist.main --release`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidIdxMagic {
+    pub expected: u32
+    pub found: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidIdxDimensions {
+    pub rows: u32
+    pub cols: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TruncatedIdxFile {
+    pub expected_bytes: u64
+    pub actual_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidLabel {
+    pub index: u64
+    pub value: u8
+}
+
+pub struct MnistImages {
+    pub count: u64
+    pub rows: u64
+    pub cols: u64
+    pub pixels: Vec<f32>
+}
+
+pub struct MnistDataset {
+    pub train_x: MnistImages
+    pub train_y: Vec<u64>
+    pub test_x: MnistImages
+    pub test_y: Vec<u64>
+}
+
+pub struct EvalSummary {
+    pub correct: u64
+    pub total: u64
+    pub accuracy_pct: f64
+    pub first_logit_bits: u32
+    pub first_preds: Vec<u64>
+}
+
+priv fn read_be_u32(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u32() << 24
+    let b1 = buf[off + 1].to_u32() << 16
+    let b2 = buf[off + 2].to_u32() << 8
+    let b3 = buf[off + 3].to_u32()
+    b0 | b1 | b2 | b3
+}
+
+pub fn decode_idx_images(
+    raw: [u8],
+) -> MnistImages fails { InvalidIdxMagic, InvalidIdxDimensions, TruncatedIdxFile } {
+    if raw.len() < 16 {
+        fail TruncatedIdxFile { expected_bytes: 16, actual_bytes: raw.len() }
+    }
+    let magic = read_be_u32(raw, 0)
+    if magic != 2051 {
+        fail InvalidIdxMagic { expected: 2051, found: magic }
+    }
+    let count = read_be_u32(raw, 4).to_u64()
+    let rows = read_be_u32(raw, 8)
+    let cols = read_be_u32(raw, 12)
+    if rows == 0 || cols == 0 {
+        fail InvalidIdxDimensions { rows: rows, cols: cols }
+    }
+    let total_pixels = count * rows.to_u64() * cols.to_u64()
+    let expected = 16 + total_pixels
+    if raw.len() < expected {
+        fail TruncatedIdxFile { expected_bytes: expected, actual_bytes: raw.len() }
+    }
+
+    let inv_255: f32 = 1.0 / 255.0
+    let pixels = Vec.with_capacity<f32>(total_pixels)
+    let i: u64 = 0
+    while i < total_pixels {
+        pixels.push(raw[16 + i].to_f32() * inv_255)
+        i += 1
+    }
+
+    MnistImages {
+        count: count,
+        rows: rows.to_u64(),
+        cols: cols.to_u64(),
+        pixels: pixels,
+    }
+}
+
+pub fn decode_idx_labels(
+    raw: [u8],
+    num_classes: u8,
+) -> Vec<u64> fails { InvalidIdxMagic, TruncatedIdxFile, InvalidLabel } {
+    if raw.len() < 8 {
+        fail TruncatedIdxFile { expected_bytes: 8, actual_bytes: raw.len() }
+    }
+    let magic = read_be_u32(raw, 0)
+    if magic != 2049 {
+        fail InvalidIdxMagic { expected: 2049, found: magic }
+    }
+    let count = read_be_u32(raw, 4).to_u64()
+    let expected = 8 + count
+    if raw.len() < expected {
+        fail TruncatedIdxFile { expected_bytes: expected, actual_bytes: raw.len() }
+    }
+
+    let labels = Vec.with_capacity<u64>(count)
+    let i: u64 = 0
+    while i < count {
+        let v = raw[8 + i]
+        if v >= num_classes {
+            fail InvalidLabel { index: i, value: v }
+        }
+        labels.push(v.to_u64())
+        i += 1
+    }
+    labels
+}
+
+pub fn load_mnist_dataset(
+    data_dir: str,
+) -> MnistDataset needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    InvalidIdxMagic,
+    InvalidIdxDimensions,
+    TruncatedIdxFile,
+    InvalidLabel,
+} {
+    let tr_img_raw = std.sys.Fs.read("${data_dir}/train-images-idx3-ubyte")?
+    let tr_lbl_raw = std.sys.Fs.read("${data_dir}/train-labels-idx1-ubyte")?
+    let te_img_raw = std.sys.Fs.read("${data_dir}/t10k-images-idx3-ubyte")?
+    let te_lbl_raw = std.sys.Fs.read("${data_dir}/t10k-labels-idx1-ubyte")?
+
+    let train_x = decode_idx_images(tr_img_raw)?
+    let train_y = decode_idx_labels(tr_lbl_raw, 10)?
+    let test_x = decode_idx_images(te_img_raw)?
+    let test_y = decode_idx_labels(te_lbl_raw, 10)?
+
+    MnistDataset {
+        train_x: train_x,
+        train_y: train_y,
+        test_x: test_x,
+        test_y: test_y,
+    }
+}
+
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+priv fn shuffle_indices(mut perm: Vec<u64>, mut rng_state: u64) {
+    let n = perm.len()
+    if n <= 1 {
+        return
+    }
+    let i = n - 1
+    while i > 0 {
+        let r = splitmix64_next(mut rng_state) % (i + 1)
+        let tmp = perm[i]
+        perm[i] = perm[r]
+        perm[r] = tmp
+        i -= 1
+    }
+}
+
+priv fn gather_batch(
+    mut pool: bloodspark.storage.StoragePool,
+    src_pixels: [f32],
+    src_labels: [u64],
+    dst_base: u64,
+    mut dst_labels: Vec<u64>,
+    feat_dim: u64,
+    perm: [u64],
+    start: u64,
+    count: u64,
+) {
+    let r: u64 = 0
+    while r < count {
+        let idx = perm[start + r]
+        dst_labels[r] = src_labels[idx]
+        let src_row = idx * feat_dim
+        let dst_row = dst_base + r * feat_dim
+        let c: u64 = 0
+        while c < feat_dim {
+            pool.f32_slab[dst_row + c] = src_pixels[src_row + c]
+            c += 1
+        }
+        r += 1
+    }
+}
+
+priv fn copy_sequential_batch(
+    mut pool: bloodspark.storage.StoragePool,
+    src_pixels: [f32],
+    dst_base: u64,
+    feat_dim: u64,
+    start: u64,
+    count: u64,
+) {
+    let total = count * feat_dim
+    let src_off = start * feat_dim
+    let i: u64 = 0
+    while i < total {
+        pool.f32_slab[dst_base + i] = src_pixels[src_off + i]
+        i += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mnist_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    bx_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let x = bloodspark.tape_const(mut tape, bx_t)
+    let v1 = bloodspark.linear_bind(mut tape, l1)
+    let v2 = bloodspark.linear_bind(mut tape, l2)
+
+    let z1 = bloodspark.linear_forward(mut pool, mut tape, v1, x)?
+    let h1 = bloodspark.var_relu(mut pool, mut tape, z1)?
+    let logits = bloodspark.linear_forward(mut pool, mut tape, v2, h1)?
+    let loss = bloodspark.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, mark)
+    loss_val
+}
+
+pub fn eval_mnist_accuracy(
+    mut pool: bloodspark.storage.StoragePool,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    imgs: [f32],
+    labels: [u64],
+    feat_dim: u64,
+    batch_size: u64,
+) -> EvalSummary fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    let n = labels.len()
+    let outer_mark = bloodspark.pool_mark(pool)
+    let bx_full = bloodspark.zeros_f32(mut pool, [batch_size, feat_dim])?
+    let bx_base = pool.entries[bx_full.id.index].base
+    let batch_mark = bloodspark.pool_mark(pool)
+
+    let correct: u64 = 0
+    let first_logit_bits: u32 = 0
+    let first_preds = Vec.with_capacity<u64>(8)
+    let offset: u64 = 0
+    while offset < n {
+        let rem = n - offset
+        let bs = if rem < batch_size { rem } else { batch_size }
+        copy_sequential_batch(mut pool, imgs, bx_base, feat_dim, offset, bs)
+        let bx = bloodspark.slice(bx_full, 0, 0, bs, 1)?
+
+        let z1 = bloodspark.linear_eval(mut pool, l1, bx)?
+        let h1 = bloodspark.relu(mut pool, z1)?
+        let logits = bloodspark.linear_eval(mut pool, l2, h1)?
+        let preds = bloodspark.argmax_axis(pool, logits, 1)?
+
+        if offset == 0 {
+            let logits_s = bloodspark.data_f32(pool, logits)?
+            first_logit_bits = std.f32.to_bits(logits_s[0])
+        }
+
+        let r: u64 = 0
+        while r < bs {
+            let p = preds[r]
+            if offset + r < 8 {
+                first_preds.push(p)
+            }
+            if p == labels[offset + r] {
+                correct += 1
+            }
+            r += 1
+        }
+        bloodspark.pool_reset(mut pool, batch_mark)
+        offset += bs
+    }
+    bloodspark.pool_reset(mut pool, outer_mark)
+
+    let acc_pct = 100.0 * correct.to_f64() / n.to_f64()
+    EvalSummary {
+        correct: correct,
+        total: n,
+        accuracy_pct: acc_pct,
+        first_logit_bits: first_logit_bits,
+        first_preds: first_preds,
+    }
+}
+
+priv fn print_ascii_digit(
+    pixels: [f32],
+    idx: u64,
+    true_lbl: u64,
+    pred_lbl: u64,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let base = idx * 784
+    std.sys.Stdio.write_out("  Test #${idx}: true=${true_lbl} pred=${pred_lbl}\n")?
+    // Downsample 28x28 -> 14x14 (2x2 average) for compact terminal preview
+    let r: u64 = 0
+    while r < 28 {
+        std.sys.Stdio.write_out("    ")?
+        let c: u64 = 0
+        while c < 28 {
+            let p00 = pixels[base + r * 28 + c]
+            let p01 = pixels[base + r * 28 + c + 1]
+            let p10 = pixels[base + (r + 1) * 28 + c]
+            let p11 = pixels[base + (r + 1) * 28 + c + 1]
+            let avg = 0.25 * (p00 + p01 + p10 + p11)
+            let ch = if avg > 0.65 {
+                "##"
+            } else if avg > 0.35 {
+                "++"
+            } else if avg > 0.12 {
+                ".."
+            } else {
+                "  "
+            }
+            std.sys.Stdio.write_out(ch)?
+            c += 2
+        }
+        std.sys.Stdio.write_out("\n")?
+        r += 2
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let data_dir = if args.len() > 0 { args[0] } else { "data/mnist" }
+    let epochs: u64 = if args.len() > 1 {
+        try {
+            std.num.parse_u64(args[1])?
+        } catch {
+            std.Malformed => 5,
+            std.Overflow => 5,
+        }
+    } else {
+        5
+    }
+
+    let ok = try {
+        std.sys.Stdio.write_out("=== BloodSpark Pure-Blood MNIST Classifier (v0.1) ===\n")?
+        std.sys.Stdio.write_out("Loading IDX files from '${data_dir}' via needs { std.sys.Fs } ...\n")?
+
+        let t_load = std.perf.now_ns()
+        let ds = load_mnist_dataset(data_dir)?
+        let load_ms = (std.perf.now_ns() - t_load).to_f64() / 1e6
+        let feat_dim = ds.train_x.rows * ds.train_x.cols
+        std.sys.Stdio.write_out(
+            "Loaded ${ds.train_x.count} train / ${ds.test_x.count} test images (${ds.train_x.rows}x${ds.train_x.cols}) in ${load_ms} ms\n\n"
+        )?
+
+        let batch_size: u64 = 64
+        let hidden_dim: u64 = 128
+        let num_classes: u64 = 10
+
+        // Arena sized for parameters + AdamW moments + 1 reusable batch + forward/backward temps (~4 MB)
+        let pool = bloodspark.pool_with_capacity(512, 1048576, 4096)
+        let tape = bloodspark.tape_with_capacity(128)
+        let grads = bloodspark.grad_store_with_capacity(128)
+
+        let (l1, l2) = provide { bloodspark.rng.SeededRandom(42) } {
+            let a = bloodspark.linear_init_f32(mut pool, feat_dim, hidden_dim)?
+            let b = bloodspark.linear_init_f32(mut pool, hidden_dim, num_classes)?
+            (a, b)
+        }
+
+        let cfg = bloodspark.adamw_default(1e-3)
+        cfg.weight_decay = 1e-4
+        let opt = bloodspark.adamw_new(cfg)
+        bloodspark.adamw_add_linear(mut pool, mut opt, l1)?
+        bloodspark.adamw_add_linear(mut pool, mut opt, l2)?
+
+        let bx_full = bloodspark.zeros_f32(mut pool, [batch_size, feat_dim])?
+        let bx_base = pool.entries[bx_full.id.index].base
+        let batch_targets = Vec.with_capacity<u64>(batch_size)
+        let bi: u64 = 0
+        while bi < batch_size {
+            batch_targets.push(0)
+            bi += 1
+        }
+        let step_mark = bloodspark.pool_mark(pool)
+
+        let n_train = ds.train_x.count
+        let perm = Vec.with_capacity<u64>(n_train)
+        let pi: u64 = 0
+        while pi < n_train {
+            perm.push(pi)
+            pi += 1
+        }
+
+        std.sys.Stdio.write_out("Training 784 -> 128 -> 10 ReLU MLP (AdamW lr=1e-3, bs=${batch_size}, epochs=${epochs}, 0 heap allocs/step):\n")?
+
+        let rng_state: u64 = 42
+        let total_train_t0 = std.perf.now_ns()
+        let last_eval = EvalSummary {
+            correct: 0,
+            total: 0,
+            accuracy_pct: 0.0,
+            first_logit_bits: 0,
+            first_preds: Vec.with_capacity<u64>(0),
+        }
+
+        let ep: u64 = 0
+        while ep < epochs {
+            let ep_t0 = std.perf.now_ns()
+            shuffle_indices(mut perm, mut rng_state)
+
+            let loss_sum: f64 = 0.0
+            let steps: u64 = 0
+            let i: u64 = 0
+            while i < n_train {
+                let rem = n_train - i
+                let bs = if rem < batch_size { rem } else { batch_size }
+                gather_batch(
+                    mut pool,
+                    ds.train_x.pixels.view_of(),
+                    ds.train_y.view_of(),
+                    bx_base,
+                    mut batch_targets,
+                    feat_dim,
+                    perm.view_of(),
+                    i,
+                    bs,
+                )
+                let bx = bloodspark.slice(bx_full, 0, 0, bs, 1)?
+                let loss = mnist_train_step(
+                    mut pool,
+                    mut tape,
+                    mut grads,
+                    mut opt,
+                    l1,
+                    l2,
+                    bx,
+                    batch_targets[0..bs],
+                    step_mark,
+                )?
+                loss_sum += loss.to_f64()
+                steps += 1
+                i += bs
+            }
+            let ep_ms = (std.perf.now_ns() - ep_t0).to_f64() / 1e6
+            let avg_loss = loss_sum / steps.to_f64()
+
+            last_eval = eval_mnist_accuracy(
+                mut pool,
+                l1,
+                l2,
+                ds.test_x.pixels.view_of(),
+                ds.test_y.view_of(),
+                feat_dim,
+                256,
+            )?
+            std.sys.Stdio.write_out(
+                "  Epoch ${ep + 1}/${epochs} | train_loss=${avg_loss} | test_acc=${last_eval.accuracy_pct}% (${last_eval.correct}/${last_eval.total}) | ${ep_ms} ms\n"
+            )?
+            ep += 1
+        }
+        let total_s = (std.perf.now_ns() - total_train_t0).to_f64() / 1e9
+        std.sys.Stdio.write_out("Total train+eval time: ${total_s} s\n\n")?
+
+        // Save SHA-256 verified BSPK checkpoint and reload into a fresh StoragePool
+        let ckpt_path = "${data_dir}/mnist_mlp.bspk"
+        let ckpt = bloodspark.checkpoint_new()
+        bloodspark.checkpoint_add_linear(mut ckpt, "l1", l1)
+        bloodspark.checkpoint_add_linear(mut ckpt, "l2", l2)
+        bloodspark.checkpoint_add_adamw(mut ckpt, "opt", opt)
+        bloodspark.checkpoint_add_meta_u64(mut ckpt, "epochs", epochs)
+        bloodspark.save_checkpoint(pool, ckpt_path, ckpt)?
+
+        let pool2 = bloodspark.pool_with_capacity(256, 1048576, 1024)
+        let loaded = bloodspark.load_checkpoint(mut pool2, ckpt_path)?
+        let l1_r = bloodspark.checkpoint_get_linear(loaded, "l1")?
+        let l2_r = bloodspark.checkpoint_get_linear(loaded, "l2")?
+        let loaded_epochs = bloodspark.checkpoint_get_meta_u64(loaded, "epochs")?
+        let reload_eval = eval_mnist_accuracy(
+            mut pool2,
+            l1_r,
+            l2_r,
+            ds.test_x.pixels.view_of(),
+            ds.test_y.view_of(),
+            feat_dim,
+            256,
+        )?
+        let exact_match = reload_eval.correct == last_eval.correct
+            && reload_eval.first_logit_bits == last_eval.first_logit_bits
+            && loaded_epochs == epochs
+
+        std.sys.Stdio.write_out("Checkpoint round-trip ('${ckpt_path}', SHA-256 verified):\n")?
+        std.sys.Stdio.write_out(
+            "  Reloaded test_acc=${reload_eval.accuracy_pct}% (${reload_eval.correct}/${reload_eval.total}) | logit0_bits=${reload_eval.first_logit_bits} | exact=${exact_match}\n\n"
+        )?
+
+        // Visual ASCII preview of first 3 held-out MNIST test digits
+        std.sys.Stdio.write_out("Held-out test predictions (3 real MNIST digits):\n")?
+        let di: u64 = 0
+        while di < 3 {
+            print_ascii_digit(ds.test_x.pixels.view_of(), di, ds.test_y[di], reload_eval.first_preds[di])?
+            di += 1
+        }
+
+        exact_match && reload_eval.accuracy_pct >= 96.0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("MNIST run failed (hint: run `./examples/fetch_mnist.sh data/mnist` first)")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "S3.1.2 (T1/T2): IDX parser + 0-alloc MNIST MLP step + BSPK checkpoint reload bit-exactness" {
+    // 1. Verify IDX image & label binary decoders on synthetic big-endian buffers
+    let img_buf: [u8; 24] = [
+        0, 0, 8, 3,    // magic = 2051
+        0, 0, 0, 2,    // count = 2
+        0, 0, 0, 2,    // rows  = 2
+        0, 0, 0, 2,    // cols  = 2
+        0, 255, 128, 64,
+        255, 0, 0, 255,
+    ]
+    let imgs = decode_idx_images(img_buf[0..24])?
+    assert imgs.count == 2 && imgs.rows == 2 && imgs.cols == 2 && imgs.pixels.len() == 8
+    assert imgs.pixels[0] == 0.0 && imgs.pixels[1] == 1.0 && imgs.pixels[4] == 1.0
+
+    let lbl_buf: [u8; 10] = [
+        0, 0, 8, 1,    // magic = 2049
+        0, 0, 0, 2,    // count = 2
+        3, 7,
+    ]
+    let lbls = decode_idx_labels(lbl_buf[0..10], 10)?
+    assert lbls.len() == 2 && lbls[0] == 3 && lbls[1] == 7
+
+    // 2. Offline synthetic 10-class MLP training under @budget(max_heap_allocs: 0) + BSPK round-trip
+    let pool = bloodspark.pool_with_capacity(256, 131072, 1024)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+    let (l1, l2) = provide { bloodspark.rng.SeededRandom(99) } {
+        let a = bloodspark.linear_init_f32(mut pool, 16, 32)?
+        let b = bloodspark.linear_init_f32(mut pool, 32, 10)?
+        (a, b)
+    }
+    let opt = bloodspark.adamw_new(bloodspark.adamw_default(0.02))
+    bloodspark.adamw_add_linear(mut pool, mut opt, l1)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, l2)?
+
+    // 20 cleanly separable 10-class prototypes
+    let x_vec = Vec.with_capacity<f32>(20 * 16)
+    let y_vec = Vec.with_capacity<u64>(20)
+    let i: u64 = 0
+    while i < 20 {
+        let cls = i % 10
+        y_vec.push(cls)
+        let f: u64 = 0
+        while f < 16 {
+            let v: f32 = if f == cls { 1.0 } else { 0.0 }
+            x_vec.push(v)
+            f += 1
+        }
+        i += 1
+    }
+    let bx = bloodspark.from_slice_f32(mut pool, [20, 16], x_vec.view_of())?
+    let mark = bloodspark.pool_mark(pool)
+
+    let first_loss = mnist_train_step(mut pool, mut tape, mut grads, mut opt, l1, l2, bx, y_vec.view_of(), mark)?
+    let last_loss = first_loss
+    let s: u64 = 0
+    while s < 25 {
+        last_loss = mnist_train_step(mut pool, mut tape, mut grads, mut opt, l1, l2, bx, y_vec.view_of(), mark)?
+        s += 1
+    }
+    assert last_loss < first_loss
+
+    let e1 = eval_mnist_accuracy(mut pool, l1, l2, x_vec.view_of(), y_vec.view_of(), 16, 10)?
+    assert e1.correct == 20
+
+    // Encode -> decode into fresh StoragePool and verify bit-exact accuracy & logits
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_linear(mut ckpt, "l1", l1)
+    bloodspark.checkpoint_add_linear(mut ckpt, "l2", l2)
+    let raw = bloodspark.encode_checkpoint(pool, ckpt)?
+
+    let pool2 = bloodspark.pool_with_capacity(256, 131072, 1024)
+    let dec = bloodspark.decode_checkpoint(mut pool2, raw)?
+    let l1_r = bloodspark.checkpoint_get_linear(dec, "l1")?
+    let l2_r = bloodspark.checkpoint_get_linear(dec, "l2")?
+    let e2 = eval_mnist_accuracy(mut pool2, l1_r, l2_r, x_vec.view_of(), y_vec.view_of(), 16, 10)?
+    assert e2.correct == e1.correct
+    assert e2.first_logit_bits == e1.first_logit_bits
+}
