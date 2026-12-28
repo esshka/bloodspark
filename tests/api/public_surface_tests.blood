@@ -209,3 +209,21 @@ test "public bloodspark.* nn losses, linear_f64, sgd, and sgd checkpoints" {
     bloodspark.checkpoint_restore_sgd_param(decoded, "sgd", mut opt2, e_restored)?
     assert opt2.states.len() == 3
 }
+
+test "public bloodspark.* pool_dtype, pool_len, sgd_with_capacity, and adamw_with_capacity" {
+    let pool = bloodspark.pool_with_capacity(16, 64, 64)
+    let t32 = bloodspark.zeros_f32(mut pool, [2, 3])?
+    let t64 = bloodspark.ones_f64(mut pool, [4])?
+    assert bloodspark.pool_dtype(pool, t32.id)? == bloodspark.storage.DType.F32
+    assert bloodspark.pool_len(pool, t32.id)? == 6
+    assert bloodspark.pool_dtype(pool, t64.id)? == bloodspark.storage.DType.F64
+    assert bloodspark.pool_len(pool, t64.id)? == 4
+
+    let sgd = bloodspark.sgd_with_capacity(bloodspark.sgd_default(0.01), 8)
+    bloodspark.sgd_add_param(mut pool, mut sgd, t32)?
+    assert sgd.params.len() == 1
+
+    let adamw = bloodspark.adamw_with_capacity(bloodspark.adamw_default(0.001), 8)
+    bloodspark.adamw_add_param(mut pool, mut adamw, t64)?
+    assert adamw.params.len() == 1
+}
