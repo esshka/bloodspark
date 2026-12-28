@@ -1,0 +1,170 @@
+namespace bloodspark_examples.g3_1_seam_tests
+
+// ---------------------------------------------------------------------------
+// S3.1.3: Gate 3.1 Seam, Deterministic Replay & Full Regression Tests (T1–T4)
+//
+// End-to-end verification of the `examples/` proofs:
+//   - T1: Typed error handling on malformed IDX binary headers/payloads
+//         (`InvalidIdxMagic`, `InvalidIdxDimensions`, `TruncatedIdxFile`, `InvalidLabel`).
+//   - T2: Bit-exact (`f32.to_bits`) deterministic replay across fresh runs of
+//         both linear & nonlinear regression (`SeededRandom`).
+//   - T4: Full MNIST MLP train -> save `BSPK` (model + AdamW state) -> reload
+//         into a fresh `StoragePool` -> resume training bit-exact next step.
+// ---------------------------------------------------------------------------
+
+test "S3.1.3 (T1): IDX binary parser rejects malformed magic, dims, truncation, and out-of-range labels" {
+    // 1. Bad image magic
+    let bad_img_magic: [u8; 16] = [0, 0, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2]
+    let got_bad_magic = try {
+        let _ = bloodspark_examples.mnist.decode_idx_images(bad_img_magic[0..16])?
+        false
+    } catch {
+        bloodspark_examples.mnist.InvalidIdxMagic { .. } => true,
+        _ => ?,
+    }
+    assert got_bad_magic
+
+    // 2. Zero dimensions
+    let zero_dims: [u8; 16] = [0, 0, 8, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 28]
+    let got_zero_dims = try {
+        let _ = bloodspark_examples.mnist.decode_idx_images(zero_dims[0..16])?
+        false
+    } catch {
+        bloodspark_examples.mnist.InvalidIdxDimensions { .. } => true,
+        _ => ?,
+    }
+    assert got_zero_dims
+
+    // 3. Truncated image payload (claims 1 image of 2x2 = 4 bytes, only 2 bytes present)
+    let trunc_img: [u8; 18] = [0, 0, 8, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2, 10, 20]
+    let got_trunc = try {
+        let _ = bloodspark_examples.mnist.decode_idx_images(trunc_img[0..18])?
+        false
+    } catch {
+        bloodspark_examples.mnist.TruncatedIdxFile { .. } => true,
+        _ => ?,
+    }
+    assert got_trunc
+
+    // 4. Out-of-range label (>= 10)
+    let bad_lbl: [u8; 10] = [0, 0, 8, 1, 0, 0, 0, 2, 3, 10]
+    let got_bad_lbl = try {
+        let _ = bloodspark_examples.mnist.decode_idx_labels(bad_lbl[0..10], 10)?
+        false
+    } catch {
+        bloodspark_examples.mnist.InvalidLabel { .. } => true,
+        _ => ?,
+    }
+    assert got_bad_lbl
+}
+
+test "S3.1.3 (T2/T4): Regression deterministic replay & MNIST train->save->reload->resume bit-exact seam" {
+    // 1. Linear regression bit-exact deterministic replay
+    let lin1 = bloodspark_examples.regression.run_linear_regression(2026, 250)?
+    let lin2 = bloodspark_examples.regression.run_linear_regression(2026, 250)?
+    assert lin1.final_loss < 1e-6
+    assert lin1.max_param_err < 1e-3
+    assert std.f32.to_bits(lin1.final_loss) == std.f32.to_bits(lin2.final_loss)
+    assert std.f32.to_bits(lin1.w0) == std.f32.to_bits(lin2.w0)
+    assert std.f32.to_bits(lin1.bias) == std.f32.to_bits(lin2.bias)
+
+    // 2. Nonlinear sine regression bit-exact deterministic replay
+    let sin1 = bloodspark_examples.regression.run_sine_regression(777, 400)?
+    let sin2 = bloodspark_examples.regression.run_sine_regression(777, 400)?
+    assert sin1.test_mse < 2e-3
+    assert std.f32.to_bits(sin1.final_loss) == std.f32.to_bits(sin2.final_loss)
+    assert sin1.sample_pred_bits == sin2.sample_pred_bits
+
+    // 3. MNIST MLP train -> save BSPK (weights + AdamW moments) -> reload into fresh pool -> bit-exact resumed step
+    let pool1 = bloodspark.pool_with_capacity(256, 131072, 1024)
+    let tape1 = bloodspark.tape_with_capacity(128)
+    let grads1 = bloodspark.grad_store_with_capacity(128)
+    let (l1, l2) = provide { bloodspark.rng.SeededRandom(314) } {
+        let a = bloodspark.linear_init_f32(mut pool1, 16, 24)?
+        let b = bloodspark.linear_init_f32(mut pool1, 24, 10)?
+        (a, b)
+    }
+    let cfg = bloodspark.adamw_default(0.01)
+    cfg.weight_decay = 1e-4
+    let opt1 = bloodspark.adamw_new(cfg)
+    bloodspark.adamw_add_linear(mut pool1, mut opt1, l1)?
+    bloodspark.adamw_add_linear(mut pool1, mut opt1, l2)?
+
+    let x_vec = Vec.with_capacity<f32>(10 * 16)
+    let y_vec = Vec.with_capacity<u64>(10)
+    let i: u64 = 0
+    while i < 10 {
+        y_vec.push(i)
+        let f: u64 = 0
+        while f < 16 {
+            let v: f32 = if f == i { 1.0 } else { 0.05 }
+            x_vec.push(v)
+            f += 1
+        }
+        i += 1
+    }
+    let bx1 = bloodspark.from_slice_f32(mut pool1, [10, 16], x_vec.view_of())?
+    let mark1 = bloodspark.pool_mark(pool1)
+
+    let s: u64 = 0
+    while s < 5 {
+        let _ = bloodspark_examples.mnist.mnist_train_step(
+            mut pool1,
+            mut tape1,
+            mut grads1,
+            mut opt1,
+            l1,
+            l2,
+            bx1,
+            y_vec.view_of(),
+            mark1,
+        )?
+        s += 1
+    }
+
+    // Save full training state (model + AdamW) before step 6
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_linear(mut ckpt, "l1", l1)
+    bloodspark.checkpoint_add_linear(mut ckpt, "l2", l2)
+    bloodspark.checkpoint_add_adamw(mut ckpt, "opt", opt1)
+    let raw = bloodspark.encode_checkpoint(pool1, ckpt)?
+
+    // Continue step 6 on original pool1
+    let loss_step6_orig = bloodspark_examples.mnist.mnist_train_step(
+        mut pool1,
+        mut tape1,
+        mut grads1,
+        mut opt1,
+        l1,
+        l2,
+        bx1,
+        y_vec.view_of(),
+        mark1,
+    )?
+
+    // Reload into fresh pool2 and run step 6 -> must be bit-identical!
+    let pool2 = bloodspark.pool_with_capacity(256, 131072, 1024)
+    let tape2 = bloodspark.tape_with_capacity(128)
+    let grads2 = bloodspark.grad_store_with_capacity(128)
+    let dec = bloodspark.decode_checkpoint(mut pool2, raw)?
+    let l1_r = bloodspark.checkpoint_get_linear(dec, "l1")?
+    let l2_r = bloodspark.checkpoint_get_linear(dec, "l2")?
+    let opt2 = bloodspark.adamw_new(cfg)
+    bloodspark.checkpoint_restore_adamw_linear(dec, "opt", mut opt2, l1_r)?
+    bloodspark.checkpoint_restore_adamw_linear(dec, "opt", mut opt2, l2_r)?
+    let bx2 = bloodspark.from_slice_f32(mut pool2, [10, 16], x_vec.view_of())?
+    let mark2 = bloodspark.pool_mark(pool2)
+
+    let loss_step6_resumed = bloodspark_examples.mnist.mnist_train_step(
+        mut pool2,
+        mut tape2,
+        mut grads2,
+        mut opt2,
+        l1_r,
+        l2_r,
+        bx2,
+        y_vec.view_of(),
+        mark2,
+    )?
+    assert std.f32.to_bits(loss_step6_orig) == std.f32.to_bits(loss_step6_resumed)
+}
