@@ -842,52 +842,12 @@ pub fn decode_checkpoint(
     }
 
     // Strong Arena rollback: if structural parsing fails mid-checkpoint,
-    // reset StoragePool back to `mark` so zero partial tensors leak.
+    // `errdefer` resets StoragePool back to `mark` so zero partial tensors leak.
     let mark = bloodspark.storage.pool_mark(pool)
-    try {
-        decode_payload(mut pool, payload)?
-    } catch {
-        InvalidMagic { b0, b1, b2, b3 } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail InvalidMagic { b0, b1, b2, b3 }
-        }
-        UnsupportedVersion { got, supported } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail UnsupportedVersion { got, supported }
-        }
-        TruncatedCheckpoint { expected_min, got } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail TruncatedCheckpoint { expected_min, got }
-        }
-        InvalidDtypeTag { tag } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail InvalidDtypeTag { tag }
-        }
-        InvalidNameUtf8 {} => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail InvalidNameUtf8 {}
-        }
-        DuplicateMetaKey { key } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail DuplicateMetaKey { key }
-        }
-        DuplicateTensorName { name } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail DuplicateTensorName { name }
-        }
-        TrailingBytes { remaining } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail TrailingBytes { remaining }
-        }
-        PayloadOverflow {} => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail PayloadOverflow {}
-        }
-        bloodspark.layout.RankOverflow { got, max } => {
-            bloodspark.storage.pool_reset(mut pool, mark)
-            fail bloodspark.layout.RankOverflow { got, max }
-        }
+    errdefer {
+        bloodspark.storage.pool_reset(mut pool, mark)
     }
+    decode_payload(mut pool, payload)?
 }
 
 // ---------------------------------------------------------------------------
