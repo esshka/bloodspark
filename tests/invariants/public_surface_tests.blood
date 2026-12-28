@@ -1,0 +1,223 @@
+namespace bloodspark.invariants.public_surface_tests
+
+// ---------------------------------------------------------------------------
+// Public `bloodspark.*` Surface Coverage Tests
+//
+// Exercises the flat root `lib.blood` wrappers directly via `bloodspark.*`
+// across core constructors/views, ops/reductions/activations, autograd
+// `var_*` ops, and nn/losses/SGD/checkpointing.
+// ---------------------------------------------------------------------------
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= tol
+}
+
+test "public bloodspark.* core constructors and views" {
+    let pool = bloodspark.pool_new()
+
+    let z32 = bloodspark.zeros_f32(mut pool, [2, 3])?
+    let z64 = bloodspark.zeros_f64(mut pool, [2, 2])?
+    let o32 = bloodspark.ones_f32(mut pool, [2, 3])?
+    let o64 = bloodspark.ones_f64(mut pool, [2, 2])?
+    let f32t = bloodspark.full_f32(mut pool, [2, 3], 3.5)?
+    let f64t = bloodspark.full_f64(mut pool, [2, 2], -2.25)?
+
+    assert bloodspark.get_f32(pool, z32, [1, 2])? == 0.0
+    assert bloodspark.get_f64(pool, z64, [1, 1])? == 0.0
+    assert bloodspark.get_f32(pool, o32, [0, 1])? == 1.0
+    assert bloodspark.get_f64(pool, o64, [1, 0])? == 1.0
+    assert bloodspark.get_f32(pool, f32t, [0, 0])? == 3.5
+    assert bloodspark.get_f64(pool, f64t, [0, 1])? == -2.25
+
+    let (rn64, ru64) = provide { bloodspark.rng.SeededRandom(123) } {
+        let a = bloodspark.randn_f64(mut pool, [4])?
+        let b = bloodspark.rand_f64(mut pool, [4])?
+        (a, b)
+    }
+    assert rn64.layout.numel == 4
+    let u0 = bloodspark.get_f64(pool, ru64, [0])?
+    assert u0 >= 0.0 && u0 < 1.0
+
+    let ar = bloodspark.arange_f32(mut pool, 0.0, 6.0, 1.0)?
+    assert ar.layout.numel == 6 && bloodspark.get_f32(pool, ar, [5])? == 5.0
+
+    let id = bloodspark.eye_f64(mut pool, 3)
+    assert bloodspark.get_f64(pool, id, [1, 1])? == 1.0
+    assert bloodspark.get_f64(pool, id, [0, 2])? == 0.0
+
+    let lc = bloodspark.layout_clone(ar.layout)
+    assert lc.numel == 6
+
+    let mat = bloodspark.view(ar, [2, 3])?
+    let tr = bloodspark.transpose(mat, 0, 1)?
+    assert bloodspark.get_f32(pool, tr, [2, 1])? == 5.0
+
+    let rs = bloodspark.reshape(mut pool, tr, [6])?
+    assert rs.layout.shape[0] == 6 && bloodspark.get_f32(pool, rs, [5])? == 5.0
+
+    let row = bloodspark.from_slice_f32(mut pool, [1, 3], [1.0, 2.0, 3.0])?
+    let bc = bloodspark.broadcast_to(row, [2, 3])?
+    assert bloodspark.get_f32(pool, bc, [1, 2])? == 3.0
+
+    let sq = bloodspark.squeeze(row, 0)?
+    assert sq.layout.rank == 1 && sq.layout.shape[0] == 3
+}
+
+test "public bloodspark.* ops, scalars, reductions, and activations" {
+    let pool = bloodspark.pool_with_capacity(128, 2048, 2048)
+
+    let a = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 4.0, 9.0, 16.0])?
+    let b = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+
+    let s = bloodspark.add(mut pool, a, b)?
+    let d = bloodspark.sub(mut pool, a, b)?
+    let q = bloodspark.div(mut pool, a, b)?
+    let ng = bloodspark.neg(mut pool, b)?
+    let ab = bloodspark.abs(mut pool, ng)?
+    let sq = bloodspark.sqrt(mut pool, a)?
+    let ex = bloodspark.exp(mut pool, bloodspark.zeros_f64(mut pool, [2])?)?
+    let lg = bloodspark.log(mut pool, bloodspark.ones_f64(mut pool, [2])?)?
+
+    assert bloodspark.get_f64(pool, s, [1, 1])? == 20.0
+    assert bloodspark.get_f64(pool, d, [1, 1])? == 12.0
+    assert bloodspark.get_f64(pool, q, [1, 1])? == 4.0
+    assert bloodspark.get_f64(pool, ng, [0, 1])? == -2.0
+    assert bloodspark.get_f64(pool, ab, [0, 1])? == 2.0
+    assert approx_f64(bloodspark.get_f64(pool, sq, [1, 0])?, 3.0, 1e-12)
+    assert approx_f64(bloodspark.get_f64(pool, ex, [0])?, 1.0, 1e-12)
+    assert approx_f64(bloodspark.get_f64(pool, lg, [0])?, 0.0, 1e-12)
+
+    let a32 = bloodspark.from_slice_f32(mut pool, [2], [2.0, -3.0])?
+    let ms32 = bloodspark.mul_scalar_f32(mut pool, a32, 4.0)?
+    let as64 = bloodspark.add_scalar_f64(mut pool, b, 10.0)?
+    let ms64 = bloodspark.mul_scalar_f64(mut pool, b, 2.0)?
+    assert approx_f32(bloodspark.get_f32(pool, ms32, [0])?, 8.0, 1e-6)
+    assert bloodspark.get_f64(pool, as64, [0, 0])? == 11.0
+    assert bloodspark.get_f64(pool, ms64, [1, 1])? == 8.0
+
+    let mn = bloodspark.mean(mut pool, b)?
+    let mx = bloodspark.max(mut pool, b)?
+    let amx = bloodspark.argmax(pool, b)?
+    assert approx_f64(bloodspark.item_f64(pool, mn)?, 2.5, 1e-12)
+    assert bloodspark.item_f64(pool, mx)? == 4.0
+    assert amx == 3
+
+    let sa = bloodspark.sum_axis(mut pool, b, 1, false)?
+    let ma = bloodspark.mean_axis(mut pool, b, 1, false)?
+    let mxa = bloodspark.max_axis(mut pool, b, 1, false)?
+    assert bloodspark.get_f64(pool, sa, [0])? == 3.0
+    assert approx_f64(bloodspark.get_f64(pool, ma, [1])?, 3.5, 1e-12)
+    assert bloodspark.get_f64(pool, mxa, [0])? == 2.0
+
+    let idx_buf: Vec<u64> = [0, 0]
+    bloodspark.argmax_axis_into(pool, b, 1, mut idx_buf)?
+    assert idx_buf[0] == 1 && idx_buf[1] == 1
+
+    let rl = bloodspark.relu(mut pool, a32)?
+    assert bloodspark.get_f32(pool, rl, [0])? == 2.0 && bloodspark.get_f32(pool, rl, [1])? == 0.0
+
+    let sm = bloodspark.softmax(mut pool, b, 1)?
+    let lsm = bloodspark.log_softmax(mut pool, b, 1)?
+    assert approx_f64(bloodspark.get_f64(pool, sm, [0, 0])? + bloodspark.get_f64(pool, sm, [0, 1])?, 1.0, 1e-12)
+    assert bloodspark.get_f64(pool, lsm, [0, 0])? < 0.0
+}
+
+test "public bloodspark.* autograd lifecycle and var_* wrappers" {
+    let pool = bloodspark.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let grads = bloodspark.grad_store_new()
+
+    let x_t = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let y_t = bloodspark.from_slice_f64(mut pool, [2, 2], [2.0, 2.0, 2.0, 2.0])?
+    let x = bloodspark.tape_param(mut tape, x_t)
+    let y = bloodspark.tape_const(mut tape, y_t)
+    let xc = bloodspark.var_clone(x)
+
+    let v_div = bloodspark.var_div(mut pool, mut tape, xc, y)?
+    let v_neg = bloodspark.var_neg(mut pool, mut tape, v_div)?
+    let v_abs = bloodspark.var_abs(mut pool, mut tape, v_neg)?
+    let v_sq = bloodspark.var_sqrt(mut pool, mut tape, v_abs)?
+    let v_ex = bloodspark.var_exp(mut pool, mut tape, v_sq)?
+    let v_rl = bloodspark.var_relu(mut pool, mut tape, v_ex)?
+    let v_sm = bloodspark.var_softmax(mut pool, mut tape, v_rl, 1)?
+    let v_lsm = bloodspark.var_log_softmax(mut pool, mut tape, v_sm, 1)?
+    let v_tr = bloodspark.var_transpose(mut tape, v_lsm, 0, 1)?
+    let v_rs = bloodspark.var_reshape(mut pool, mut tape, v_tr, [1, 4])?
+    let v_sqz = bloodspark.var_squeeze(mut tape, v_rs, 0)?
+    let v_bc = bloodspark.var_broadcast_to(mut tape, v_sqz, [2, 4])?
+
+    let s1 = bloodspark.var_sum_axis(mut pool, mut tape, v_bc, 1, false)?
+    let s2 = bloodspark.var_mean_axis(mut pool, mut tape, v_bc, 1, false)?
+    let s3 = bloodspark.var_max_axis(mut pool, mut tape, v_bc, 1, false)?
+    let s12 = bloodspark.var_add(mut pool, mut tape, s1, s2)?
+    let comb = bloodspark.var_add(mut pool, mut tape, s12, s3)?
+    let loss = bloodspark.var_max(mut pool, mut tape, comb)?
+
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    assert bloodspark.grad_has(grads, x) == true
+    assert bloodspark.grad_has(grads, y) == false
+}
+
+test "public bloodspark.* nn losses, linear_f64, sgd, and sgd checkpoints" {
+    let pool = bloodspark.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.tape_with_capacity(128)
+    let grads = bloodspark.grad_store_with_capacity(128)
+
+    let (l_bias, l_nobias) = provide { bloodspark.rng.SeededRandom(99) } {
+        let a = bloodspark.linear_init_f64(mut pool, 3, 2)?
+        let b = bloodspark.linear_init_no_bias_f64(mut pool, 2, 2)?
+        (a, b)
+    }
+    assert l_bias.weight.layout.shape[0] == 3 && l_bias.weight.layout.shape[1] == 2 && l_nobias.weight.layout.shape[1] == 2
+
+    let extra_w = bloodspark.ones_f64(mut pool, [2])?
+    let opt_cfg = bloodspark.sgd_default(0.05)
+    let opt = bloodspark.sgd_new(opt_cfg)
+    bloodspark.sgd_add_linear(mut pool, mut opt, l_bias)?
+    bloodspark.sgd_add_param(mut pool, mut opt, extra_w)?
+
+    let lv = bloodspark.linear_bind(mut tape, l_bias)
+    let ev = bloodspark.tape_param(mut tape, extra_w)
+    let x = bloodspark.tape_const(mut tape, bloodspark.from_slice_f64(mut pool, [2, 3], [0.5, -0.2, 0.3, -0.4, 0.7, 0.1])?)
+    let tgt = bloodspark.tape_const(mut tape, bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 0.0, 0.0, 1.0])?)
+
+    let lin_out = bloodspark.linear_forward(mut pool, mut tape, lv, x)?
+    let out = bloodspark.var_add(mut pool, mut tape, lin_out, ev)?
+    let l_l1 = bloodspark.l1_loss(mut pool, mut tape, out, tgt)?
+    let he_elem = bloodspark.huber_loss_elementwise(mut pool, mut tape, out, tgt, 1.0)?
+    let l_he = bloodspark.var_mean(mut pool, mut tape, he_elem)?
+    let l_sl1 = bloodspark.smooth_l1_loss(mut pool, mut tape, out, tgt, 1.0)?
+    let l_ce = bloodspark.cross_entropy_loss(mut pool, mut tape, out, tgt)?
+    let loss_a = bloodspark.var_add(mut pool, mut tape, l_l1, l_he)?
+    let loss_b = bloodspark.var_add(mut pool, mut tape, l_sl1, l_ce)?
+    let total = bloodspark.var_add(mut pool, mut tape, loss_a, loss_b)?
+
+    bloodspark.tape_backward_into(mut pool, tape, total, mut grads)?
+    let updated = bloodspark.sgd_step_tape(mut pool, mut opt, tape, grads)?
+    assert updated == 3
+
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_meta_u64(mut ckpt, "epoch", 7)
+    bloodspark.checkpoint_add_linear(mut ckpt, "fc", l_bias)
+    bloodspark.checkpoint_add_tensor(mut ckpt, "extra", extra_w)
+    bloodspark.checkpoint_add_sgd(mut ckpt, "sgd", opt)
+
+    let raw = bloodspark.encode_checkpoint(pool, ckpt)?
+    let decoded = bloodspark.decode_checkpoint(mut pool, raw)?
+    assert bloodspark.checkpoint_get_meta_u64(decoded, "epoch")? == 7
+
+    let l_restored = bloodspark.checkpoint_get_linear(decoded, "fc")?
+    let e_restored = bloodspark.checkpoint_get_tensor(decoded, "extra")?
+    let opt2 = bloodspark.sgd_new(bloodspark.sgd_default(0.05))
+    bloodspark.checkpoint_restore_sgd_linear(decoded, "sgd", mut opt2, l_restored)?
+    bloodspark.checkpoint_restore_sgd_param(decoded, "sgd", mut opt2, e_restored)?
+    assert opt2.states.len() == 3
+}
