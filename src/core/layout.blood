@@ -71,6 +71,12 @@ pub struct CannotSqueezeNonUnitDim {
     pub dim: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct ShapeOverflow {
+    pub axis: u64
+    pub dim: u64
+}
+
 @derive(Eq, Show)
 pub struct Layout {
     pub rank: u64
@@ -82,11 +88,39 @@ pub struct Layout {
 }
 
 pub fn compute_numel(rank: u64, shape: [u64; 8]) -> u64 {
-    let acc: u64 = 1
     let i: u64 = 0
     while i < rank {
-        acc = acc * shape[i]
+        if shape[i] == 0 {
+            return 0
+        }
         i += 1
+    }
+    let acc: u64 = 1
+    let j: u64 = 0
+    while j < rank {
+        acc = acc * shape[j]
+        j += 1
+    }
+    acc
+}
+
+pub fn compute_numel_checked(rank: u64, shape: [u64; 8]) -> u64 fails { ShapeOverflow } {
+    let i: u64 = 0
+    while i < rank {
+        if shape[i] == 0 {
+            return 0
+        }
+        i += 1
+    }
+    let acc: u64 = 1
+    let j: u64 = 0
+    while j < rank {
+        let d = shape[j]
+        if acc > std.u64.MAX / d {
+            fail ShapeOverflow { axis: j, dim: d }
+        }
+        acc = acc * d
+        j += 1
     }
     acc
 }
@@ -238,8 +272,8 @@ pub fn layout_slice(
         if start >= dim {
             fail SliceOutOfBounds { axis, start, len, step, dim }
         }
-        let span = (len - 1) * step
-        if start + span >= dim {
+        // Overflow-safe check equivalent to `start + (len - 1) * step < dim`.
+        if len - 1 > (dim - 1 - start) / step {
             fail SliceOutOfBounds { axis, start, len, step, dim }
         }
     }
