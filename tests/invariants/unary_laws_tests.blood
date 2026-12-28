@@ -1,0 +1,93 @@
+namespace bloodspark.invariants.unary_laws_tests
+
+// ---------------------------------------------------------------------------
+// Universal Unary Op & Autograd Law Tests
+//
+// Exercises all 5 public unary tensor ops (`bloodspark.neg`, `abs`, `sqrt`,
+// `exp`, `log`) and their autograd `var_*` counterparts through the shared
+// law harness in `bloodspark.invariants.harness`.
+// ---------------------------------------------------------------------------
+
+test "unary tensor ops satisfy universal op laws" {
+    bloodspark.invariants.harness.check_unary_op_laws(.AllReals, |mut p, x| bloodspark.neg(mut p, x)?)?
+    bloodspark.invariants.harness.check_unary_op_laws(.AllReals, |mut p, x| bloodspark.abs(mut p, x)?)?
+    bloodspark.invariants.harness.check_unary_op_laws(.NonNegative, |mut p, x| bloodspark.sqrt(mut p, x)?)?
+    bloodspark.invariants.harness.check_unary_op_laws(.AllReals, |mut p, x| bloodspark.exp(mut p, x)?)?
+    bloodspark.invariants.harness.check_unary_op_laws(.PositiveOnly, |mut p, x| bloodspark.log(mut p, x)?)?
+}
+
+test "unary tensor ops satisfy stale-handle error safety" {
+    bloodspark.invariants.harness.check_unary_stale_error_safety(|mut p, t| {
+        try {
+            let _ = bloodspark.neg(mut p, t)?
+            false
+        } catch {
+            bloodspark.storage.InvalidStorageId { .. } => true
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    })?
+    bloodspark.invariants.harness.check_unary_stale_error_safety(|mut p, t| {
+        try {
+            let _ = bloodspark.abs(mut p, t)?
+            false
+        } catch {
+            bloodspark.storage.InvalidStorageId { .. } => true
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    })?
+    bloodspark.invariants.harness.check_unary_stale_error_safety(|mut p, t| {
+        try {
+            let _ = bloodspark.sqrt(mut p, t)?
+            false
+        } catch {
+            bloodspark.storage.InvalidStorageId { .. } => true
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    })?
+    bloodspark.invariants.harness.check_unary_stale_error_safety(|mut p, t| {
+        try {
+            let _ = bloodspark.exp(mut p, t)?
+            false
+        } catch {
+            bloodspark.storage.InvalidStorageId { .. } => true
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    })?
+    bloodspark.invariants.harness.check_unary_stale_error_safety(|mut p, t| {
+        try {
+            let _ = bloodspark.log(mut p, t)?
+            false
+        } catch {
+            bloodspark.storage.InvalidStorageId { .. } => true
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    })?
+}
+
+test "unary autograd var_* ops satisfy forward parity and gradcheck laws" {
+    bloodspark.invariants.harness.check_unary_var_laws(
+        .AllReals,
+        |mut p, x| bloodspark.neg(mut p, x)?,
+        |mut p, mut t, x| bloodspark.var_neg(mut p, mut t, x)?,
+    )?
+    bloodspark.invariants.harness.check_unary_var_laws(
+        .AllReals,
+        |mut p, x| bloodspark.abs(mut p, x)?,
+        |mut p, mut t, x| bloodspark.var_abs(mut p, mut t, x)?,
+    )?
+    bloodspark.invariants.harness.check_unary_var_laws(
+        .NonNegative,
+        |mut p, x| bloodspark.sqrt(mut p, x)?,
+        |mut p, mut t, x| bloodspark.var_sqrt(mut p, mut t, x)?,
+    )?
+    bloodspark.invariants.harness.check_unary_var_laws(
+        .AllReals,
+        |mut p, x| bloodspark.exp(mut p, x)?,
+        |mut p, mut t, x| bloodspark.var_exp(mut p, mut t, x)?,
+    )?
+    bloodspark.invariants.harness.check_unary_var_laws(
+        .PositiveOnly,
+        |mut p, x| bloodspark.log(mut p, x)?,
+        |mut p, mut t, x| bloodspark.var_log(mut p, mut t, x)?,
+    )?
+}

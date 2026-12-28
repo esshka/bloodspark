@@ -1,0 +1,254 @@
+namespace bloodspark.invariants.harness
+
+// ---------------------------------------------------------------------------
+// Universal Op & Autograd Law Verification Harness
+//
+// Provides reusable domain-parameterized law checks for unary tensor ops
+// (`check_unary_op_laws`) and differentiable `var_*` ops (`check_unary_var_laws`):
+//   1. View invariance (transpose, strided slice, broadcast, 3D permute)
+//   2. Edge shapes (0-D scalar, empty 1-D/3-D, singleton-wrapped 3-D)
+//   3. IEEE-754 stress (+0, -0, subnormal-like, large, +inf, -inf, NaN, neg)
+//   4. Error safety (0 leaked StoragePool bytes on InvalidStorageId)
+//   5. Autograd forward parity (f32 + f64) & f64 central finite-diff gradcheck
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum UnaryDomain {
+    AllReals
+    PositiveOnly
+    NonNegative
+}
+
+priv fn assert_same_shape(a: bloodspark.tensor.Tensor, b: bloodspark.tensor.Tensor) {
+    assert a.layout.rank == b.layout.rank
+    assert a.layout.numel == b.layout.numel
+    let d: u64 = 0
+    while d < a.layout.rank {
+        assert a.layout.shape[d] == b.layout.shape[d]
+        d += 1
+    }
+}
+
+pub fn check_unary_op_laws(
+    domain: UnaryDomain,
+    op: (mut bloodspark.storage.StoragePool, bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor fails E,
+) fails {
+    E,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let pool = bloodspark.pool_with_capacity(256, 4096, 4096)
+
+    // -----------------------------------------------------------------------
+    // Law 1: View invariance (f32 + f64)
+    // -----------------------------------------------------------------------
+    let data32: [f32; 12] = match domain {
+        .AllReals => [-2.5, -1.75, -1.0, -0.5, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 2.75],
+        .PositiveOnly => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25],
+        .NonNegative => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25],
+    }
+    let row32_data: [f32; 4] = match domain {
+        .AllReals => [-2.25, -0.75, 0.75, 2.25],
+        .PositiveOnly => [0.5, 1.25, 2.25, 3.25],
+        .NonNegative => [0.5, 1.25, 2.25, 3.25],
+    }
+
+    let x32 = bloodspark.from_slice_f32(mut pool, [3, 4], data32)?
+    let row32 = bloodspark.from_slice_f32(mut pool, [1, 4], row32_data)?
+    let x32_3d = bloodspark.view(x32, [2, 2, 3])?
+
+    let v32_t = bloodspark.transpose(x32, 0, 1)?
+    let v32_s = bloodspark.slice(x32, 1, 1, 2, 2)?
+    let v32_b = bloodspark.broadcast_to(row32, [3, 4])?
+    let v32_p = bloodspark.permute(x32_3d, [2, 0, 1])?
+
+    let c32_t = bloodspark.contiguous(mut pool, v32_t)?
+    assert bloodspark.invariants.helpers.tensors_close_f32(mut pool, op(mut pool, v32_t)?, op(mut pool, c32_t)?, 1e-5)?
+    let c32_s = bloodspark.contiguous(mut pool, v32_s)?
+    assert bloodspark.invariants.helpers.tensors_close_f32(mut pool, op(mut pool, v32_s)?, op(mut pool, c32_s)?, 1e-5)?
+    let c32_b = bloodspark.contiguous(mut pool, v32_b)?
+    assert bloodspark.invariants.helpers.tensors_close_f32(mut pool, op(mut pool, v32_b)?, op(mut pool, c32_b)?, 1e-5)?
+    let c32_p = bloodspark.contiguous(mut pool, v32_p)?
+    assert bloodspark.invariants.helpers.tensors_close_f32(mut pool, op(mut pool, v32_p)?, op(mut pool, c32_p)?, 1e-5)?
+
+    let data64: [f64; 12] = match domain {
+        .AllReals => [-2.5, -1.75, -1.0, -0.5, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 2.75],
+        .PositiveOnly => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25],
+        .NonNegative => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25],
+    }
+    let row64_data: [f64; 4] = match domain {
+        .AllReals => [-2.25, -0.75, 0.75, 2.25],
+        .PositiveOnly => [0.5, 1.25, 2.25, 3.25],
+        .NonNegative => [0.5, 1.25, 2.25, 3.25],
+    }
+
+    let x64 = bloodspark.from_slice_f64(mut pool, [3, 4], data64)?
+    let row64 = bloodspark.from_slice_f64(mut pool, [1, 4], row64_data)?
+    let x64_3d = bloodspark.view(x64, [2, 2, 3])?
+
+    let v64_t = bloodspark.transpose(x64, 0, 1)?
+    let v64_s = bloodspark.slice(x64, 1, 1, 2, 2)?
+    let v64_b = bloodspark.broadcast_to(row64, [3, 4])?
+    let v64_p = bloodspark.permute(x64_3d, [2, 0, 1])?
+
+    let c64_t = bloodspark.contiguous(mut pool, v64_t)?
+    assert bloodspark.invariants.helpers.tensors_close_f64(mut pool, op(mut pool, v64_t)?, op(mut pool, c64_t)?, 1e-12)?
+    let c64_s = bloodspark.contiguous(mut pool, v64_s)?
+    assert bloodspark.invariants.helpers.tensors_close_f64(mut pool, op(mut pool, v64_s)?, op(mut pool, c64_s)?, 1e-12)?
+    let c64_b = bloodspark.contiguous(mut pool, v64_b)?
+    assert bloodspark.invariants.helpers.tensors_close_f64(mut pool, op(mut pool, v64_b)?, op(mut pool, c64_b)?, 1e-12)?
+    let c64_p = bloodspark.contiguous(mut pool, v64_p)?
+    assert bloodspark.invariants.helpers.tensors_close_f64(mut pool, op(mut pool, v64_p)?, op(mut pool, c64_p)?, 1e-12)?
+
+    // -----------------------------------------------------------------------
+    // Law 2: Edge shapes (f32 + f64)
+    // -----------------------------------------------------------------------
+    let e32_scalar = bloodspark.full_f32(mut pool, [], 1.5)?
+    assert_same_shape(op(mut pool, e32_scalar)?, e32_scalar)
+    let e32_empty1 = bloodspark.zeros_f32(mut pool, [0])?
+    assert_same_shape(op(mut pool, e32_empty1)?, e32_empty1)
+    let e32_empty3 = bloodspark.zeros_f32(mut pool, [2, 0, 3])?
+    assert_same_shape(op(mut pool, e32_empty3)?, e32_empty3)
+    let e32_unit = bloodspark.full_f32(mut pool, [1, 4, 1], 1.5)?
+    assert_same_shape(op(mut pool, e32_unit)?, e32_unit)
+
+    let e64_scalar = bloodspark.full_f64(mut pool, [], 1.5)?
+    assert_same_shape(op(mut pool, e64_scalar)?, e64_scalar)
+    let e64_empty1 = bloodspark.zeros_f64(mut pool, [0])?
+    assert_same_shape(op(mut pool, e64_empty1)?, e64_empty1)
+    let e64_empty3 = bloodspark.zeros_f64(mut pool, [2, 0, 3])?
+    assert_same_shape(op(mut pool, e64_empty3)?, e64_empty3)
+    let e64_unit = bloodspark.full_f64(mut pool, [1, 4, 1], 1.5)?
+    assert_same_shape(op(mut pool, e64_unit)?, e64_unit)
+
+    // -----------------------------------------------------------------------
+    // Law 3: IEEE-754 stress (f32 + f64)
+    // -----------------------------------------------------------------------
+    let pos_inf32: f32 = 1.0 / 0.0
+    let neg_inf32: f32 = -1.0 / 0.0
+    let nan32: f32 = 0.0 / 0.0
+    let stress32: [f32; 8] = [0.0, -0.0, 1e-30, 1e20, pos_inf32, neg_inf32, nan32, -2.0]
+    let xs32 = bloodspark.from_slice_f32(mut pool, [8], stress32)?
+    let ys32 = op(mut pool, xs32)?
+    assert_same_shape(ys32, xs32)
+    let ys32_c = bloodspark.contiguous(mut pool, ys32)?
+    let ys32_data = bloodspark.data_f32(pool, ys32_c)?
+    let nan_out32 = ys32_data[6]
+    assert nan_out32 != nan_out32
+
+    let pos_inf64: f64 = 1.0 / 0.0
+    let neg_inf64: f64 = -1.0 / 0.0
+    let nan64: f64 = 0.0 / 0.0
+    let stress64: [f64; 8] = [0.0, -0.0, 1e-30, 1e20, pos_inf64, neg_inf64, nan64, -2.0]
+    let xs64 = bloodspark.from_slice_f64(mut pool, [8], stress64)?
+    let ys64 = op(mut pool, xs64)?
+    assert_same_shape(ys64, xs64)
+    let ys64_c = bloodspark.contiguous(mut pool, ys64)?
+    let ys64_data = bloodspark.data_f64(pool, ys64_c)?
+    let nan_out64 = ys64_data[6]
+    assert nan_out64 != nan_out64
+
+}
+
+// ---------------------------------------------------------------------------
+// Law 4: Error-safety (0 leaked pool bytes on stale handle failure)
+// ---------------------------------------------------------------------------
+pub fn check_unary_stale_error_safety(
+    probe: (mut bloodspark.storage.StoragePool, bloodspark.tensor.Tensor) -> bool,
+) fails {
+    bloodspark.layout.RankOverflow,
+} {
+    let pool = bloodspark.pool_with_capacity(32, 256, 256)
+
+    let m0 = bloodspark.pool_mark(pool)
+    let tmp32 = bloodspark.ones_f32(mut pool, [4])?
+    bloodspark.pool_reset(mut pool, m0)
+    let before32 = bloodspark.pool_mark(pool)
+    assert probe(mut pool, tmp32) == true
+    assert bloodspark.pool_mark(pool) == before32
+
+    let m1 = bloodspark.pool_mark(pool)
+    let tmp64 = bloodspark.ones_f64(mut pool, [4])?
+    bloodspark.pool_reset(mut pool, m1)
+    let before64 = bloodspark.pool_mark(pool)
+    assert probe(mut pool, tmp64) == true
+    assert bloodspark.pool_mark(pool) == before64
+}
+
+pub fn check_unary_var_laws(
+    domain: UnaryDomain,
+    raw_op: (mut bloodspark.storage.StoragePool, bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor fails E,
+    var_op: (mut bloodspark.storage.StoragePool, mut bloodspark.autograd.Tape, bloodspark.autograd.Var) -> bloodspark.autograd.Var fails E,
+) fails {
+    E,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let pool = bloodspark.pool_with_capacity(256, 4096, 4096)
+    let tape = bloodspark.tape_with_capacity(64)
+    let grads = bloodspark.grad_store_with_capacity(64)
+
+    let data32: [f32; 6] = match domain {
+        .AllReals => [-1.5, -0.75, 0.25, 0.75, 1.5, 2.25],
+        .PositiveOnly => [0.75, 1.25, 1.75, 2.25, 2.75, 3.25],
+        .NonNegative => [0.75, 1.25, 1.75, 2.25, 2.75, 3.25],
+    }
+    let data64: [f64; 6] = match domain {
+        .AllReals => [-1.5, -0.75, 0.25, 0.75, 1.5, 2.25],
+        .PositiveOnly => [0.75, 1.25, 1.75, 2.25, 2.75, 3.25],
+        .NonNegative => [0.75, 1.25, 1.75, 2.25, 2.75, 3.25],
+    }
+
+    // -----------------------------------------------------------------------
+    // Forward parity (f32 + f64)
+    // -----------------------------------------------------------------------
+    bloodspark.tape_reset(mut tape)
+    let x32 = bloodspark.from_slice_f32(mut pool, [2, 3], data32)?
+    let x32_var = bloodspark.tape_param(mut tape, x32)
+    let y32_var = var_op(mut pool, mut tape, x32_var)?
+    let y32_raw = raw_op(mut pool, x32)?
+    assert bloodspark.invariants.helpers.tensors_close_f32(mut pool, y32_var.tensor, y32_raw, 1e-6)?
+
+    bloodspark.tape_reset(mut tape)
+    let x64 = bloodspark.from_slice_f64(mut pool, [2, 3], data64)?
+    let x64_var = bloodspark.tape_param(mut tape, x64)
+    let y64_var = var_op(mut pool, mut tape, x64_var)?
+    let y64_raw = raw_op(mut pool, x64)?
+    assert bloodspark.invariants.helpers.tensors_close_f64(mut pool, y64_var.tensor, y64_raw, 1e-12)?
+
+    // -----------------------------------------------------------------------
+    // Backward central finite-difference gradcheck (f64)
+    // -----------------------------------------------------------------------
+    let report = bloodspark.gradcheck_fn_f64(
+        mut pool,
+        mut tape,
+        mut grads,
+        [2, 3],
+        data64,
+        bloodspark.gradcheck_default_config(),
+        |mut p, mut t, x| {
+            let y = var_op(mut p, mut t, x)?
+            bloodspark.var_sum(mut p, mut t, y)?
+        },
+    )?
+    assert report.passed == true
+}
