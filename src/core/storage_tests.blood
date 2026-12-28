@@ -48,3 +48,49 @@ test "StoragePool O(1) mark/reset achieves 0 heap allocs across 50 steps & catch
 
     let _ = dbg("storage_pool: 50_steps_total=$total heap_allocs=$allocs_delta stale_caught=$caught_stale dtype_caught=$caught_dtype")
 }
+
+test "pool_reset rejects partial/out-of-order marks atomically and pool_reset_checked fails cleanly" {
+    let pool = pool_with_capacity(8, 32, 16)
+    let a = pool_alloc_from_f32(mut pool, [1.0, 2.0, 3.0, 4.0])
+    let m1 = pool_mark(pool)
+    let b = pool_alloc_from_f64(mut pool, [5.0, 6.0])
+    let m2 = pool_mark(pool)
+
+    // Construct a partially invalid mark: entries_used <= pool, f64_used <= pool, but f32_used > pool
+    let bad_mark = StorageMark {
+        entries_used: m1.entries_used,
+        f32_used: m2.f32_used + 10,
+        f64_used: m1.f64_used,
+    }
+
+    // Infallible pool_reset must NOT partially rewind entries_used or invalidate `b`
+    pool_reset(mut pool, bad_mark)
+    let after_bad = pool_mark(pool)
+    assert after_bad == m2
+    let b_view = pool_slice_f64(pool, b)?
+    assert b_view.len() == 2 && b_view[0] == 5.0 && b_view[1] == 6.0
+
+    // Checked variant must return InvalidStorageMark without mutating state
+    let caught_bad: bool = try {
+        pool_reset_checked(mut pool, bad_mark)?
+        false
+    } catch {
+        InvalidStorageMark { mark_f32, pool_f32, .. } => mark_f32 == m2.f32_used + 10 && pool_f32 == m2.f32_used
+    }
+    assert caught_bad == true
+    assert pool_mark(pool) == m2
+
+    // Valid checked reset rewinds cleanly and preserves `a` while invalidating `b`
+    pool_reset_checked(mut pool, m1)?
+    assert pool_mark(pool) == m1
+    let a_view = pool_slice_f32(pool, a)?
+    assert a_view.len() == 4 && a_view[3] == 4.0
+    let caught_b: bool = try {
+        let _ = pool_slice_f64(pool, b)?
+        false
+    } catch {
+        InvalidStorageId { .. } => true
+        DtypeMismatch { .. } => false
+    }
+    assert caught_b == true
+}
