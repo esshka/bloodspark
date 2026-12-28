@@ -1,8 +1,12 @@
-# BloodSpark
+<p align="center">
+  <img src="./docs/assets/banner.png" alt="BloodSpark — 0 heap allocs · AVX2 SIMD · pure Blood" width="100%" />
+</p>
 
-[![CI](https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml/badge.svg)](https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml)
-[![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-9e1b32)](https://github.com/anomalyco/blood)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+<p align="center">
+  <a href="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml"><img src="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.23-9e1b32" alt="Blood 0.0.23" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
 A tensor, autograd, and neural network library written in [Blood](https://github.com/anomalyco/blood), with no Python, C, or external BLAS dependencies.
 
