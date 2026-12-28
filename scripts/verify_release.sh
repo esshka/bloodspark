@@ -143,7 +143,7 @@ if [ "$SKIP_HYGIENE" -eq 1 ]; then
 else
   echo "[5/5] Public repo hygiene & private-leak guard ..."
   BAD=0
-  for f in AGENTS.md BLUEPRINT.md BLUEPRINT.html SCRATCHPAD.md; do
+  for f in .omp/AGENTS.md BLUEPRINT.md BLUEPRINT.html SCRATCHPAD.md; do
     if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
       echo "ERROR: local-only file is still tracked in git: $f" >&2
       BAD=1

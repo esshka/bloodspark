@@ -12,9 +12,3 @@ benchmarks/candle/target/
 data/
 __pycache__/
 *.pyc
-
-# Local development workflow files (kept on disk, excluded from public repo)
-AGENTS.md
-BLUEPRINT.md
-BLUEPRINT.html
-SCRATCHPAD.md

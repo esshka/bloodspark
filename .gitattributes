@@ -1,7 +1,6 @@
 * text=auto eol=lf
 *.bspk binary
 
-# Exclude comparison benchmark harnesses and helper shell scripts from GitHub language stats
+# Exclude comparison benchmark suites from GitHub language stats
 benchmarks/** linguist-vendored
-scripts/** linguist-vendored
 examples/*.sh linguist-vendored
