@@ -1,6 +1,6 @@
 # Contributing to BloodSpark
 
-Thank you for contributing to BloodSpark! This guide covers our architecture invariants, verification gate, and conventions (for both humans and coding agents).
+Thank you for contributing to BloodSpark! This guide covers our architecture invariants, verification gate, and conventions (for coding agents, see also [`AGENT_GUIDE.md`](./AGENT_GUIDE.md)).
 
 ## Prerequisites
 
