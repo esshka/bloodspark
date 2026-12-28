@@ -13,6 +13,18 @@ pub struct DataLengthMismatch {
     pub got_len: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct NonScalarTensor {
+    pub numel: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidRange {
+    pub start: f64
+    pub end: f64
+    pub step: f64
+}
+
 @derive(Eq, Show)
 pub struct Tensor {
     pub id: bloodspark.storage.StorageId
@@ -363,6 +375,246 @@ pub fn tensor_clone(t: Tensor) -> Tensor {
         dtype: t.dtype,
         layout: bloodspark.layout.layout_clone(t.layout),
     }
+}
+
+priv fn contiguous_layout_like(src: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let rank = src.rank
+    let i: u64 = 0
+    while i < rank {
+        shape[i] = src.shape[i]
+        i += 1
+    }
+    let running: u64 = 1
+    let d = rank
+    while d > 0 {
+        d -= 1
+        strides[d] = running
+        running *= shape[d]
+    }
+    bloodspark.layout.Layout {
+        rank,
+        offset: 0,
+        numel: src.numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+}
+
+pub fn tensor_full_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+    val: f64,
+) -> Tensor {
+    let layout = contiguous_layout_like(t.layout)
+    match t.dtype {
+        .F32 => {
+            let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, layout.numel, val.to_f32())
+            Tensor { id, dtype: .F32, layout }
+        }
+        .F64 => {
+            let id = bloodspark.storage.pool_alloc_fill_f64(mut pool, layout.numel, val)
+            Tensor { id, dtype: .F64, layout }
+        }
+    }
+}
+
+pub fn tensor_zeros_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> Tensor {
+    tensor_full_like(mut pool, t, 0.0)
+}
+
+pub fn tensor_ones_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> Tensor {
+    tensor_full_like(mut pool, t, 1.0)
+}
+
+// Uniform U[0, 1) tensor written directly into the arena slab via `needs { std.sys.Random }`.
+pub fn tensor_rand_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    dims: [u64],
+) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
+    let layout = bloodspark.layout.layout_contiguous(dims)?
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+    let span = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
+    let i: u64 = 0
+    while i < layout.numel {
+        pool.f32_slab[span.base + i] = rng.range_f32(0.0, 1.0)
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F32, layout }
+}
+
+pub fn tensor_rand_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    dims: [u64],
+) -> Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
+    let layout = bloodspark.layout.layout_contiguous(dims)?
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+    let span = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
+    let i: u64 = 0
+    while i < layout.numel {
+        pool.f64_slab[span.base + i] = rng.range_f64(0.0, 1.0)
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F64, layout }
+}
+
+priv fn arange_count(start: f64, end: f64, step: f64) -> u64 fails { InvalidRange } {
+    if step == 0.0 || std.f64.is_nan(start) || std.f64.is_nan(end) || std.f64.is_nan(step) {
+        fail InvalidRange { start, end, step }
+    }
+    if (step > 0.0 && end < start) || (step < 0.0 && end > start) {
+        fail InvalidRange { start, end, step }
+    }
+    if start == end {
+        return 0
+    }
+    let raw = std.f64.ceil((end - start) / step)
+    if raw <= 0.0 { 0 } else { raw.to_u64() }
+}
+
+pub fn tensor_arange_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    start: f32,
+    end: f32,
+    step: f32,
+) -> Tensor fails { InvalidRange } {
+    let n = arange_count(start.to_f64(), end.to_f64(), step.to_f64())?
+    let shape: [u64; 8] = [n, 0, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let layout = bloodspark.layout.Layout {
+        rank: 1,
+        offset: 0,
+        numel: n,
+        shape,
+        strides,
+        contiguous: true,
+    }
+    let span = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let i: u64 = 0
+    while i < n {
+        pool.f32_slab[span.base + i] = start + (i.to_f32() * step)
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F32, layout }
+}
+
+pub fn tensor_arange_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> Tensor fails { InvalidRange } {
+    let n = arange_count(start, end, step)?
+    let shape: [u64; 8] = [n, 0, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let layout = bloodspark.layout.Layout {
+        rank: 1,
+        offset: 0,
+        numel: n,
+        shape,
+        strides,
+        contiguous: true,
+    }
+    let span = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let i: u64 = 0
+    while i < n {
+        pool.f64_slab[span.base + i] = start + (i.to_f64() * step)
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F64, layout }
+}
+
+pub fn tensor_eye_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    n: u64,
+) -> Tensor {
+    let numel = n * n
+    let shape: [u64; 8] = [n, n, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [n, 1, 0, 0, 0, 0, 0, 0]
+    let layout = bloodspark.layout.Layout {
+        rank: 2,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+    let span = bloodspark.storage.pool_alloc_f32(mut pool, numel)
+    let i: u64 = 0
+    while i < n {
+        pool.f32_slab[span.base + (i * n) + i] = 1.0
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F32, layout }
+}
+
+pub fn tensor_eye_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    n: u64,
+) -> Tensor {
+    let numel = n * n
+    let shape: [u64; 8] = [n, n, 0, 0, 0, 0, 0, 0]
+    let strides: [u64; 8] = [n, 1, 0, 0, 0, 0, 0, 0]
+    let layout = bloodspark.layout.Layout {
+        rank: 2,
+        offset: 0,
+        numel,
+        shape,
+        strides,
+        contiguous: true,
+    }
+    let span = bloodspark.storage.pool_alloc_f64(mut pool, numel)
+    let i: u64 = 0
+    while i < n {
+        pool.f64_slab[span.base + (i * n) + i] = 1.0
+        i += 1
+    }
+    Tensor { id: span.id, dtype: .F64, layout }
+}
+
+// Extract the single scalar value from any 1-element tensor (0-D `[]`, `[1]`, `[1, 1]`, or sliced view).
+pub fn tensor_item_f32(
+    pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> f32 fails {
+    NonScalarTensor,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if t.layout.numel != 1 {
+        fail NonScalarTensor { numel: t.layout.numel }
+    }
+    let data = bloodspark.storage.pool_slice_f32(pool, t.id)?
+    data[t.layout.offset]
+}
+
+pub fn tensor_item_f64(
+    pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> f64 fails {
+    NonScalarTensor,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if t.layout.numel != 1 {
+        fail NonScalarTensor { numel: t.layout.numel }
+    }
+    let data = bloodspark.storage.pool_slice_f64(pool, t.id)?
+    data[t.layout.offset]
 }
 
 @budget(max_heap_allocs: 0)

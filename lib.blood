@@ -118,6 +118,96 @@ pub fn randn_f64(
     bloodspark.tensor.tensor_randn_f64(mut pool, dims)?
 }
 
+pub fn rand_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    dims: [u64],
+) -> bloodspark.tensor.Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
+    bloodspark.tensor.tensor_rand_f32(mut pool, dims)?
+}
+
+pub fn rand_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    dims: [u64],
+) -> bloodspark.tensor.Tensor needs { std.sys.Random } fails { bloodspark.layout.RankOverflow, std.os.Errno } {
+    bloodspark.tensor.tensor_rand_f64(mut pool, dims)?
+}
+
+pub fn zeros_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_zeros_like(mut pool, t)
+}
+
+pub fn ones_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_ones_like(mut pool, t)
+}
+
+pub fn full_like(
+    mut pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+    val: f64,
+) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_full_like(mut pool, t, val)
+}
+
+pub fn arange_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    start: f32,
+    end: f32,
+    step: f32,
+) -> bloodspark.tensor.Tensor fails { bloodspark.tensor.InvalidRange } {
+    bloodspark.tensor.tensor_arange_f32(mut pool, start, end, step)?
+}
+
+pub fn arange_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> bloodspark.tensor.Tensor fails { bloodspark.tensor.InvalidRange } {
+    bloodspark.tensor.tensor_arange_f64(mut pool, start, end, step)?
+}
+
+pub fn eye_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    n: u64,
+) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_eye_f32(mut pool, n)
+}
+
+pub fn eye_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    n: u64,
+) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_eye_f64(mut pool, n)
+}
+
+pub fn item_f32(
+    pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    bloodspark.tensor.NonScalarTensor,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.tensor.tensor_item_f32(pool, t)?
+}
+
+pub fn item_f64(
+    pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+) -> f64 fails {
+    bloodspark.tensor.NonScalarTensor,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.tensor.tensor_item_f64(pool, t)?
+}
+
 pub fn get_f32(
     pool: bloodspark.storage.StoragePool,
     t: bloodspark.tensor.Tensor,
@@ -558,6 +648,18 @@ pub fn tape_with_capacity(cap: u64) -> bloodspark.autograd.Tape {
 
 pub fn tape_reset(mut tape: bloodspark.autograd.Tape) {
     bloodspark.autograd.tape_reset(mut tape)
+}
+
+pub fn tape_len(tape: bloodspark.autograd.Tape) -> u64 {
+    bloodspark.autograd.tape_len(tape)
+}
+
+pub fn var_clone(v: bloodspark.autograd.Var) -> bloodspark.autograd.Var {
+    bloodspark.autograd.var_clone(v)
+}
+
+pub fn var_detach(v: bloodspark.autograd.Var) -> bloodspark.autograd.Var {
+    bloodspark.autograd.var_detach(v)
 }
 
 pub fn tape_param(mut tape: bloodspark.autograd.Tape, t: bloodspark.tensor.Tensor) -> bloodspark.autograd.Var {

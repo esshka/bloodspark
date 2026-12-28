@@ -131,6 +131,16 @@ pub fn var_clone(v: Var) -> Var {
     }
 }
 
+// Zero-copy detach matching PyTorch `x.detach()`: shares underlying storage & layout
+// without participating in reverse-mode gradient propagation.
+pub fn var_detach(v: Var) -> Var {
+    Var {
+        tensor: bloodspark.tensor.tensor_clone(v.tensor),
+        node: 0,
+        requires_grad: false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tape & GradStore lifecycle (O(1) reset, 0 heap allocs once warmed)
 // ---------------------------------------------------------------------------
