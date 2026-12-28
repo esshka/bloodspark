@@ -7,13 +7,13 @@ BloodSpark's runtime library is 100% pure Blood with zero external runtime depen
 
 ## Subsystems
 
-| Directory | Responsibility | Key Files |
-| :--- | :--- | :--- |
-| **`src/core/`** | N-D strided layout, arena memory pool, tensor views, deterministic RNG | `layout.blood`, `storage.blood`, `tensor.blood`, `rng.blood` |
-| **`src/ops/`** | Pure-Blood AVX2 SIMD compute kernels (`f32`/`f64`) | `elemwise.blood`, `unary.blood`, `reduce.blood`, `activation.blood`, `matmul.blood` |
-| **`src/autograd/`** | Reverse-mode Wengert tape, gradient store, VJPs, `f64` grad-checker | `tape.blood`, `reduce_act.blood`, `matmul_view.blood`, `gradcheck.blood` |
-| **`src/nn/`** | Neural network layers, fused losses, multi-param optimizers | `linear.blood`, `losses.blood`, `optim.blood` |
-| **`src/io/`** | Atomic SHA-256 verified `BSPK` v1 binary checkpoints (`needs { std.sys.Fs }`) | `checkpoint.blood` |
+| Directory | Namespace | Responsibility | Key Files |
+| :--- | :--- | :--- | :--- |
+| **`src/core/`** | `bloodspark.{layout,storage,tensor,rng}` | N-D strided layout, arena memory pool, tensor views, deterministic RNG | `layout.blood`, `storage.blood`, `tensor.blood`, `rng.blood` |
+| **`src/ops/`** | `bloodspark.ops.{elemwise,unary,reduce,activation,matmul}` | Pure-Blood AVX2 SIMD compute kernels (`f32`/`f64`) | `elemwise.blood`, `unary.blood`, `reduce.blood`, `activation.blood`, `matmul.blood` |
+| **`src/autograd/`** | `bloodspark.autograd`, `bloodspark.autograd.{reduce_act,matmul_view}`, `bloodspark.gradcheck` | Reverse-mode Wengert tape, gradient store, VJPs, `f64` grad-checker | `tape.blood`, `reduce_act.blood`, `matmul_view.blood`, `gradcheck.blood` |
+| **`src/nn/`** | `bloodspark.{nn,losses,optim}` | Neural network layers, fused losses, multi-param optimizers | `linear.blood`, `losses.blood`, `optim.blood` |
+| **`src/io/`** | `bloodspark.io` | Atomic SHA-256 verified `BSPK` v1 binary checkpoints (`needs { std.sys.Fs }`) | `checkpoint.blood` |
 
 ## Dataflow & Memory Model
 

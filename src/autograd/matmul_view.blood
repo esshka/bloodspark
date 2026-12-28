@@ -3,8 +3,8 @@ namespace bloodspark.autograd.matmul_view
 // ---------------------------------------------------------------------------
 // Autograd Forward Ops & VJPs for MatMul and View/Shape Ops
 //
-// Zero-copy views (`var_transpose`, `var_broadcast_to`, `var_unsqueeze`,
-// `var_squeeze`) and their VJPs (`vjp_transpose`, `vjp_unsqueeze`,
+// Zero-copy views (`var_transpose`, `var_permute`, `var_slice`, `var_broadcast_to`,
+// `var_unsqueeze`, `var_squeeze`) and their VJPs (`vjp_transpose`, `vjp_unsqueeze`,
 // `vjp_squeeze`) do not take `StoragePool` — the type signature itself proves
 // zero storage mutations and zero allocations.
 // `vjp_reshape` avoids heap allocations by constructing the packed target

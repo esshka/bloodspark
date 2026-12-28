@@ -4,8 +4,8 @@ namespace bloodspark
 // Unified Root Public Surface (`bloodspark.*`)
 //
 // Because Blood 0.0.23 intentionally omits `use` / `pub use` imports (logged
-// in Blood 0.0.23), this root file provides zero-overhead type aliases and
-// forwarding entrypoints so callers can work directly against `bloodspark.*`
+// in Blood 0.0.23), this root file provides zero-overhead forwarding
+// entrypoints so callers can work directly against `bloodspark.*`
 // without memorizing internal sub-namespaces.
 // ---------------------------------------------------------------------------
 
@@ -14,7 +14,7 @@ pub fn version() -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Arena bloodspark.storage.StoragePool Lifecycle
+// StoragePool Lifecycle
 // ---------------------------------------------------------------------------
 
 pub fn pool_new() -> bloodspark.storage.StoragePool {
@@ -41,7 +41,7 @@ pub fn pool_reset_checked(
 }
 
 // ---------------------------------------------------------------------------
-// bloodspark.tensor.Tensor Constructors, Accessors & Zero-Copy Views
+// Tensor Constructors, Accessors & Zero-Copy Views
 // ---------------------------------------------------------------------------
 
 pub fn zeros_f32(
@@ -343,7 +343,7 @@ pub fn reshape(
 }
 
 // ---------------------------------------------------------------------------
-// Eager bloodspark.tensor.Tensor Compute Ops (Elemwise, Unary, Reductions, Activations, MatMul)
+// Eager Tensor Compute Ops (Elemwise, Unary, Reductions, Activations, MatMul)
 // ---------------------------------------------------------------------------
 
 pub fn add(
@@ -636,7 +636,7 @@ pub fn matmul(
 }
 
 // ---------------------------------------------------------------------------
-// Autograd bloodspark.autograd.Tape, bloodspark.autograd.GradStore & Differentiable `var_*` Ops
+// Autograd Tape, GradStore & Differentiable `var_*` Ops
 // ---------------------------------------------------------------------------
 
 pub fn tape_new() -> bloodspark.autograd.Tape {
@@ -1098,7 +1098,7 @@ pub fn gradcheck_fn_f64(
 }
 
 // ---------------------------------------------------------------------------
-// Neural Network Layers (`nn.Linear`), Losses, Optimizers & bloodspark.io.Checkpoint I/O
+// Linear Layers
 // ---------------------------------------------------------------------------
 
 pub fn linear_init_f32(
@@ -1199,6 +1199,10 @@ pub fn linear_eval(
 } {
     bloodspark.nn.linear_eval(mut pool, layer, x)?
 }
+
+// ---------------------------------------------------------------------------
+// Losses
+// ---------------------------------------------------------------------------
 
 pub fn mse_loss(
     mut pool: bloodspark.storage.StoragePool,
@@ -1322,6 +1326,10 @@ pub fn cross_entropy_indices(
     bloodspark.losses.cross_entropy_indices(mut pool, mut tape, logits, targets)?
 }
 
+// ---------------------------------------------------------------------------
+// Optimizers
+// ---------------------------------------------------------------------------
+
 pub fn sgd_default(lr: f64) -> bloodspark.optim.SgdConfig {
     bloodspark.optim.sgd_default(lr)
 }
@@ -1409,6 +1417,10 @@ pub fn adamw_step_tape(
 } {
     bloodspark.optim.adamw_step_tape(mut pool, mut opt, tape, grads)?
 }
+
+// ---------------------------------------------------------------------------
+// Checkpoint I/O
+// ---------------------------------------------------------------------------
 
 pub fn checkpoint_new() -> bloodspark.io.Checkpoint {
     bloodspark.io.checkpoint_new()

@@ -1,7 +1,7 @@
 namespace bloodspark.losses
 
 // ---------------------------------------------------------------------------
-// Loss Functions — MSE & Cross-Entropy (Soft Targets + Class Indices)
+// Loss Functions — MSE, L1, Huber, Smooth L1 & Cross-Entropy (Soft Targets + Class Indices)
 //
 // Differentiable losses composed directly over `bloodspark.autograd` primitives
 // so backward passes reuse SIMD forward/VJP kernels and O(1) StoragePool reset.

@@ -370,7 +370,7 @@ priv fn cpu_gemm_f32_ex(
             j += 8
         }
 
-        // --- Scalar tail for remaining < 8 columns (e.g. Mirage output dim 3 or CloudNet 12) ---
+        // --- Scalar tail for remaining < 8 columns (small output dimensions) ---
         if j < n {
             let rem_n = n - j
             if !b_trans {
