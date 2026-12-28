@@ -28,11 +28,11 @@ Concise architectural rules and verification commands for coding agents and cont
 4. **External `.Git` Consumer Safety (Hard Rule):**
    - Downstream users fetch BloodSpark via `.Git` (`caps: [.Fs, .Random]`). Blood does **not** fetch `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test files (`dbg_in_external`).
    - **Never** place `test` blocks using `verify` or `std.dbg` inside `lib.blood` or non-`*_tests.blood` files under `src/`. Place all unit/property tests in sibling `*_tests.blood` files or `tests/`.
-5. **4-Layer Verification (`T1–T4`):**
-   - `T1`: Ownership, `@budget(max_heap_allocs: 0)`, explicit `needs`/`fails`, typed error guards.
-   - `T2`: Deterministic PyTorch/NumPy golden oracles (`≤ 1e-5` `f32`, `≤ 1e-12` `f64`) + bit-exact seeded replay.
-   - `T3`: `pkg/verify` property fuzzing + `f64` central finite-difference grad-checks (`src/autograd/gradcheck.blood`).
-   - `T4`: End-to-end wired seams (train → save `BSPK` → reload fresh pool → bit-exact resume) + full regression.
+5. **Verification Requirements:**
+   - Compile-time checks: ownership, `@budget(max_heap_allocs: 0)`, explicit `needs`/`fails`, typed error guards.
+   - Numerical parity: PyTorch/NumPy reference checks (`<= 1e-5` `f32`, `<= 1e-12` `f64`) and bit-exact seeded replay.
+   - Property & gradient checks: `pkg/verify` property tests and `f64` central finite-difference gradient checks (`src/autograd/gradcheck.blood`).
+   - End-to-end integration: train -> save `BSPK` -> reload into a fresh pool -> bit-exact resume.
 6. **Strict IEEE-754 Benchmarking:**
    - Every new or optimized compute/memory op should be benchmarked `1T` via `benchmarks/run.py` with strict IEEE-754 flags (no `-ffast-math`) and verified output checksum parity.
 
