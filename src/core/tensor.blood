@@ -276,27 +276,6 @@ pub fn tensor_data_f64(
     raw[t.layout.offset..t.layout.offset + t.layout.numel]
 }
 
-priv fn make_packed_layout_from_shape(rank: u64, shape: [u64; 8], numel: u64) -> bloodspark.layout.Layout {
-    let strides: [u64; 8] = [0; 8]
-    let stride: u64 = 1
-    let k: u64 = rank
-    while k > 0 {
-        let idx = k - 1
-        strides[idx] = stride
-        if shape[idx] > 0 {
-            stride = stride * shape[idx]
-        }
-        k -= 1
-    }
-    bloodspark.layout.Layout {
-        rank,
-        offset: 0,
-        numel,
-        shape,
-        strides,
-        contiguous: true,
-    }
-}
 
 // Pack a non-contiguous tensor into tight row-major storage in `pool`.
 // Matches PyTorch semantics: if already contiguous (even with offset > 0), returns
@@ -320,7 +299,7 @@ pub fn tensor_contiguous(
         .F32 => bloodspark.storage.pool_materialize_strided_f32(mut pool, t.id, t.layout)?,
         .F64 => bloodspark.storage.pool_materialize_strided_f64(mut pool, t.id, t.layout)?,
     }
-    let new_layout = make_packed_layout_from_shape(t.layout.rank, t.layout.shape, t.layout.numel)
+    let new_layout = bloodspark.layout.layout_from_shape_arr(t.layout.rank, t.layout.shape)
     Tensor { id: new_id, dtype: t.dtype, layout: new_layout }
 }
 
@@ -377,38 +356,12 @@ pub fn tensor_clone(t: Tensor) -> Tensor {
     }
 }
 
-priv fn contiguous_layout_like(src: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
-    let shape: [u64; 8] = [0; 8]
-    let strides: [u64; 8] = [0; 8]
-    let rank = src.rank
-    let i: u64 = 0
-    while i < rank {
-        shape[i] = src.shape[i]
-        i += 1
-    }
-    let running: u64 = 1
-    let d = rank
-    while d > 0 {
-        d -= 1
-        strides[d] = running
-        running *= shape[d]
-    }
-    bloodspark.layout.Layout {
-        rank,
-        offset: 0,
-        numel: src.numel,
-        shape,
-        strides,
-        contiguous: true,
-    }
-}
-
 pub fn tensor_full_like(
     mut pool: bloodspark.storage.StoragePool,
     t: Tensor,
     val: f64,
 ) -> Tensor {
-    let layout = contiguous_layout_like(t.layout)
+    let layout = bloodspark.layout.layout_from_shape_arr(t.layout.rank, t.layout.shape)
     match t.dtype {
         .F32 => {
             let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, layout.numel, val.to_f32())
@@ -473,7 +426,11 @@ pub fn tensor_rand_f64(
 }
 
 priv fn arange_count(start: f64, end: f64, step: f64) -> u64 fails { InvalidRange } {
-    if step == 0.0 || std.f64.is_nan(start) || std.f64.is_nan(end) || std.f64.is_nan(step) {
+    if step == 0.0
+        || !std.f64.is_finite(start)
+        || !std.f64.is_finite(end)
+        || !std.f64.is_finite(step)
+    {
         fail InvalidRange { start, end, step }
     }
     if (step > 0.0 && end < start) || (step < 0.0 && end > start) {
@@ -542,18 +499,8 @@ pub fn tensor_eye_f32(
     mut pool: bloodspark.storage.StoragePool,
     n: u64,
 ) -> Tensor {
-    let numel = n * n
-    let shape: [u64; 8] = [n, n, 0, 0, 0, 0, 0, 0]
-    let strides: [u64; 8] = [n, 1, 0, 0, 0, 0, 0, 0]
-    let layout = bloodspark.layout.Layout {
-        rank: 2,
-        offset: 0,
-        numel,
-        shape,
-        strides,
-        contiguous: true,
-    }
-    let span = bloodspark.storage.pool_alloc_f32(mut pool, numel)
+    let layout = bloodspark.layout.layout_from_shape_arr(2, [n, n, 0, 0, 0, 0, 0, 0])
+    let span = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
     let i: u64 = 0
     while i < n {
         pool.f32_slab[span.base + (i * n) + i] = 1.0
@@ -566,18 +513,8 @@ pub fn tensor_eye_f64(
     mut pool: bloodspark.storage.StoragePool,
     n: u64,
 ) -> Tensor {
-    let numel = n * n
-    let shape: [u64; 8] = [n, n, 0, 0, 0, 0, 0, 0]
-    let strides: [u64; 8] = [n, 1, 0, 0, 0, 0, 0, 0]
-    let layout = bloodspark.layout.Layout {
-        rank: 2,
-        offset: 0,
-        numel,
-        shape,
-        strides,
-        contiguous: true,
-    }
-    let span = bloodspark.storage.pool_alloc_f64(mut pool, numel)
+    let layout = bloodspark.layout.layout_from_shape_arr(2, [n, n, 0, 0, 0, 0, 0, 0])
+    let span = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
     let i: u64 = 0
     while i < n {
         pool.f64_slab[span.base + (i * n) + i] = 1.0
