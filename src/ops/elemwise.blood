@@ -51,6 +51,25 @@ priv fn vec_vec_f32(
     match op {
         .Add => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                let r0 = std.simd.f32x8.add(a0, b0)
+                let r1 = std.simd.f32x8.add(a1, b1)
+                let r2 = std.simd.f32x8.add(a2, b2)
+                let r3 = std.simd.f32x8.add(a3, b3)
+                std.simd.f32x8.store_slice(r0, mut slab, pd + i)
+                std.simd.f32x8.store_slice(r1, mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(r2, mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(r3, mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
@@ -64,6 +83,25 @@ priv fn vec_vec_f32(
         },
         .Sub => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                let r0 = std.simd.f32x8.sub(a0, b0)
+                let r1 = std.simd.f32x8.sub(a1, b1)
+                let r2 = std.simd.f32x8.sub(a2, b2)
+                let r3 = std.simd.f32x8.sub(a3, b3)
+                std.simd.f32x8.store_slice(r0, mut slab, pd + i)
+                std.simd.f32x8.store_slice(r1, mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(r2, mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(r3, mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
@@ -77,6 +115,25 @@ priv fn vec_vec_f32(
         },
         .Mul => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                let r0 = std.simd.f32x8.mul(a0, b0)
+                let r1 = std.simd.f32x8.mul(a1, b1)
+                let r2 = std.simd.f32x8.mul(a2, b2)
+                let r3 = std.simd.f32x8.mul(a3, b3)
+                std.simd.f32x8.store_slice(r0, mut slab, pd + i)
+                std.simd.f32x8.store_slice(r1, mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(r2, mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(r3, mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
@@ -90,6 +147,25 @@ priv fn vec_vec_f32(
         },
         .Div => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                let r0 = std.simd.f32x8.div(a0, b0)
+                let r1 = std.simd.f32x8.div(a1, b1)
+                let r2 = std.simd.f32x8.div(a2, b2)
+                let r3 = std.simd.f32x8.div(a3, b3)
+                std.simd.f32x8.store_slice(r0, mut slab, pd + i)
+                std.simd.f32x8.store_slice(r1, mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(r2, mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(r3, mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
@@ -116,6 +192,17 @@ priv fn vec_splat_f32(
     match op {
         .Add => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a0, vb), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a1, vb), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a2, vb), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a3, vb), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut slab, pd + i)
@@ -128,6 +215,17 @@ priv fn vec_splat_f32(
         },
         .Sub => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a0, vb), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a1, vb), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a2, vb), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a3, vb), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut slab, pd + i)
@@ -140,6 +238,17 @@ priv fn vec_splat_f32(
         },
         .Mul => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(a0, vb), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(a1, vb), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(a2, vb), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(a3, vb), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut slab, pd + i)
@@ -152,6 +261,17 @@ priv fn vec_splat_f32(
         },
         .Div => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let a0 = std.simd.f32x8.load_slice(slab, pa + i)
+                let a1 = std.simd.f32x8.load_slice(slab, pa + i + 8)
+                let a2 = std.simd.f32x8.load_slice(slab, pa + i + 16)
+                let a3 = std.simd.f32x8.load_slice(slab, pa + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(a0, vb), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(a1, vb), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(a2, vb), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(a3, vb), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let va = std.simd.f32x8.load_slice(slab, pa + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.div(va, vb), mut slab, pd + i)
@@ -177,6 +297,17 @@ priv fn splat_vec_f32(
     match op {
         .Add => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, b0), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, b1), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, b2), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(va, b3), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut slab, pd + i)
@@ -189,6 +320,17 @@ priv fn splat_vec_f32(
         },
         .Sub => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, b0), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, b1), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, b2), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, b3), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut slab, pd + i)
@@ -201,6 +343,17 @@ priv fn splat_vec_f32(
         },
         .Mul => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, b0), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, b1), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, b2), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, b3), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut slab, pd + i)
@@ -213,6 +366,17 @@ priv fn splat_vec_f32(
         },
         .Div => {
             let i: u64 = 0
+            while i + 32 <= n {
+                let b0 = std.simd.f32x8.load_slice(slab, pb + i)
+                let b1 = std.simd.f32x8.load_slice(slab, pb + i + 8)
+                let b2 = std.simd.f32x8.load_slice(slab, pb + i + 16)
+                let b3 = std.simd.f32x8.load_slice(slab, pb + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, b0), mut slab, pd + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, b1), mut slab, pd + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, b2), mut slab, pd + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(va, b3), mut slab, pd + i + 24)
+                i += 32
+            }
             while i + 8 <= n {
                 let vb = std.simd.f32x8.load_slice(slab, pb + i)
                 std.simd.f32x8.store_slice(std.simd.f32x8.div(va, vb), mut slab, pd + i)
@@ -313,6 +477,23 @@ pub fn cpu_binary_f32(
     if lb.contiguous && is_scalar_broadcast(la) {
         let av = slab[a_base + la.offset]
         splat_vec_f32(op, mut slab, av, b_base + lb.offset, dst_base, lb.numel)
+        return
+    }
+
+    // S2.7.2: Fast 2D row-broadcast path (`[M, N] op [N]`, e.g. Linear bias add)
+    if la.rank == 2 && la.contiguous && lb.strides[0] == 0 && lb.strides[1] == 1 {
+        let rows = la.shape[0]
+        let cols = la.shape[1]
+        let pa = a_base + la.offset
+        let pb = b_base + lb.offset
+        let pd = dst_base
+        let r: u64 = 0
+        while r < rows {
+            vec_vec_f32(op, mut slab, pa, pb, pd, cols)
+            pa += cols
+            pd += cols
+            r += 1
+        }
         return
     }
 

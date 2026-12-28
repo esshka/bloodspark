@@ -1168,8 +1168,6 @@ pub fn cross_entropy_indices(
     bloodspark.losses.TargetIndexOutOfBounds,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.BroadcastIncompatible,
     bloodspark.ops.reduce.EmptyReduction,
 } {
     bloodspark.losses.cross_entropy_indices(mut pool, mut tape, logits, targets)?

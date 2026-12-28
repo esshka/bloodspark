@@ -187,8 +187,32 @@ pub fn smooth_l1_loss(
     bloodspark.autograd.reduce_act.var_mean(mut pool, mut tape, elem)?
 }
 
+priv fn scalar_layout() -> bloodspark.layout.Layout {
+    bloodspark.layout.layout_from_shape_arr(0, [0; 8])
+}
+
+priv fn vec_layout(n: u64) -> bloodspark.layout.Layout {
+    bloodspark.layout.layout_from_shape_arr(1, [n, 0, 0, 0, 0, 0, 0, 0])
+}
+
+priv fn same_shape(a: bloodspark.layout.Layout, b: bloodspark.layout.Layout) -> bool {
+    if a.rank != b.rank {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.rank {
+        if a.shape[i] != b.shape[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 // Mean Squared Error: mean((pred - target) * (pred - target)).
 // Matches `torch.nn.functional.mse_loss(pred, target, reduction='mean')`.
+// S2.7.2: Fused 1-pass SIMD forward + 1-pass SIMD backward when `pred` and `target`
+// share shape (0 intermediate `diff`/`sq` slabs); falls back to broadcast ops otherwise.
 pub fn mse_loss(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,
@@ -200,9 +224,151 @@ pub fn mse_loss(
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.ops.reduce.EmptyReduction,
 } {
+    if pred.tensor.dtype == target.tensor.dtype && same_shape(pred.tensor.layout, target.tensor.layout) {
+        let n = pred.tensor.layout.numel
+        if n == 0 {
+            fail bloodspark.ops.reduce.EmptyReduction { numel: 0 }
+        }
+        let pc = bloodspark.tensor.tensor_contiguous(mut pool, pred.tensor)?
+        let tc = bloodspark.tensor.tensor_contiguous(mut pool, target.tensor)?
+        let out_t = match pc.dtype {
+            .F32 => {
+                let ps = bloodspark.storage.pool_resolve_f32(pool, pc.id)?
+                let ts = bloodspark.storage.pool_resolve_f32(pool, tc.id)?
+                let pb = ps.base + pc.layout.offset
+                let tb = ts.base + tc.layout.offset
+                let s0 = std.simd.f32x8.splat(0.0)
+                let s1 = std.simd.f32x8.splat(0.0)
+                let s2 = std.simd.f32x8.splat(0.0)
+                let s3 = std.simd.f32x8.splat(0.0)
+                let i: u64 = 0
+                while i + 32 <= n {
+                    let d0 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i), std.simd.f32x8.load_slice(pool.f32_slab, tb + i))
+                    let d1 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 8), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 8))
+                    let d2 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 16), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 16))
+                    let d3 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 24), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 24))
+                    s0 = std.simd.f32x8.fma(d0, d0, s0)
+                    s1 = std.simd.f32x8.fma(d1, d1, s1)
+                    s2 = std.simd.f32x8.fma(d2, d2, s2)
+                    s3 = std.simd.f32x8.fma(d3, d3, s3)
+                    i += 32
+                }
+                while i + 8 <= n {
+                    let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i), std.simd.f32x8.load_slice(pool.f32_slab, tb + i))
+                    s0 = std.simd.f32x8.fma(d, d, s0)
+                    i += 8
+                }
+                let acc = std.simd.f32x8.reduce_add(std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3)))
+                while i < n {
+                    let d = pool.f32_slab[pb + i] - pool.f32_slab[tb + i]
+                    acc += d * d
+                    i += 1
+                }
+                let dst = bloodspark.storage.pool_alloc_f32(mut pool, 1)
+                pool.f32_slab[dst.base] = acc / n.to_f32()
+                bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: scalar_layout() }
+            },
+            .F64 => {
+                let ps = bloodspark.storage.pool_resolve_f64(pool, pc.id)?
+                let ts = bloodspark.storage.pool_resolve_f64(pool, tc.id)?
+                let pb = ps.base + pc.layout.offset
+                let tb = ts.base + tc.layout.offset
+                let s0 = std.simd.f64x4.splat(0.0)
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let d = std.simd.f64x4.sub(std.simd.f64x4.load_slice(pool.f64_slab, pb + i), std.simd.f64x4.load_slice(pool.f64_slab, tb + i))
+                    s0 = std.simd.f64x4.fma(d, d, s0)
+                    i += 4
+                }
+                let acc = std.simd.f64x4.reduce_add(s0)
+                while i < n {
+                    let d = pool.f64_slab[pb + i] - pool.f64_slab[tb + i]
+                    acc += d * d
+                    i += 1
+                }
+                let dst = bloodspark.storage.pool_alloc_f64(mut pool, 1)
+                pool.f64_slab[dst.base] = acc / n.to_f64()
+                bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
+            },
+        }
+        let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad }
+        let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad }
+        return bloodspark.autograd.tape_push_binary(mut tape, .MseLoss, pc_var, tc_var, out_t)
+    }
     let diff = bloodspark.autograd.var_sub(mut pool, mut tape, pred, target)?
     let sq = bloodspark.autograd.var_mul(mut pool, mut tape, diff, diff)?
     bloodspark.autograd.reduce_act.var_mean(mut pool, mut tape, sq)?
+}
+
+pub fn vjp_mse_loss_arg(
+    mut pool: bloodspark.storage.StoragePool,
+    pred: bloodspark.tensor.Tensor,
+    target: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    sign: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let n = pred.layout.numel
+    let out_layout = bloodspark.layout.layout_from_shape_arr(pred.layout.rank, pred.layout.shape)
+    match pred.dtype {
+        .F32 => {
+            let ps = bloodspark.storage.pool_resolve_f32(pool, pred.id)?
+            let ts = bloodspark.storage.pool_resolve_f32(pool, target.id)?
+            let ds = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+            let pb = ps.base + pred.layout.offset
+            let tb = ts.base + target.layout.offset
+            let scale: f32 = (sign * 2.0 / n.to_f64()).to_f32() * pool.f32_slab[ds.base + dout.layout.offset]
+            let vscale = std.simd.f32x8.splat(scale)
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+            let db = dst.base
+            let i: u64 = 0
+            while i + 32 <= n {
+                let d0 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i), std.simd.f32x8.load_slice(pool.f32_slab, tb + i))
+                let d1 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 8), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 8))
+                let d2 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 16), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 16))
+                let d3 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 24), std.simd.f32x8.load_slice(pool.f32_slab, tb + i + 24))
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d0, vscale), mut pool.f32_slab, db + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d1, vscale), mut pool.f32_slab, db + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d2, vscale), mut pool.f32_slab, db + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d3, vscale), mut pool.f32_slab, db + i + 24)
+                i += 32
+            }
+            while i + 8 <= n {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pool.f32_slab, pb + i), std.simd.f32x8.load_slice(pool.f32_slab, tb + i))
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d, vscale), mut pool.f32_slab, db + i)
+                i += 8
+            }
+            while i < n {
+                pool.f32_slab[db + i] = (pool.f32_slab[pb + i] - pool.f32_slab[tb + i]) * scale
+                i += 1
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let ps = bloodspark.storage.pool_resolve_f64(pool, pred.id)?
+            let ts = bloodspark.storage.pool_resolve_f64(pool, target.id)?
+            let ds = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+            let pb = ps.base + pred.layout.offset
+            let tb = ts.base + target.layout.offset
+            let scale: f64 = (sign * 2.0 / n.to_f64()) * pool.f64_slab[ds.base + dout.layout.offset]
+            let vscale = std.simd.f64x4.splat(scale)
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+            let db = dst.base
+            let i: u64 = 0
+            while i + 4 <= n {
+                let d = std.simd.f64x4.sub(std.simd.f64x4.load_slice(pool.f64_slab, pb + i), std.simd.f64x4.load_slice(pool.f64_slab, tb + i))
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(d, vscale), mut pool.f64_slab, db + i)
+                i += 4
+            }
+            while i < n {
+                pool.f64_slab[db + i] = (pool.f64_slab[pb + i] - pool.f64_slab[tb + i]) * scale
+                i += 1
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
 }
 
 // Soft-target cross-entropy along the last axis (`axis = logits.rank - 1`):
@@ -270,8 +436,6 @@ pub fn cross_entropy_indices(
     TargetIndexOutOfBounds,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.AxisOutOfBounds,
-    bloodspark.layout.BroadcastIncompatible,
     bloodspark.ops.reduce.EmptyReduction,
 } {
     let rank = logits.tensor.layout.rank
@@ -307,45 +471,294 @@ pub fn cross_entropy_indices(
         b += 1
     }
 
+    // S2.7.2: Fused gather-NLL forward + 1-pass softmax-minus-1 backward.
+    // Zero one-hot `[B, C]` allocation, 1 tape node instead of 5, and 0 `exp` calls in backward.
+    let lc = bloodspark.tensor.tensor_contiguous(mut pool, logits.tensor)?
     let total = batch_size * num_classes
-    let one_hot_id = match logits.tensor.dtype {
+    let probs_layout = bloodspark.layout.layout_from_shape_arr(rank, lc.layout.shape)
+    let need_grad = logits.requires_grad
+
+    match lc.dtype {
         .F32 => {
-            let dst = bloodspark.storage.pool_alloc_f32(mut pool, total)
-            let i: u64 = 0
-            while i < total {
-                pool.f32_slab[dst.base + i] = 0.0
-                i += 1
+            let ls = bloodspark.storage.pool_resolve_f32(pool, lc.id)?
+            let lb = ls.base + lc.layout.offset
+            let probs_alloc = if need_grad {
+                bloodspark.storage.pool_alloc_f32(mut pool, total)
+            } else {
+                bloodspark.storage.pool_alloc_f32(mut pool, 0)
             }
+            let pb = probs_alloc.base
+            let loss_sum: f32 = 0.0
             let r: u64 = 0
             while r < batch_size {
-                pool.f32_slab[dst.base + r * num_classes + targets[r]] = 1.0
+                let row_src = lb + r * num_classes
+                let row_dst = pb + r * num_classes
+
+                // Pass 1: row max
+                let row_max: f32 = std.f32.NEG_INFINITY
+                let c: u64 = 0
+                if num_classes >= 8 {
+                    let vmax = std.simd.f32x8.load_slice(pool.f32_slab, row_src)
+                    c = 8
+                    while c + 8 <= num_classes {
+                        vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.load_slice(pool.f32_slab, row_src + c))
+                        c += 8
+                    }
+                    row_max = std.simd.f32x8.reduce_max(vmax)
+                }
+                while c < num_classes {
+                    let v = pool.f32_slab[row_src + c]
+                    if v > row_max {
+                        row_max = v
+                    }
+                    c += 1
+                }
+
+                // Pass 2: SIMD exp(x - row_max) + sum (saving unnormalized exp only if need_grad)
+                let vmax_s = std.simd.f32x8.splat(row_max)
+                let vsum = std.simd.f32x8.splat(0.0)
+                let j: u64 = 0
+                while j + 8 <= num_classes {
+                    let v = std.simd.f32x8.load_slice(pool.f32_slab, row_src + j)
+                    let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(v, vmax_s))
+                    if need_grad {
+                        std.simd.f32x8.store_slice(e, mut pool.f32_slab, row_dst + j)
+                    }
+                    vsum = std.simd.f32x8.add(vsum, e)
+                    j += 8
+                }
+                let sum: f32 = std.simd.f32x8.reduce_add(vsum)
+                while j < num_classes {
+                    let e = std.f32.exp(pool.f32_slab[row_src + j] - row_max)
+                    if need_grad {
+                        pool.f32_slab[row_dst + j] = e
+                    }
+                    sum += e
+                    j += 1
+                }
+
+                let target_logit = pool.f32_slab[row_src + targets[r]]
+                loss_sum += (row_max - target_logit) + std.f32.ln(sum)
+
+                // Pass 3 (only if need_grad): normalize probs = exp / sum for 0-exp backward
+                if need_grad {
+                    let inv_sum: f32 = 1.0 / sum
+                    let vinv = std.simd.f32x8.splat(inv_sum)
+                    let k: u64 = 0
+                    while k + 8 <= num_classes {
+                        let v = std.simd.f32x8.load_slice(pool.f32_slab, row_dst + k)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vinv), mut pool.f32_slab, row_dst + k)
+                        k += 8
+                    }
+                    while k < num_classes {
+                        pool.f32_slab[row_dst + k] = pool.f32_slab[row_dst + k] * inv_sum
+                        k += 1
+                    }
+                }
                 r += 1
             }
-            dst.id
+            let out_alloc = bloodspark.storage.pool_alloc_f32(mut pool, 1)
+            pool.f32_slab[out_alloc.base] = loss_sum / batch_size.to_f32()
+            let out_t = bloodspark.tensor.Tensor { id: out_alloc.id, dtype: .F32, layout: scalar_layout() }
+            if !need_grad {
+                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false }
+            }
+            let tgt_alloc = bloodspark.storage.pool_alloc_f64(mut pool, batch_size)
+            let ti: u64 = 0
+            while ti < batch_size {
+                pool.f64_slab[tgt_alloc.base + ti] = targets[ti].to_f64()
+                ti += 1
+            }
+            let probs_t = bloodspark.tensor.Tensor { id: probs_alloc.id, dtype: .F32, layout: probs_layout }
+            let tgt_t = bloodspark.tensor.Tensor { id: tgt_alloc.id, dtype: .F64, layout: vec_layout(batch_size) }
+            bloodspark.autograd.tape_push_unary_saved(
+                mut tape,
+                .CrossEntropyIndices,
+                logits,
+                probs_t,
+                tgt_t,
+                out_t,
+                batch_size,
+                num_classes,
+            )
         },
         .F64 => {
-            let dst = bloodspark.storage.pool_alloc_f64(mut pool, total)
-            let i: u64 = 0
-            while i < total {
-                pool.f64_slab[dst.base + i] = 0.0
-                i += 1
+            let ls = bloodspark.storage.pool_resolve_f64(pool, lc.id)?
+            let lb = ls.base + lc.layout.offset
+            let probs_alloc = if need_grad {
+                bloodspark.storage.pool_alloc_f64(mut pool, total)
+            } else {
+                bloodspark.storage.pool_alloc_f64(mut pool, 0)
             }
+            let pb = probs_alloc.base
+            let loss_sum: f64 = 0.0
             let r: u64 = 0
             while r < batch_size {
-                pool.f64_slab[dst.base + r * num_classes + targets[r]] = 1.0
+                let row_src = lb + r * num_classes
+                let row_dst = pb + r * num_classes
+
+                let row_max: f64 = std.f64.NEG_INFINITY
+                let c: u64 = 0
+                if num_classes >= 4 {
+                    let vmax = std.simd.f64x4.load_slice(pool.f64_slab, row_src)
+                    c = 4
+                    while c + 4 <= num_classes {
+                        vmax = std.simd.f64x4.max(vmax, std.simd.f64x4.load_slice(pool.f64_slab, row_src + c))
+                        c += 4
+                    }
+                    row_max = std.simd.f64x4.reduce_max(vmax)
+                }
+                while c < num_classes {
+                    let v = pool.f64_slab[row_src + c]
+                    if v > row_max {
+                        row_max = v
+                    }
+                    c += 1
+                }
+
+                let sum: f64 = 0.0
+                let j: u64 = 0
+                while j < num_classes {
+                    let e = std.f64.exp(pool.f64_slab[row_src + j] - row_max)
+                    if need_grad {
+                        pool.f64_slab[row_dst + j] = e
+                    }
+                    sum += e
+                    j += 1
+                }
+
+                let target_logit = pool.f64_slab[row_src + targets[r]]
+                loss_sum += (row_max - target_logit) + std.f64.ln(sum)
+
+                if need_grad {
+                    let inv_sum: f64 = 1.0 / sum
+                    let vinv = std.simd.f64x4.splat(inv_sum)
+                    let k: u64 = 0
+                    while k + 4 <= num_classes {
+                        let v = std.simd.f64x4.load_slice(pool.f64_slab, row_dst + k)
+                        std.simd.f64x4.store_slice(std.simd.f64x4.mul(v, vinv), mut pool.f64_slab, row_dst + k)
+                        k += 4
+                    }
+                    while k < num_classes {
+                        pool.f64_slab[row_dst + k] = pool.f64_slab[row_dst + k] * inv_sum
+                        k += 1
+                    }
+                }
                 r += 1
             }
-            dst.id
+            let out_alloc = bloodspark.storage.pool_alloc_f64(mut pool, 1)
+            pool.f64_slab[out_alloc.base] = loss_sum / batch_size.to_f64()
+            let out_t = bloodspark.tensor.Tensor { id: out_alloc.id, dtype: .F64, layout: scalar_layout() }
+            if !need_grad {
+                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false }
+            }
+            let tgt_alloc = bloodspark.storage.pool_alloc_f64(mut pool, batch_size)
+            let ti: u64 = 0
+            while ti < batch_size {
+                pool.f64_slab[tgt_alloc.base + ti] = targets[ti].to_f64()
+                ti += 1
+            }
+            let probs_t = bloodspark.tensor.Tensor { id: probs_alloc.id, dtype: .F64, layout: probs_layout }
+            let tgt_t = bloodspark.tensor.Tensor { id: tgt_alloc.id, dtype: .F64, layout: vec_layout(batch_size) }
+            bloodspark.autograd.tape_push_unary_saved(
+                mut tape,
+                .CrossEntropyIndices,
+                logits,
+                probs_t,
+                tgt_t,
+                out_t,
+                batch_size,
+                num_classes,
+            )
         },
     }
-    let out_layout = bloodspark.layout.layout_from_shape_arr(rank, logits.tensor.layout.shape)
-    let one_hot = bloodspark.tensor.Tensor {
-        id: one_hot_id,
-        dtype: logits.tensor.dtype,
-        layout: out_layout,
+}
+
+pub fn vjp_cross_entropy_indices(
+    mut pool: bloodspark.storage.StoragePool,
+    probs: bloodspark.tensor.Tensor,
+    targets_t: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    batch_size: u64,
+    num_classes: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let total = batch_size * num_classes
+    let out_layout = bloodspark.layout.layout_from_shape_arr(probs.layout.rank, probs.layout.shape)
+    let ts = bloodspark.storage.pool_resolve_f64(pool, targets_t.id)?
+    let tb = ts.base + targets_t.layout.offset
+
+    match probs.dtype {
+        .F32 => {
+            let ps = bloodspark.storage.pool_resolve_f32(pool, probs.id)?
+            let ds = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+            let pb = ps.base + probs.layout.offset
+            let scale: f32 = pool.f32_slab[ds.base + dout.layout.offset] / batch_size.to_f32()
+            let vscale = std.simd.f32x8.splat(scale)
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, total)
+            let db = dst.base
+
+            let i: u64 = 0
+            while i + 32 <= total {
+                let p0 = std.simd.f32x8.load_slice(pool.f32_slab, pb + i)
+                let p1 = std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 8)
+                let p2 = std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 16)
+                let p3 = std.simd.f32x8.load_slice(pool.f32_slab, pb + i + 24)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(p0, vscale), mut pool.f32_slab, db + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(p1, vscale), mut pool.f32_slab, db + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(p2, vscale), mut pool.f32_slab, db + i + 16)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(p3, vscale), mut pool.f32_slab, db + i + 24)
+                i += 32
+            }
+            while i + 8 <= total {
+                let p = std.simd.f32x8.load_slice(pool.f32_slab, pb + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(p, vscale), mut pool.f32_slab, db + i)
+                i += 8
+            }
+            while i < total {
+                pool.f32_slab[db + i] = pool.f32_slab[pb + i] * scale
+                i += 1
+            }
+
+            let r: u64 = 0
+            while r < batch_size {
+                let cls = pool.f64_slab[tb + r].to_u64()
+                pool.f32_slab[db + r * num_classes + cls] -= scale
+                r += 1
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let ps = bloodspark.storage.pool_resolve_f64(pool, probs.id)?
+            let ds = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+            let pb = ps.base + probs.layout.offset
+            let scale: f64 = pool.f64_slab[ds.base + dout.layout.offset] / batch_size.to_f64()
+            let vscale = std.simd.f64x4.splat(scale)
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, total)
+            let db = dst.base
+
+            let i: u64 = 0
+            while i + 4 <= total {
+                let p = std.simd.f64x4.load_slice(pool.f64_slab, pb + i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(p, vscale), mut pool.f64_slab, db + i)
+                i += 4
+            }
+            while i < total {
+                pool.f64_slab[db + i] = pool.f64_slab[pb + i] * scale
+                i += 1
+            }
+
+            let r: u64 = 0
+            while r < batch_size {
+                let cls = pool.f64_slab[tb + r].to_u64()
+                pool.f64_slab[db + r * num_classes + cls] -= scale
+                r += 1
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
     }
-    let target_var = bloodspark.autograd.tape_const(mut tape, one_hot)
-    cross_entropy_loss(mut pool, mut tape, logits, target_var)?
 }
 
 // ===========================================================================
@@ -563,8 +976,6 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
         InvalidLogitsRank { .. } => false
         bloodspark.storage.InvalidStorageId { .. } => false
         bloodspark.storage.DtypeMismatch { .. } => false
-        bloodspark.layout.AxisOutOfBounds { .. } => false
-        bloodspark.layout.BroadcastIncompatible { .. } => false
         bloodspark.ops.reduce.EmptyReduction { .. } => false
     }
     assert caught_oob == true
@@ -583,8 +994,6 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
         InvalidLogitsRank { .. } => false
         bloodspark.storage.InvalidStorageId { .. } => false
         bloodspark.storage.DtypeMismatch { .. } => false
-        bloodspark.layout.AxisOutOfBounds { .. } => false
-        bloodspark.layout.BroadcastIncompatible { .. } => false
         bloodspark.ops.reduce.EmptyReduction { .. } => false
     }
     assert caught_len == true
@@ -602,8 +1011,6 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
         TargetLengthMismatch { .. } => false
         bloodspark.storage.InvalidStorageId { .. } => false
         bloodspark.storage.DtypeMismatch { .. } => false
-        bloodspark.layout.AxisOutOfBounds { .. } => false
-        bloodspark.layout.BroadcastIncompatible { .. } => false
         bloodspark.ops.reduce.EmptyReduction { .. } => false
     }
     assert caught_rank_idx == true
@@ -914,4 +1321,73 @@ test "S2.6.1 (T3): f64 finite-diff gradcheck for huber_loss & smooth_l1_loss" {
         assert abs_diff_f64(ag[idx], fd) < 1e-8
         idx += 1
     }
+}
+
+test "S2.7.2 (T2/T3): Fused SIMD mse_loss (pred+target grads) and gather-NLL cross_entropy_indices" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+
+    // 1. Fused mse_loss f32 on N=70 (>32 unrolled SIMD + tail) with both pred & target requiring grad
+    let p_arr: [f32; 70] = [0.0; 70]
+    let t_arr: [f32; 70] = [0.0; 70]
+    let expected_sum: f32 = 0.0
+    let i: u64 = 0
+    while i < 70 {
+        p_arr[i] = (i.to_f32() * 0.07) - 2.1
+        t_arr[i] = (i.to_f32() * 0.03) - 0.5
+        let d = p_arr[i] - t_arr[i]
+        expected_sum += d * d
+        i += 1
+    }
+    let pt = bloodspark.tensor.tensor_from_slice_f32(mut pool, [70], p_arr)?
+    let tt = bloodspark.tensor.tensor_from_slice_f32(mut pool, [70], t_arr)?
+    let pv = bloodspark.autograd.tape_param(mut tape, pt)
+    let tv = bloodspark.autograd.tape_param(mut tape, tt)
+    let loss = mse_loss(mut pool, mut tape, pv, tv)?
+    let lv = bloodspark.tensor.tensor_get_f32(pool, loss.tensor, [])?
+    assert abs_diff_f32(lv, expected_sum / 70.0) < 1.0e-5
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let gp = bloodspark.tensor.tensor_data_f32(pool, bloodspark.autograd.grad_of(grads, pv)?)?
+    let gt = bloodspark.tensor.tensor_data_f32(pool, bloodspark.autograd.grad_of(grads, tv)?)?
+    let k: u64 = 0
+    while k < 70 {
+        let ref_g = (2.0 / 70.0) * (p_arr[k] - t_arr[k])
+        assert abs_diff_f32(gp[k], ref_g) < 1.0e-5
+        assert abs_diff_f32(gt[k], -ref_g) < 1.0e-5
+        k += 1
+    }
+
+    // 2. Fused cross_entropy_indices f32 on [2, 40] (>32 classes SIMD + tail), grad + no-grad parity
+    let lg_arr: [f32; 80] = [0.0; 80]
+    let j: u64 = 0
+    while j < 80 {
+        lg_arr[j] = ((j % 11).to_f32() - 5.0) * 0.25
+        j += 1
+    }
+    let lt = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 40], lg_arr)?
+    bloodspark.autograd.tape_reset(mut tape)
+    let lv_ng = bloodspark.autograd.tape_const(mut tape, lt)
+    let ce_ng = cross_entropy_indices(mut pool, mut tape, lv_ng, [7, 35])?
+    let val_ng = bloodspark.tensor.tensor_get_f32(pool, ce_ng.tensor, [])?
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let lv_rg = bloodspark.autograd.tape_param(mut tape, lt)
+    let ce_rg = cross_entropy_indices(mut pool, mut tape, lv_rg, [7, 35])?
+    let val_rg = bloodspark.tensor.tensor_get_f32(pool, ce_rg.tensor, [])?
+    assert abs_diff_f32(val_ng, val_rg) < 1.0e-6
+
+    bloodspark.autograd.tape_backward_into(mut pool, tape, ce_rg, mut grads)?
+    let gl = bloodspark.tensor.tensor_data_f32(pool, bloodspark.autograd.grad_of(grads, lv_rg)?)?
+    // Sum of CE gradients across each row must be ~0 (sum(softmax) - 1 == 0)
+    let r0_sum: f32 = 0.0
+    let r1_sum: f32 = 0.0
+    let c: u64 = 0
+    while c < 40 {
+        r0_sum += gl[c]
+        r1_sum += gl[40 + c]
+        c += 1
+    }
+    assert abs_diff_f32(r0_sum, 0.0) < 1.0e-5
+    assert abs_diff_f32(r1_sum, 0.0) < 1.0e-5
 }

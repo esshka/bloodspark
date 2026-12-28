@@ -68,6 +68,9 @@ pub enum OpKind {
     Squeeze
     Permute
     Slice
+    // S2.7.2: Fused 1-pass losses
+    MseLoss
+    CrossEntropyIndices
 }
 
 @derive(Eq, Show)
@@ -317,6 +320,48 @@ pub fn tape_push_unary(
     scalar_f64: f64,
 ) -> Var {
     tape_push_unary_ex(mut tape, op, a, out, axis0, axis1, 0, keepdim, scalar_f64)
+}
+
+pub fn tape_push_unary_saved(
+    mut tape: Tape,
+    op: OpKind,
+    a: Var,
+    saved0: bloodspark.tensor.Tensor,
+    saved1: bloodspark.tensor.Tensor,
+    out: bloodspark.tensor.Tensor,
+    axis0: u64,
+    axis1: u64,
+) -> Var {
+    if !a.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+        }
+    }
+    let node = TapeNode {
+        op,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: true,
+        in1: 0,
+        has_in1: false,
+        in1_rg: false,
+        saved0: tensor_clone(saved0),
+        saved1: tensor_clone(saved1),
+        out: tensor_clone(out),
+        axis0,
+        axis1,
+        axis2: 0,
+        keepdim: false,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+    }
 }
 
 pub fn tape_push_binary(
@@ -1024,6 +1069,29 @@ pub fn tape_backward_into(
                 .Permute => {
                     if in0_rg {
                         let g0 = bloodspark.autograd.matmul_view.vjp_permute_packed(dout, tape.nodes[idx].axis0, tape.nodes[idx].axis1)
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .MseLoss => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_mse_loss_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_mse_loss_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .CrossEntropyIndices => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_cross_entropy_indices(
+                            mut pool,
+                            tape.nodes[idx].saved0,
+                            tape.nodes[idx].saved1,
+                            dout,
+                            tape.nodes[idx].axis0,
+                            tape.nodes[idx].axis1,
+                        )?
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },
