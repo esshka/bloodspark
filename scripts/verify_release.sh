@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Deterministic release & Blood-toolchain verification gate for BloodSpark.
 #
-# Runs the same 5 checks locally, in CI, and during Blood compiler upgrades:
-#   [1/5] blood check + blood lint (0 findings)
-#   [2/5] blood test --release (full unit, parity, gradcheck, and integration suite)
-#   [3/5] runnable example smoke (examples/regression.blood)
-#   [4/5] external consumer smoke test (fresh temp Blood package depending on bloodspark)
-#   [5/5] public repo hygiene & private-leak guard
+# Runs the same 6 checks locally, in CI, and during Blood compiler upgrades:
+#   [1/6] blood check + blood lint (0 findings)
+#   [2/6] blood test --release (full unit, parity, gradcheck, and integration suite)
+#   [3/6] runnable example smoke (examples/regression.blood)
+#   [4/6] external consumer smoke test (fresh temp Blood package depending on bloodspark)
+#   [5/6] public API golden snapshot (tests/invariants/api.golden)
+#   [6/6] public repo hygiene & private-leak guard
 #
 # Optional flags:
 #   --with-bench    Also run parity-gated MLP training step micro-benchmark
-#   --skip-hygiene  Skip check [5/5] (for pre-untrack local runs only)
+#   --skip-hygiene  Skip check [6/6] (for pre-untrack local runs only)
 
 set -euo pipefail
 
@@ -44,22 +45,22 @@ echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
 echo "Root     : $ROOT"
 echo ""
 
-echo "[1/5] blood pkg fetch && blood check && blood lint ..."
+echo "[1/6] blood pkg fetch && blood check && blood lint ..."
 "$BLOOD" pkg fetch
 "$BLOOD" check
 "$BLOOD" lint
 
 echo ""
-echo "[2/5] blood test --release ..."
+echo "[2/6] blood test --release ..."
 "$BLOOD" test --release
 
 echo ""
-echo "[3/5] Runnable example smoke (bloodspark_examples.regression.main) ..."
+echo "[3/6] Runnable example smoke (bloodspark_examples.regression.main) ..."
 "$BLOOD" run bloodspark_examples.regression.main --release >/dev/null
 echo "ok: regression example converged & replayed bit-exact"
 
 echo ""
-echo "[4/5] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
+echo "[4/6] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 HEAD_REV="$(git rev-parse HEAD)"
@@ -138,10 +139,14 @@ EOF
 echo "ok: external consumer fetched via .Git, compiled & passed"
 
 echo ""
+echo "[5/6] Public API golden snapshot (tests/invariants/api.golden) ..."
+python3 "$ROOT/scripts/check_api_golden.py"
+
+echo ""
 if [ "$SKIP_HYGIENE" -eq 1 ]; then
-  echo "[5/5] Public hygiene check skipped (--skip-hygiene)"
+  echo "[6/6] Public hygiene check skipped (--skip-hygiene)"
 else
-  echo "[5/5] Public repo hygiene & private-leak guard ..."
+  echo "[6/6] Public repo hygiene & private-leak guard ..."
   BAD=0
   for f in .omp/AGENTS.md BLUEPRINT.md BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
     if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
