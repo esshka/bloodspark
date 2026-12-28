@@ -1,18 +1,13 @@
-namespace bloodspark_examples.g3_1_seam_tests
+namespace bloodspark_examples.examples_tests
 
 // ---------------------------------------------------------------------------
-// S3.1.3: Gate 3.1 Seam, Deterministic Replay & Full Regression Tests (T1–T4)
-//
-// End-to-end verification of the `examples/` proofs:
-//   - T1: Typed error handling on malformed IDX binary headers/payloads
-//         (`InvalidIdxMagic`, `InvalidIdxDimensions`, `TruncatedIdxFile`, `InvalidLabel`).
-//   - T2: Bit-exact (`f32.to_bits`) deterministic replay across fresh runs of
-//         both linear & nonlinear regression (`SeededRandom`).
-//   - T4: Full MNIST MLP train -> save `BSPK` (model + AdamW state) -> reload
-//         into a fresh `StoragePool` -> resume training bit-exact next step.
+// End-to-end verification of the runnable `examples/` programs:
+//   - Typed error handling on malformed MNIST IDX headers/payloads
+//   - Bit-exact (`f32.to_bits`) deterministic replay across fresh runs
+//   - Full MNIST MLP train -> save `BSPK` (weights + AdamW) -> reload -> resume
 // ---------------------------------------------------------------------------
 
-test "S3.1.3 (T1): IDX binary parser rejects malformed magic, dims, truncation, and out-of-range labels" {
+test "IDX binary parser rejects malformed magic, dims, truncation, and out-of-range labels" {
     // 1. Bad image magic
     let bad_img_magic: [u8; 16] = [0, 0, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2]
     let got_bad_magic = try {
@@ -58,7 +53,7 @@ test "S3.1.3 (T1): IDX binary parser rejects malformed magic, dims, truncation, 
     assert got_bad_lbl
 }
 
-test "S3.1.3 (T2/T4): Regression deterministic replay & MNIST train->save->reload->resume bit-exact seam" {
+test "Regression deterministic replay & MNIST train->save->reload->resume bit-exact seam" {
     // 1. Linear regression bit-exact deterministic replay
     let lin1 = bloodspark_examples.regression.run_linear_regression(2026, 250)?
     let lin2 = bloodspark_examples.regression.run_linear_regression(2026, 250)?

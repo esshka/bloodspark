@@ -35,7 +35,7 @@ BLOODSPARK_ROOT = SCRIPT_DIR.parent.parent
 DATA_DIR = BLOODSPARK_ROOT / "data" / "mirage"
 BIN_PATH = BLOODSPARK_ROOT / "benchmarks" / "bin" / "mirage_bench"
 RESULTS_PATH = SCRIPT_DIR / "results.json"
-MARKDOWN_PATH = BLOODSPARK_ROOT / "MIRAGE_BENCHMARKS.md"
+MARKDOWN_PATH = BLOODSPARK_ROOT / "benchmarks" / "mirage" / "README.md"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import bench_pytorch as bp  # noqa: E402

@@ -27,7 +27,7 @@
 
 ### Real-World Neural Shader MLPs (Mirage `SkyNet` / `CloudNet` / `TerrainNet`, `0` heap allocs/step)
 
-> Full report, exact 10-step lockstep parity (`≤ 7.45e-08`), and quality metrics: [MIRAGE_BENCHMARKS.md](./MIRAGE_BENCHMARKS.md)
+> Full report, exact 10-step lockstep parity (`≤ 7.45e-08`), and quality metrics: [benchmarks/mirage/README.md](./benchmarks/mirage/README.md)
 
 | Workload | BloodSpark (`1T`) | PyTorch (`1T`) | PyTorch (`16T` default) | Blood vs PT `1T` | Blood vs PT `16T` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -53,9 +53,9 @@
 | `mlp_train_b32_h64` | `32×64→64→16` | **`63.45 µs`** | `95.22 µs` | **`1.50×`** | `7.95e-11` ✅ |
 | `mlp_train_b64_h128` | `64×128→128→32` | **`319.44 µs`** | `335.51 µs` | **`1.05×`** | `3.96e-10` ✅ |
 
-## Scoreboard by Gate
+## Micro-Benchmark Scoreboard (`1T`)
 
-### G0.2 — Blood Pillars Baseline
+### Arena & Memory Pillars
 
 | Op                                                          | Shape      |    Blood |            C |     Rust |     NumPy |   PyTorch |  vs C |     vs PT |    Parity |
 | :---------------------------------------------------------- | :--------- | -------: | -----------: | -------: | --------: | --------: | ----: | --------: | --------: |
@@ -63,7 +63,7 @@
 | [dot_f64_256](./benchmarks/blood/g0_2_pillars.blood)        | 256 f64    |  0.29 µs |  **0.25 µs** |  0.25 µs |   0.62 µs |   1.40 µs | 0.85× | **4.85×** | 5.7e-14 ✅ |
 | [poly_gradcheck_250](./benchmarks/blood/g0_2_pillars.blood) | 250 f64    |  2.43 µs |  **2.12 µs** |  2.23 µs |  14.31 µs |  30.34 µs | 0.87× | **12.5×** | 0.0e+00 ✅ |
 
-### G1.1 — Strided Views & Contiguous
+### Strided Views & Contiguous
 
 | Op                                                               | Shape       |     Blood |         C |      Rust |        NumPy |       PyTorch |      vs C |     vs PT |    Parity |
 | :--------------------------------------------------------------- | :---------- | --------: | --------: | --------: | -----------: | ------------: | --------: | --------: | --------: |
@@ -71,7 +71,7 @@
 | [slice_contig_512](./benchmarks/blood/g1_1_contiguous.blood)     | 256x512 f32 |  21.58 µs |  21.35 µs |  23.23 µs | **20.39 µs** |      22.32 µs |     0.99× | **1.03×** | 0.0e+00 ✅ |
 | [bcast_contig_512](./benchmarks/blood/g1_1_contiguous.blood)     | 512x512 f32 |  33.63 µs |  42.05 µs |  42.77 µs |     38.76 µs |  **32.69 µs** | **1.25×** |     0.97× | 0.0e+00 ✅ |
 
-### G1.2 — Core Ops & GEMM
+### Core Tensor Ops & GEMM
 
 | Op                                                   | Shape              |          Blood |            C |         Rust |           NumPy |       PyTorch |      vs C |     vs PT |    Parity |
 | :--------------------------------------------------- | :----------------- | -------------: | -----------: | -----------: | --------------: | ------------: | --------: | --------: | --------: |
@@ -85,14 +85,14 @@
 | [matmul_256](./benchmarks/blood/g1_2_ops.blood)      | 256x256 f32        |      564.23 µs |  3,626.58 µs |  3,265.68 µs |   **526.01 µs** |     527.71 µs | **6.43×** |     0.94× | 6.4e-08 ✅ |
 | [matmul_512](./benchmarks/blood/g1_2_ops.blood)      | 512x512 f32        |    4,454.98 µs | 33,751.70 µs | 26,632.37 µs | **4,188.45 µs** |   4,249.74 µs | **7.58×** |     0.95× | 1.0e-07 ✅ |
 
-### G2.1 — Autograd Forward + Backward
+### Autograd Forward + Backward
 
 | Op                                                         | Shape           |     Blood |         C |      Rust |         NumPy |   PyTorch |      vs C |     vs PT |    Parity |
 | :--------------------------------------------------------- | :-------------- | --------: | --------: | --------: | ------------: | --------: | --------: | --------: | --------: |
 | [mlp_bwd_b32_h64](./benchmarks/blood/g2_1_autograd.blood)  | 32x64->64->16   |  62.00 µs | 109.16 µs | 105.48 µs |  **41.69 µs** |  90.08 µs | **1.76×** | **1.45×** | 9.8e-07 ✅ |
 | [mlp_bwd_b64_h128](./benchmarks/blood/g2_1_autograd.blood) | 64x128->128->32 | 311.72 µs | 556.40 µs | 596.96 µs | **141.48 µs** | 175.25 µs | **1.78×** |     0.56× | 9.1e-07 ✅ |
 
-### G2.3 — End-to-End Training Step (MLP + CE + AdamW)
+### End-to-End 2-Layer MLP Training Step (Forward + Loss + Backward + AdamW)
 
 | Op                                                        | Shape           |           Blood |         C |      Rust |     NumPy |   PyTorch |      vs C |     vs PT |    Parity |
 | :-------------------------------------------------------- | :-------------- | --------------: | --------: | --------: | --------: | --------: | --------: | --------: | --------: |

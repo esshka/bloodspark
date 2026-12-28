@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly Monday 06:00 UTC canary against latest Blood release
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify (Blood 0.0.23)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL https://blood.so/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" toolchain install v0.0.23
+          "$HOME/.blood/bin/blood" toolchain use v0.0.23
+          "$HOME/.blood/bin/blood" -V
+
+      - name: Run deterministic release gate
+        run: ./scripts/verify_release.sh
+
+  canary-latest-blood:
+    name: Canary (Latest Blood)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install latest Blood
+        run: |
+          curl -fsSL https://blood.so/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" -V
+
+      - name: Run deterministic release gate
+        run: ./scripts/verify_release.sh
