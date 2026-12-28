@@ -11,6 +11,48 @@
 
 > **Reading the tables:** **Bold** marks the fastest engine in each row (`🏆` = Blood #1 overall). `vs C` and `vs PT` show `rival / blood` (**`> 1×`** = Blood faster).
 
+## End-to-End Training Workloads (`v0.1`)
+
+### Real MNIST (`60,000` train / `10,000` test, `784 → 128 → 10` ReLU + CrossEntropy + AdamW, 5 epochs, `bs=64`)
+
+> **Run:** `./examples/fetch_mnist.sh data/mnist && benchmarks/.venv/bin/python benchmarks/mnist/run.py 5` · **Data:** [results.json](./benchmarks/mnist/results.json)
+
+| Engine | Threads | Total (5 ep) | ms/epoch | BloodSpark Speedup | Held-Out Test Acc |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **🏆 [BloodSpark](./examples/mnist.blood)** (`0` heap allocs/step) | `1T` | **`5.21 s`** | **`1,041.0 ms`** | `1.00×` | `97.26% (9,726/10,000)` |
+| [NumPy](./benchmarks/mnist/bench_pytorch_numpy.py) (manual bwd + OpenBLAS `@`) | `1T` | `5.40 s` | `1,080.2 ms` | **`1.04×`** | `97.46% (9,746/10,000)` |
+| [PyTorch CPU](./benchmarks/mnist/bench_pytorch_numpy.py) (MKL `1T`) | `1T` | `6.89 s` | `1,378.5 ms` | **`1.32×`** | `97.70% (9,770/10,000)` |
+| [Rust `candle`](./benchmarks/candle/src/bin/mnist.rs) (`candle-core` + `gemm`) | `1T` | `8.70 s` | `1,741.0 ms` | **`1.67×`** | `97.36% (9,736/10,000)` |
+| [PyTorch CPU](./benchmarks/mnist/bench_pytorch_numpy.py) (default `16T` MKL/OMP) | `16T` | `34.61 s` | `6,922.3 ms` | **`6.65×`** | `97.70% (9,770/10,000)` |
+
+### Real-World Neural Shader MLPs (Mirage `SkyNet` / `CloudNet` / `TerrainNet`, `0` heap allocs/step)
+
+> Full report, exact 10-step lockstep parity (`≤ 7.45e-08`), and quality metrics: [MIRAGE_BENCHMARKS.md](./MIRAGE_BENCHMARKS.md)
+
+| Workload | BloodSpark (`1T`) | PyTorch (`1T`) | PyTorch (`16T` default) | Blood vs PT `1T` | Blood vs PT `16T` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `SkyNet` (`6→16→16→3`, 60 ep, `L1`) | `20.72 s` | **`16.44 s`** | `34.70 s` | `0.79×` | **`1.68×`** |
+| `CloudNet` (`6→12→12→3`, 120 ep, `SmoothL1`) | 🏆 **`9.23 s`** | `9.60 s` | `15.21 s` | **`1.04×`** | **`1.65×`** |
+| `TerrainNet` (`12→24→24→3`, 180 ep, `Huber+MSE`) | `7.72 s` | **`7.54 s`** | `12.12 s` | `0.98×` | **`1.57×`** |
+
+### BloodSpark vs. Rust `candle` (`1T`, Back-to-Back Micro-Kernels & Full MLP Steps)
+
+> Pure-Blood (`BLOOD_CPU=native --opt 3 --lto full`) vs. pure-Rust `candle-core v0.9.2` + `candle-nn v0.9.2` (`lto="fat"`, `target-cpu=native`, `RAYON_NUM_THREADS=1`). Source: [benchmarks/candle/src/main.rs](./benchmarks/candle/src/main.rs). BloodSpark wins **7/11 ops**, including both full MLP training loops.
+
+| Op | Shape | BloodSpark (`1T`) | Rust `candle` (`1T`) | Blood vs `candle` | Parity Diff |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `add_contig_262k` | `512×512 f32` | `94.17 µs` | **`86.07 µs`** | `0.91×` | `1.07e-13` ✅ |
+| `add_bias_512` | `512×512 + 512 f32` | **`109.51 µs`** | `308.88 µs` | **`2.82×`** | `1.18e-13` ✅ |
+| `exp_262k` | `512×512 f32` | **`577.91 µs`** | `690.87 µs` | **`1.20×`** | `5.55e-08` ✅ |
+| `sum_axis0_512` | `512×512 → 512 f32` | **`33.33 µs`** | `1,472.92 µs` | **`44.20×`** | `7.26e-05` ✅ |
+| `relu_262k` | `512×512 f32` | **`62.83 µs`** | `64.44 µs` | **`1.03×`** | `1.55e-15` ✅ |
+| `softmax_512` | `512×512 f32` | **`669.23 µs`** | `2,667.91 µs` | **`3.99×`** | `1.18e-09` ✅ |
+| `matmul_64` | `64×64 f32` | `10.27 µs` | **`8.89 µs`** | `0.87×` | `2.98e-13` ✅ |
+| `matmul_256` | `256×256 f32` | `567.08 µs` | **`512.61 µs`** | `0.90×` | `3.71e-13` ✅ |
+| `matmul_512` | `512×512 f32` | `4,523.52 µs` | **`4,039.17 µs`** | `0.89×` | `2.84e-13` ✅ |
+| `mlp_train_b32_h64` | `32×64→64→16` | **`63.45 µs`** | `95.22 µs` | **`1.50×`** | `7.95e-11` ✅ |
+| `mlp_train_b64_h128` | `64×128→128→32` | **`319.44 µs`** | `335.51 µs` | **`1.05×`** | `3.96e-10` ✅ |
+
 ## Scoreboard by Gate
 
 ### G0.2 — Blood Pillars Baseline
