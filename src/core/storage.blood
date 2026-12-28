@@ -268,6 +268,16 @@ priv fn resolve_meta(pool: StoragePool, id: StorageId) -> StorageMeta fails { In
     meta
 }
 
+pub fn pool_dtype(pool: StoragePool, id: StorageId) -> DType fails { InvalidStorageId } {
+    let meta = resolve_meta(pool, id)?
+    meta.dtype
+}
+
+pub fn pool_len(pool: StoragePool, id: StorageId) -> u64 fails { InvalidStorageId } {
+    let meta = resolve_meta(pool, id)?
+    meta.len
+}
+
 // Validate a StorageId + dtype and return its slab span `{ id, base, len }` for direct backend kernels.
 pub fn pool_resolve_f32(
     pool: StoragePool,

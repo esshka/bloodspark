@@ -807,6 +807,14 @@ pub fn sgd_new(cfg: SgdConfig) -> Sgd {
     }
 }
 
+pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd {
+    Sgd {
+        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
+        states: Vec.with_capacity<SgdParamState>(cap),
+        cfg,
+    }
+}
+
 pub fn sgd_add_param(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: Sgd,
@@ -905,6 +913,14 @@ pub fn adamw_new(cfg: AdamWConfig) -> AdamW {
     AdamW {
         params: Vec.new<bloodspark.tensor.Tensor>(),
         states: Vec.new<AdamWParamState>(),
+        cfg,
+    }
+}
+
+pub fn adamw_with_capacity(cfg: AdamWConfig, cap: u64) -> AdamW {
+    AdamW {
+        params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
+        states: Vec.with_capacity<AdamWParamState>(cap),
         cfg,
     }
 }

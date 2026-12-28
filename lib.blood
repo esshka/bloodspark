@@ -40,6 +40,20 @@ pub fn pool_reset_checked(
     bloodspark.storage.pool_reset_checked(mut pool, mark)?
 }
 
+pub fn pool_dtype(
+    pool: bloodspark.storage.StoragePool,
+    id: bloodspark.storage.StorageId,
+) -> bloodspark.storage.DType fails { bloodspark.storage.InvalidStorageId } {
+    bloodspark.storage.pool_dtype(pool, id)?
+}
+
+pub fn pool_len(
+    pool: bloodspark.storage.StoragePool,
+    id: bloodspark.storage.StorageId,
+) -> u64 fails { bloodspark.storage.InvalidStorageId } {
+    bloodspark.storage.pool_len(pool, id)?
+}
+
 // ---------------------------------------------------------------------------
 // Tensor Constructors, Accessors & Zero-Copy Views
 // ---------------------------------------------------------------------------
@@ -1338,6 +1352,10 @@ pub fn sgd_new(cfg: bloodspark.optim.SgdConfig) -> bloodspark.optim.Sgd {
     bloodspark.optim.sgd_new(cfg)
 }
 
+pub fn sgd_with_capacity(cfg: bloodspark.optim.SgdConfig, cap: u64) -> bloodspark.optim.Sgd {
+    bloodspark.optim.sgd_with_capacity(cfg, cap)
+}
+
 pub fn sgd_add_param(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: bloodspark.optim.Sgd,
@@ -1380,6 +1398,10 @@ pub fn adamw_default(lr: f64) -> bloodspark.optim.AdamWConfig {
 
 pub fn adamw_new(cfg: bloodspark.optim.AdamWConfig) -> bloodspark.optim.AdamW {
     bloodspark.optim.adamw_new(cfg)
+}
+
+pub fn adamw_with_capacity(cfg: bloodspark.optim.AdamWConfig, cap: u64) -> bloodspark.optim.AdamW {
+    bloodspark.optim.adamw_with_capacity(cfg, cap)
 }
 
 pub fn adamw_add_param(
