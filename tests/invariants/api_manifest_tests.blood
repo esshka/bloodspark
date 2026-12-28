@@ -1,0 +1,304 @@
+namespace bloodspark.invariants.api_manifest_tests
+
+// ---------------------------------------------------------------------------
+// Public API Completeness & Wiring Gate
+//
+// Reads `lib.blood` and every registered test file via `std.sys.Fs` and
+// verifies `bloodspark.invariants.manifest.api_manifest()` mechanically:
+//   1. Exact 1:1 match with every `pub fn` in `lib.blood` (no missing/stale/dup)
+//   2. Autograd `var_<name>` symmetry for all `diff: true` entries
+//   3. Proof of wiring: `test_file` exists and invokes the public export
+//      (ignoring `//` line comments)
+//   4. Zero `.InternalUnit` public-surface coverage gaps
+// ---------------------------------------------------------------------------
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 13
+}
+
+priv fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn extract_pub_fns(src: [u8]) -> Vec<str> fails { std.Malformed } {
+    let prefix = str_bytes("pub fn ")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        // Find end of current line
+        let line_start = i
+        let line_end = i
+        while line_end < n && src[line_end] != 10 {
+            line_end += 1
+        }
+        // Match lines starting at column 0 with `pub fn <ident>`
+        if bytes_match_at(src, line_start, prefix) {
+            let name_start = line_start + prefix.len()
+            let name_end = name_start
+            while name_end < line_end && is_ident_byte(src[name_end]) {
+                name_end += 1
+            }
+            if name_end > name_start {
+                let slice: Vec<u8> = []
+                let k = name_start
+                while k < name_end {
+                    slice.push(src[k])
+                    k += 1
+                }
+                let name = std.text.from_utf8_slice(slice)?
+                out.push(name)
+            }
+        }
+        i = if line_end < n { line_end + 1 } else { n }
+    }
+    out
+}
+
+priv fn strip_line_comments(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if i + 1 < n && src[i] == 47 && src[i + 1] == 47 {
+            while i < n && src[i] != 10 {
+                i += 1
+            }
+        } else {
+            out.push(src[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn is_root_bloodspark_namespace(src: [u8]) -> bool {
+    let target = str_bytes("namespace bloodspark")
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let line_start = i
+        let line_end = i
+        while line_end < n && src[line_end] != 10 {
+            line_end += 1
+        }
+        if bytes_match_at(src, line_start, target) {
+            let after = line_start + target.len()
+            let only_ws = true
+            let k = after
+            while k < line_end {
+                if !is_space_byte(src[k]) {
+                    only_ws = false
+                }
+                k += 1
+            }
+            if only_ws {
+                return true
+            }
+        }
+        i = if line_end < n { line_end + 1 } else { n }
+    }
+    false
+}
+
+priv fn has_call_pattern(code: [u8], prefix: [u8], require_non_ident_before: bool) -> bool {
+    let n = code.len()
+    let plen = prefix.len()
+    if plen == 0 || plen > n {
+        return false
+    }
+    let i: u64 = 0
+    while i + plen <= n {
+        if bytes_match_at(code, i, prefix) {
+            let prev_ok = if !require_non_ident_before || i == 0 {
+                true
+            } else {
+                let p = code[i - 1]
+                !is_ident_byte(p) && p != 46
+            }
+            if prev_ok {
+                let j = i + plen
+                while j < n && is_space_byte(code[j]) {
+                    j += 1
+                }
+                if j < n && (code[j] == 40 || code[j] == 60) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn file_calls_public_export(raw_src: [u8], fn_name: str) -> bool {
+    let code = strip_line_comments(raw_src)
+    let qual = str_bytes("bloodspark.${fn_name}")
+    if has_call_pattern(code, qual, true) {
+        return true
+    }
+    if is_root_bloodspark_namespace(code) {
+        let bare = str_bytes(fn_name)
+        if has_call_pattern(code, bare, true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(xs: [str], target: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn manifest_contains(entries: [bloodspark.invariants.manifest.ApiEntry], name: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "api manifest matches every pub fn in lib.blood with zero missing, stale, or duplicate entries" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("lib.blood")?
+        let lib_fns = extract_pub_fns(raw)?
+        let entries = bloodspark.invariants.manifest.api_manifest()
+
+        // 1. No duplicate entries in manifest
+        let i: u64 = 0
+        while i < entries.len() {
+            let j = i + 1
+            while j < entries.len() {
+                if entries[i].name == entries[j].name {
+                    dbg("DUPLICATE manifest entry: ${entries[i].name}")
+                    assert false
+                }
+                j += 1
+            }
+            i += 1
+        }
+
+        // 2. Forward completeness: every `pub fn` in lib.blood is in manifest
+        let missing_count: u64 = 0
+        let li: u64 = 0
+        while li < lib_fns.len() {
+            if !manifest_contains(entries, lib_fns[li]) {
+                dbg("MISSING from manifest.blood: ${lib_fns[li]}")
+                missing_count += 1
+            }
+            li += 1
+        }
+
+        // 3. Reverse hygiene: every manifest entry still exists in lib.blood
+        let stale_count: u64 = 0
+        let mi: u64 = 0
+        while mi < entries.len() {
+            if !contains_str(lib_fns, entries[mi].name) {
+                dbg("STALE entry in manifest.blood (not in lib.blood): ${entries[mi].name}")
+                stale_count += 1
+            }
+            mi += 1
+        }
+
+        assert missing_count == 0
+        assert stale_count == 0
+        assert entries.len() == lib_fns.len()
+    }
+}
+
+test "api manifest enforces autograd var_* symmetry for differentiable ops" {
+    let entries = bloodspark.invariants.manifest.api_manifest()
+    let missing_var: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].diff {
+            let twin = "var_${entries[i].name}"
+            if !manifest_contains(entries, twin) {
+                dbg("MISSING autograd twin in manifest.blood: ${twin}")
+                missing_var += 1
+            }
+        }
+        i += 1
+    }
+    assert missing_var == 0
+}
+
+test "api manifest proves every registered test_file exists and wires its public export" {
+    provide { std.sys.Host } {
+        let entries = bloodspark.invariants.manifest.api_manifest()
+        let unwired: u64 = 0
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            let raw = std.sys.Fs.read(e.test_file)?
+            let check_public = match e.tier {
+                .InternalUnit => false,
+                .Lifecycle => true,
+                .PublicUnit => true,
+                .Laws => true,
+            }
+            if check_public {
+                if !file_calls_public_export(raw, e.name) {
+                    dbg("UNWIRED public export: ${e.name} not called in ${e.test_file}")
+                    unwired += 1
+                }
+            }
+            i += 1
+        }
+        assert unwired == 0
+    }
+}
+
+test "api manifest requires 100% public bloodspark.* test coverage (zero InternalUnit gaps)" {
+    let entries = bloodspark.invariants.manifest.api_manifest()
+    let internal_count: u64 = 0
+    let public_count: u64 = 0
+    let lifecycle_count: u64 = 0
+    let laws_count: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        match e.tier {
+            .InternalUnit => {
+                dbg("PUBLIC COVERAGE GAP [.InternalUnit]: bloodspark.${e.name} (only tested internally in ${e.test_file})")
+                internal_count += 1
+            },
+            .PublicUnit => { public_count += 1 },
+            .Lifecycle => { lifecycle_count += 1 },
+            .Laws => { laws_count += 1 },
+        }
+        i += 1
+    }
+    dbg("API coverage summary: total=${entries.len()} lifecycle=${lifecycle_count} public_unit=${public_count} laws=${laws_count} internal_only_gaps=${internal_count}")
+    assert internal_count == 0
+}
