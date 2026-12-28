@@ -172,3 +172,291 @@ test "S2.5.2 (T1/T2/T3): tensor_argmax & tensor_argmax_axis PyTorch parity, ties
         ok
     }
 }
+
+test "S1.2.3: full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty, and strided views (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 512)
+
+    // 1. 70-element f32 (hits 4x unrolled 32-wide + 8-wide + scalar tail)
+    let buf70 = Vec.with_capacity<f32>(70)
+    let i: u64 = 0
+    while i < 70 {
+        buf70.push(i.to_f32() - 20.0)
+        i += 1
+    }
+    let t70 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [70], buf70)?
+    let s70 = tensor_sum(mut pool, t70)?
+    let m70 = tensor_mean(mut pool, t70)?
+    let mx70 = tensor_max(mut pool, t70)?
+    assert s70.layout.rank == 0 && s70.layout.numel == 1
+    // sum_{i=0}^{69} (i - 20) = 69*70/2 - 1400 = 2415 - 1400 = 1015.0
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s70, [])? - 1015.0) < 1e-4
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, m70, [])? - 14.5) < 1e-5
+    assert bloodspark.tensor.tensor_get_f32(pool, mx70, [])? == 49.0
+
+    // 2. 39-element all-negative f64 (hits 4x unrolled 16-wide + 4-wide + scalar tail)
+    let buf39 = Vec.with_capacity<f64>(39)
+    let j: u64 = 0
+    while j < 39 {
+        buf39.push(j.to_f64() - 50.0)
+        j += 1
+    }
+    let t39 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [39], buf39)?
+    let s39 = tensor_sum(mut pool, t39)?
+    let m39 = tensor_mean(mut pool, t39)?
+    let mx39 = tensor_max(mut pool, t39)?
+    // sum_{j=0}^{38} (j - 50) = 38*39/2 - 1950 = 741 - 1950 = -1209.0
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s39, [])? - (-1209.0)) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, m39, [])? - (-31.0)) < 1e-12
+    assert bloodspark.tensor.tensor_get_f64(pool, mx39, [])? == -12.0
+
+    // 3. 0-D scalar tensor
+    let sc = bloodspark.tensor.tensor_full_f32(mut pool, [], -7.25)?
+    assert bloodspark.tensor.tensor_get_f32(pool, tensor_sum(mut pool, sc)?, [])? == -7.25
+    assert bloodspark.tensor.tensor_get_f32(pool, tensor_mean(mut pool, sc)?, [])? == -7.25
+    assert bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, sc)?, [])? == -7.25
+
+    // 4. Empty tensor sum -> 0.0 (both f32 and f64)
+    let emp32 = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 4])?
+    let emp64 = bloodspark.tensor.tensor_zeros_f64(mut pool, [0])?
+    assert bloodspark.tensor.tensor_get_f32(pool, tensor_sum(mut pool, emp32)?, [])? == 0.0
+    assert bloodspark.tensor.tensor_get_f64(pool, tensor_sum(mut pool, emp64)?, [])? == 0.0
+
+    // 5. Non-contiguous transposed, sliced, and broadcast views
+    let mat24 = Vec.with_capacity<f64>(24)
+    let k: u64 = 0
+    while k < 24 {
+        mat24.push(k.to_f64())
+        k += 1
+    }
+    let t3d = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], mat24)?
+    let tr = bloodspark.tensor.tensor_transpose(t3d, 0, 2)?
+    assert !tr.layout.contiguous
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, tensor_sum(mut pool, tr)?, [])? - 276.0) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, tensor_mean(mut pool, tr)?, [])? - 11.5) < 1e-12
+    assert bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, tr)?, [])? == 23.0
+
+    // Broadcast view (stride == 0 on inner axis): [3, 1] -> [3, 5]
+    let b_src = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 1], [-2.0, 4.5, 1.5])?
+    let b_view = bloodspark.tensor.tensor_broadcast_to(b_src, [3, 5])?
+    assert !b_view.layout.contiguous
+    // sum = 5 * (-2.0 + 4.5 + 1.5) = 20.0
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, tensor_sum(mut pool, b_view)?, [])? - 20.0) < 1e-5
+    assert bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, b_view)?, [])? == 4.5
+}
+
+test "S1.2.3: axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and strided views (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 2048, 2048)
+
+    // 1. 2D [4, 18] f32 (exercises SIMD f32x8 on both dim=0 outer vertical and dim=1 inner horizontal)
+    let buf72 = Vec.with_capacity<f32>(72)
+    let idx: u64 = 0
+    while idx < 72 {
+        buf72.push(idx.to_f32() - 35.0)
+        idx += 1
+    }
+    let m32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 18], buf72)?
+
+    let s_d0 = tensor_sum_axis(mut pool, m32, 0, false)?
+    let s_d0_kd = tensor_sum_axis(mut pool, m32, 0, true)?
+    let mx_d0 = tensor_max_axis(mut pool, m32, 0, false)?
+    let mn_d0 = tensor_mean_axis(mut pool, m32, 0, false)?
+    assert s_d0.layout.rank == 1 && s_d0.layout.shape[0] == 18
+    assert s_d0_kd.layout.rank == 2 && s_d0_kd.layout.shape[0] == 1 && s_d0_kd.layout.shape[1] == 18
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0, [0])? - (-32.0)) < 1e-5
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0, [17])? - 36.0) < 1e-5
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d0_kd, [0, 17])? - 36.0) < 1e-5
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, mn_d0, [0])? - (-8.0)) < 1e-5
+    assert bloodspark.tensor.tensor_get_f32(pool, mx_d0, [0])? == 19.0
+    assert bloodspark.tensor.tensor_get_f32(pool, mx_d0, [17])? == 36.0
+
+    let s_d1 = tensor_sum_axis(mut pool, m32, 1, false)?
+    let mx_d1_kd = tensor_max_axis(mut pool, m32, 1, true)?
+    assert s_d1.layout.rank == 1 && s_d1.layout.shape[0] == 4
+    assert mx_d1_kd.layout.rank == 2 && mx_d1_kd.layout.shape[0] == 4 && mx_d1_kd.layout.shape[1] == 1
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d1, [0])? - (-477.0)) < 1e-4
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, s_d1, [3])? - 495.0) < 1e-4
+    assert bloodspark.tensor.tensor_get_f32(pool, mx_d1_kd, [0, 0])? == -18.0
+    assert bloodspark.tensor.tensor_get_f32(pool, mx_d1_kd, [3, 0])? == 36.0
+
+    // 2. 2D [5, 9] all-negative f64 (hits 4-row unroll + f64x4 + scalar tail)
+    let buf45 = Vec.with_capacity<f64>(45)
+    let idx64: u64 = 0
+    while idx64 < 45 {
+        buf45.push(idx64.to_f64() - 45.0)
+        idx64 += 1
+    }
+    let m64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5, 9], buf45)?
+    let s64_0 = tensor_sum_axis(mut pool, m64, 0, false)?
+    let mn64_0 = tensor_mean_axis(mut pool, m64, 0, false)?
+    let mx64_0 = tensor_max_axis(mut pool, m64, 0, false)?
+    let s64_1 = tensor_sum_axis(mut pool, m64, 1, false)?
+    let mx64_1 = tensor_max_axis(mut pool, m64, 1, false)?
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_0, [0])? - (-135.0)) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_0, [8])? - (-95.0)) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [0])? - (-27.0)) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, mn64_0, [8])? - (-19.0)) < 1e-12
+    assert bloodspark.tensor.tensor_get_f64(pool, mx64_0, [0])? == -9.0
+    assert bloodspark.tensor.tensor_get_f64(pool, mx64_0, [8])? == -1.0
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_1, [0])? - (-369.0)) < 1e-12
+    assert abs_f64(bloodspark.tensor.tensor_get_f64(pool, s64_1, [4])? - (-45.0)) < 1e-12
+    assert bloodspark.tensor.tensor_get_f64(pool, mx64_1, [0])? == -37.0
+    assert bloodspark.tensor.tensor_get_f64(pool, mx64_1, [4])? == -1.0
+
+    // 3. 3D [2, 3, 4] across dim=0, dim=1, dim=2 (both keepdim=false and keepdim=true)
+    let buf24 = Vec.with_capacity<f32>(24)
+    let k: u64 = 0
+    while k < 24 {
+        buf24.push(k.to_f32())
+        k += 1
+    }
+    let t3 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3, 4], buf24)?
+
+    let r0 = tensor_sum_axis(mut pool, t3, 0, false)?
+    let r1 = tensor_sum_axis(mut pool, t3, 1, true)?
+    let r2 = tensor_mean_axis(mut pool, t3, 2, false)?
+    let r2_max = tensor_max_axis(mut pool, t3, 2, true)?
+    assert r0.layout.rank == 2 && r0.layout.shape[0] == 3 && r0.layout.shape[1] == 4
+    assert bloodspark.tensor.tensor_get_f32(pool, r0, [0, 0])? == 12.0
+    assert bloodspark.tensor.tensor_get_f32(pool, r0, [2, 3])? == 34.0
+    assert r1.layout.rank == 3 && r1.layout.shape[0] == 2 && r1.layout.shape[1] == 1 && r1.layout.shape[2] == 4
+    assert bloodspark.tensor.tensor_get_f32(pool, r1, [0, 0, 0])? == 12.0
+    assert bloodspark.tensor.tensor_get_f32(pool, r1, [1, 0, 3])? == 57.0
+    assert r2.layout.rank == 2 && r2.layout.shape[0] == 2 && r2.layout.shape[1] == 3
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, r2, [0, 0])? - 1.5) < 1e-5
+    assert abs_f32(bloodspark.tensor.tensor_get_f32(pool, r2, [1, 2])? - 21.5) < 1e-5
+    assert r2_max.layout.rank == 3 && r2_max.layout.shape[2] == 1
+    assert bloodspark.tensor.tensor_get_f32(pool, r2_max, [0, 0, 0])? == 3.0
+    assert bloodspark.tensor.tensor_get_f32(pool, r2_max, [1, 2, 0])? == 23.0
+
+    // 4. Transposed & sliced non-contiguous views match materialized contiguous reductions
+    let t3_tr = bloodspark.tensor.tensor_transpose(t3, 0, 2)?
+    let t3_sl = bloodspark.tensor.tensor_slice(t3_tr, 0, 0, 2, 2)?
+    assert !t3_sl.layout.contiguous
+    let t3_sl_c = bloodspark.tensor.tensor_contiguous(mut pool, t3_sl)?
+
+    let ax: u64 = 0
+    while ax < 3 {
+        let s_v = tensor_sum_axis(mut pool, t3_sl, ax, false)?
+        let s_c = tensor_sum_axis(mut pool, t3_sl_c, ax, false)?
+        let mn_v = tensor_mean_axis(mut pool, t3_sl, ax, false)?
+        let mn_c = tensor_mean_axis(mut pool, t3_sl_c, ax, false)?
+        let mx_v = tensor_max_axis(mut pool, t3_sl, ax, false)?
+        let mx_c = tensor_max_axis(mut pool, t3_sl_c, ax, false)?
+        let ds_v = bloodspark.tensor.tensor_data_f32(pool, s_v)?
+        let ds_c = bloodspark.tensor.tensor_data_f32(pool, s_c)?
+        let dmn_v = bloodspark.tensor.tensor_data_f32(pool, mn_v)?
+        let dmn_c = bloodspark.tensor.tensor_data_f32(pool, mn_c)?
+        let dmx_v = bloodspark.tensor.tensor_data_f32(pool, mx_v)?
+        let dmx_c = bloodspark.tensor.tensor_data_f32(pool, mx_c)?
+        assert ds_v.len() == ds_c.len()
+        let p: u64 = 0
+        while p < ds_v.len() {
+            assert abs_f32(ds_v[p] - ds_c[p]) < 1e-5
+            assert abs_f32(dmn_v[p] - dmn_c[p]) < 1e-5
+            assert dmx_v[p] == dmx_c[p]
+            p += 1
+        }
+        ax += 1
+    }
+
+    // 5. Empty-axis sum -> zeros; empty-output mean/max -> empty shape [0]
+    let e20 = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 0])?
+    let e20_sum = tensor_sum_axis(mut pool, e20, 1, false)?
+    assert e20_sum.layout.rank == 1 && e20_sum.layout.shape[0] == 2
+    assert bloodspark.tensor.tensor_get_f32(pool, e20_sum, [0])? == 0.0
+    assert bloodspark.tensor.tensor_get_f32(pool, e20_sum, [1])? == 0.0
+
+    let e03 = bloodspark.tensor.tensor_zeros_f64(mut pool, [0, 3])?
+    let e03_mn = tensor_mean_axis(mut pool, e03, 1, false)?
+    let e03_mx = tensor_max_axis(mut pool, e03, 1, false)?
+    assert e03_mn.layout.rank == 1 && e03_mn.layout.shape[0] == 0 && e03_mn.layout.numel == 0
+    assert e03_mx.layout.rank == 1 && e03_mx.layout.shape[0] == 0 && e03_mx.layout.numel == 0
+}
+
+test "S1.2.3: typed errors (AxisOutOfBounds, EmptyReduction, InvalidStorageId)" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 128, 128)
+    let x = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
+    let emp_full = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 3])?
+    let emp_ax = bloodspark.tensor.tensor_zeros_f64(mut pool, [2, 0])?
+
+    let oob_sum: u64 = try {
+        let _ = tensor_sum_axis(mut pool, x, 2, false)?
+        0
+    } catch {
+        bloodspark.layout.AxisOutOfBounds { axis, .. } => axis
+        bloodspark.storage.InvalidStorageId { .. } => 98
+        bloodspark.storage.DtypeMismatch { .. } => 99
+    }
+    assert oob_sum == 2
+
+    let emp_mean: bool = try {
+        let _ = tensor_mean(mut pool, emp_full)?
+        false
+    } catch {
+        EmptyReduction { numel } => numel == 0
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert emp_mean == true
+
+    let emp_max: bool = try {
+        let _ = tensor_max(mut pool, emp_full)?
+        false
+    } catch {
+        EmptyReduction { numel } => numel == 0
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert emp_max == true
+
+    let emp_ax_mean: bool = try {
+        let _ = tensor_mean_axis(mut pool, emp_ax, 1, false)?
+        false
+    } catch {
+        EmptyReduction { .. } => true
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert emp_ax_mean == true
+
+    let emp_ax_max: bool = try {
+        let _ = tensor_max_axis(mut pool, emp_ax, 1, false)?
+        false
+    } catch {
+        EmptyReduction { .. } => true
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert emp_ax_max == true
+
+    // Stale handle caught after pool_reset
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tmp = bloodspark.tensor.tensor_ones_f32(mut pool, [4])?
+    bloodspark.storage.pool_reset(mut pool, mark)
+    let stale_err: bool = try {
+        let _ = tensor_sum(mut pool, tmp)?
+        false
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => true
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert stale_err == true
+}
+
+test "S1.2.3: @budget(max_heap_allocs: 0) over 20 warmed pool steps" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 2048, 2048)
+    let x32 = bloodspark.tensor.tensor_full_f32(mut pool, [8, 16], 1.5)?
+    let x64 = bloodspark.tensor.tensor_full_f64(mut pool, [8, 16], 2.0)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm 1 step to populate slab capacity
+    let _ = zero_alloc_reduce_loop(mut pool, x32, x64, mark, 1)?
+
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_reduce_loop(mut pool, x32, x64, mark, 20)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert total > 0.0
+}

@@ -33,3 +33,208 @@ test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcen
         ok
     }
 }
+
+test "S2.1.1 (T2): PyTorch golden oracle for elemwise + broadcast + unary + scalar (f64 & f32)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = tape_new()
+
+    // f64 golden test
+    let a_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [1.5, -2.0, 0.5, 3.0, 1.25, -0.75],
+    )?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [0.5, 2.0, -1.0])?
+    let a = tape_param(mut tape, a_t)
+    let b = tape_param(mut tape, b_t)
+
+    let t1 = var_add(mut pool, mut tape, a, b)?
+    let t2 = var_sub(mut pool, mut tape, a, b)?
+    let b2 = var_mul_scalar_f64(mut pool, mut tape, b, 2.0)?
+    let t3 = var_add_scalar_f64(mut pool, mut tape, b2, 3.0)?
+    let t12 = var_mul(mut pool, mut tape, t1, t2)?
+    let t4 = var_div(mut pool, mut tape, t12, t3)?
+    let t4a = var_abs(mut pool, mut tape, t4)?
+    let t4p = var_add_scalar_f64(mut pool, mut tape, t4a, 0.25)?
+    let t5 = var_sqrt(mut pool, mut tape, t4p)?
+    let e5 = var_exp(mut pool, mut tape, t5)?
+    let e5p = var_add_scalar_f64(mut pool, mut tape, e5, 1.0)?
+    let l5 = var_log(mut pool, mut tape, e5p)?
+    let half_l5 = var_mul_scalar_f64(mut pool, mut tape, l5, 0.5)?
+    let neg_a = var_neg(mut pool, mut tape, a)?
+    let t6 = var_sub(mut pool, mut tape, half_l5, neg_a)?
+    let loss = var_sum(mut pool, mut tape, t6)?
+    let grads = tape_backward(mut pool, tape, loss)?
+
+    let loss_val = bloodspark.tensor.tensor_get_f64(pool, loss.tensor, [])?
+    assert abs_diff_f64(loss_val, 7.300192006146648) < 1e-12
+
+    let ga = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, a)?)?
+    let gb = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, b)?)?
+    let exp_ga: [f64; 6] = [
+        1.15240271640227,
+        1.0,
+        0.8172353553425,
+        1.19852670292541,
+        0.92100891711672,
+        1.31485766103698,
+    ]
+    let exp_gb: [f64; 3] = [-0.27944864897219, 0.10438107381004, -1.24315343995547]
+
+    let max_err: f64 = 0.0
+    let i: u64 = 0
+    while i < 6 {
+        let e = abs_diff_f64(ga[i], exp_ga[i])
+        if e > max_err { max_err = e }
+        assert e < 1e-12
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let e = abs_diff_f64(gb[j], exp_gb[j])
+        if e > max_err { max_err = e }
+        assert e < 1e-12
+        j += 1
+    }
+
+    // f32 parity check
+    let a32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.5, -2.0, 0.5, 3.0, 1.25, -0.75],
+    )?
+    let b32_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [0.5, 2.0, -1.0])?
+    tape_reset(mut tape)
+    let a32 = tape_param(mut tape, a32_t)
+    let b32 = tape_param(mut tape, b32_t)
+    let u1 = var_add(mut pool, mut tape, a32, b32)?
+    let u2 = var_sub(mut pool, mut tape, a32, b32)?
+    let ub2 = var_mul_scalar_f32(mut pool, mut tape, b32, 2.0)?
+    let u3 = var_add_scalar_f32(mut pool, mut tape, ub2, 3.0)?
+    let u12 = var_mul(mut pool, mut tape, u1, u2)?
+    let u4 = var_div(mut pool, mut tape, u12, u3)?
+    let u4a = var_abs(mut pool, mut tape, u4)?
+    let u4p = var_add_scalar_f32(mut pool, mut tape, u4a, 0.25)?
+    let u5 = var_sqrt(mut pool, mut tape, u4p)?
+    let ue5 = var_exp(mut pool, mut tape, u5)?
+    let ue5p = var_add_scalar_f32(mut pool, mut tape, ue5, 1.0)?
+    let ul5 = var_log(mut pool, mut tape, ue5p)?
+    let uhalf = var_mul_scalar_f32(mut pool, mut tape, ul5, 0.5)?
+    let uneg_a = var_neg(mut pool, mut tape, a32)?
+    let u6 = var_sub(mut pool, mut tape, uhalf, uneg_a)?
+    let loss32 = var_sum(mut pool, mut tape, u6)?
+    let grads32 = tape_backward(mut pool, tape, loss32)?
+    let ga32 = bloodspark.tensor.tensor_data_f32(pool, grad_of(grads32, a32)?)?
+    let gb32 = bloodspark.tensor.tensor_data_f32(pool, grad_of(grads32, b32)?)?
+    let k: u64 = 0
+    while k < 6 {
+        assert abs_diff_f32(ga32[k], exp_ga[k].to_f32()) < 1e-5
+        k += 1
+    }
+    let m: u64 = 0
+    while m < 3 {
+        assert abs_diff_f32(gb32[m], exp_gb[m].to_f32()) < 1e-5
+        m += 1
+    }
+    let _ = dbg("S2.1.1 golden: loss=$loss_val max_f64_err=$max_err")
+}
+
+test "S2.1.1 (T1): Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0) and error guards" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 64)
+    let tape = tape_with_capacity(64)
+    let grads = grad_store_with_capacity(64)
+
+    let a_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3], [1.0, -0.5, 2.0, 0.25, 1.5, -1.0])?
+    let b_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [0.5, -0.25, 1.0])?
+    let step_mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm up once so slab + tape + grad store capacities are populated
+    tape_reset(mut tape)
+    let wa = tape_param(mut tape, a_t)
+    let wb = tape_param(mut tape, b_t)
+    let wt1 = var_add(mut pool, mut tape, wa, wb)?
+    let wt2 = var_sub(mut pool, mut tape, wa, wb)?
+    let wt3 = var_mul(mut pool, mut tape, wt1, wt2)?
+    let wt3s = var_mul_scalar_f32(mut pool, mut tape, wt3, 0.1)?
+    let wt4 = var_exp(mut pool, mut tape, wt3s)?
+    let wloss = var_sum(mut pool, mut tape, wt4)?
+    tape_backward_into(mut pool, tape, wloss, mut grads)?
+    bloodspark.storage.pool_reset(mut pool, step_mark)
+
+    // 20 steps under strict @budget(max_heap_allocs: 0)
+    let ref_v = warmed_elemwise_bwd_step(mut pool, mut tape, mut grads, step_mark, a_t, b_t)?
+    let step: u64 = 0
+    while step < 20 {
+        let v = warmed_elemwise_bwd_step(mut pool, mut tape, mut grads, step_mark, a_t, b_t)?
+        assert std.f32.to_bits(v) == std.f32.to_bits(ref_v)
+        step += 1
+    }
+
+    // Negative test: NonScalarBackward on non-scalar loss
+    tape_reset(mut tape)
+    let pa = tape_param(mut tape, a_t)
+    let caught_non_scalar: bool = try {
+        let _ = tape_backward(mut pool, tape, pa)?
+        false
+    } catch {
+        NonScalarBackward { .. } => true
+        InvalidNodeId { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.layout.CannotSqueezeNonUnitDim { .. } => false
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
+    }
+    assert caught_non_scalar == true
+    let _ = dbg("S2.1.1 T1: 20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")
+}
+
+test "S2.5.1 (T1/T2/T3): tape_param leaf deduplication accumulates exact weight-tied gradients across repeated binds" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = tape_new()
+
+    // Weight-tied 2-step recurrence calling `tape_param(mut tape, w_t)` SEPARATELY each step:
+    //   x = [2.0, -1.0], w = [3.0, 0.5]
+    //   h1 = x * w1 + w1          (w1 bound via 1st tape_param call)
+    //   h2 = h1 * w2 + w2         (w2 bound via 2nd tape_param call on SAME Tensor!)
+    //   loss = sum(h2)
+    // Elementwise: h2_i = ((x_i * w_i + w_i) * w_i) + w_i = (x_i + 1)*w_i^2 + w_i
+    // Analytic d(loss)/dw_i = 2*(x_i + 1)*w_i + 1:
+    //   i=0: 2*(2 + 1)*3.0 + 1 = 19.0
+    //   i=1: 2*(-1 + 1)*0.5 + 1 = 1.0
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [2.0, -1.0])?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 0.5])?
+
+    let vx = tape_const(mut tape, x_t)
+    let w_step1 = tape_param(mut tape, w_t)
+    let p1 = var_mul(mut pool, mut tape, vx, w_step1)?
+    let h1 = var_add(mut pool, mut tape, p1, w_step1)?
+
+    // Re-bind `w_t` from scratch (simulating `linear_bind` inside an RNN/weight-tied loop)
+    let w_step2 = tape_param(mut tape, w_t)
+    assert w_step1.node == w_step2.node
+    assert tape.leaf_used == 1
+
+    let p2 = var_mul(mut pool, mut tape, h1, w_step2)?
+    let h2 = var_add(mut pool, mut tape, p2, w_step2)?
+    let loss = var_sum(mut pool, mut tape, h2)?
+
+    let grads = tape_backward(mut pool, tape, loss)?
+    let gw1 = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, w_step1)?)?
+    let gw2 = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, w_step2)?)?
+    assert abs_diff_f64(gw1[0], 19.0) < 1e-12
+    assert abs_diff_f64(gw1[1], 1.0) < 1e-12
+    assert gw1[0] == gw2[0] && gw1[1] == gw2[1]
+
+    // Distinct slice views of the same underlying slab storage MUST stay distinct leaves
+    let mat = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let row0 = bloodspark.tensor.tensor_slice(mat, 0, 0, 1, 1)?
+    let row1 = bloodspark.tensor.tensor_slice(mat, 0, 1, 1, 1)?
+    tape_reset(mut tape)
+    let v_r0 = tape_param(mut tape, row0)
+    let v_r1 = tape_param(mut tape, row1)
+    assert v_r0.node != v_r1.node
+    assert tape.leaf_used == 2
+}

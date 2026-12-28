@@ -1,0 +1,185 @@
+namespace bloodspark.autograd.reduce_act
+
+test "S2.1.2 (T2): PyTorch golden oracle for reductions, activations, softmax, and log_softmax (f64 + f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+
+    let exp_loss: f64 = 13.240965761812774
+    let exp_gx: [f64; 12] = [
+        1.79242575617277, 0.25186634165213, 1.04918949064977, 0.17353971096417,
+        0.47835761896403, 2.54871033840601, 0.36075795551728, 1.03039173063301,
+        0.95354332759807, 0.80017760086814, 0.13139633896753, 1.85358856804282,
+    ]
+
+    // --- f64 golden check (tol = 1e-12) ---
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3, 4],
+        [
+            1.2, -0.5, 0.8, -1.1,
+            -0.3, 2.1, -0.7, 0.4,
+            0.5, 0.5, -1.5, 1.8,
+        ],
+    )?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.2, -0.4, 0.6, 0.3])?
+    let x = bloodspark.autograd.tape_param(mut tape, x_t)
+    let w = bloodspark.autograd.tape_const(mut tape, w_t)
+
+    let r1 = var_relu(mut pool, mut tape, x)?
+    let x_s = bloodspark.autograd.var_mul_scalar_f64(mut pool, mut tape, x, 0.7)?
+    let r2 = var_sigmoid(mut pool, mut tape, x_s)?
+    let x_m = bloodspark.autograd.var_add_scalar_f64(mut pool, mut tape, x, -0.2)?
+    let r3 = var_tanh(mut pool, mut tape, x_m)?
+    let r4 = var_silu(mut pool, mut tape, x)?
+
+    let sm = var_softmax(mut pool, mut tape, x, 1)?
+    let lsm = var_log_softmax(mut pool, mut tape, x, 1)?
+
+    let r12 = bloodspark.autograd.var_add(mut pool, mut tape, r1, r2)?
+    let r123 = bloodspark.autograd.var_add(mut pool, mut tape, r12, r3)?
+    let r1234 = bloodspark.autograd.var_add(mut pool, mut tape, r123, r4)?
+    let r_sum = var_sum_axis(mut pool, mut tape, r1234, 1, true)?
+    let s_part = var_mean(mut pool, mut tape, r_sum)?
+
+    let sm_w = bloodspark.autograd.var_mul(mut pool, mut tape, sm, w)?
+    let sm_s = bloodspark.autograd.var_sum(mut pool, mut tape, sm_w)?
+    let lsm_w = bloodspark.autograd.var_mul(mut pool, mut tape, lsm, w)?
+    let lsm_m = var_mean(mut pool, mut tape, lsm_w)?
+    let sm_part = bloodspark.autograd.var_add(mut pool, mut tape, sm_s, lsm_m)?
+
+    let mx_ax = var_max_axis(mut pool, mut tape, x, 1, false)?
+    let mx_s = bloodspark.autograd.var_sum(mut pool, mut tape, mx_ax)?
+    let mx_all = var_max(mut pool, mut tape, x)?
+    let mx_part = bloodspark.autograd.var_add(mut pool, mut tape, mx_s, mx_all)?
+
+    let s_sm = bloodspark.autograd.var_add(mut pool, mut tape, s_part, sm_part)?
+    let loss2 = bloodspark.autograd.var_add(mut pool, mut tape, s_sm, mx_part)?
+
+    let grads = bloodspark.autograd.tape_backward(mut pool, tape, loss2)?
+    let loss_val = bloodspark.tensor.tensor_get_f64(pool, loss2.tensor, [])?
+    assert abs_diff_f64(loss_val, exp_loss) < 1e-12
+
+    let gx_t = bloodspark.autograd.grad_of(grads, x)?
+    let gx_c = bloodspark.tensor.tensor_contiguous(mut pool, gx_t)?
+    let gx = bloodspark.tensor.tensor_data_f64(pool, gx_c)?
+    let max_err: f64 = 0.0
+    let i: u64 = 0
+    while i < 12 {
+        let e = abs_diff_f64(gx[i], exp_gx[i])
+        if e > max_err {
+            max_err = e
+        }
+        assert e < 1e-12
+        i += 1
+    }
+
+    // --- f32 golden check (tol = 1e-5) ---
+    bloodspark.autograd.tape_reset(mut tape)
+    let x32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [3, 4],
+        [
+            1.2, -0.5, 0.8, -1.1,
+            -0.3, 2.1, -0.7, 0.4,
+            0.5, 0.5, -1.5, 1.8,
+        ],
+    )?
+    let w32_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4], [0.2, -0.4, 0.6, 0.3])?
+    let x32 = bloodspark.autograd.tape_param(mut tape, x32_t)
+    let w32 = bloodspark.autograd.tape_const(mut tape, w32_t)
+
+    let f1 = var_relu(mut pool, mut tape, x32)?
+    let x32_s = bloodspark.autograd.var_mul_scalar_f32(mut pool, mut tape, x32, 0.7)?
+    let f2 = var_sigmoid(mut pool, mut tape, x32_s)?
+    let x32_m = bloodspark.autograd.var_add_scalar_f32(mut pool, mut tape, x32, -0.2)?
+    let f3 = var_tanh(mut pool, mut tape, x32_m)?
+    let f4 = var_silu(mut pool, mut tape, x32)?
+
+    let sm32 = var_softmax(mut pool, mut tape, x32, 1)?
+    let lsm32 = var_log_softmax(mut pool, mut tape, x32, 1)?
+
+    let f12 = bloodspark.autograd.var_add(mut pool, mut tape, f1, f2)?
+    let f123 = bloodspark.autograd.var_add(mut pool, mut tape, f12, f3)?
+    let f1234 = bloodspark.autograd.var_add(mut pool, mut tape, f123, f4)?
+    let f_sum = var_sum_axis(mut pool, mut tape, f1234, 1, true)?
+    let fs_part = var_mean(mut pool, mut tape, f_sum)?
+
+    let sm32_w = bloodspark.autograd.var_mul(mut pool, mut tape, sm32, w32)?
+    let sm32_s = bloodspark.autograd.var_sum(mut pool, mut tape, sm32_w)?
+    let lsm32_w = bloodspark.autograd.var_mul(mut pool, mut tape, lsm32, w32)?
+    let lsm32_m = var_mean(mut pool, mut tape, lsm32_w)?
+    let fsm_part = bloodspark.autograd.var_add(mut pool, mut tape, sm32_s, lsm32_m)?
+
+    let mx32_ax = var_max_axis(mut pool, mut tape, x32, 1, false)?
+    let mx32_s = bloodspark.autograd.var_sum(mut pool, mut tape, mx32_ax)?
+    let mx32_all = var_max(mut pool, mut tape, x32)?
+    let fmx_part = bloodspark.autograd.var_add(mut pool, mut tape, mx32_s, mx32_all)?
+
+    let fs_sm = bloodspark.autograd.var_add(mut pool, mut tape, fs_part, fsm_part)?
+    let loss32 = bloodspark.autograd.var_add(mut pool, mut tape, fs_sm, fmx_part)?
+
+    let grads32 = bloodspark.autograd.tape_backward(mut pool, tape, loss32)?
+    let loss32_val = bloodspark.tensor.tensor_get_f32(pool, loss32.tensor, [])?
+    assert abs_diff_f32(loss32_val, exp_loss.to_f32()) < 1e-5
+
+    let gx32_t = bloodspark.autograd.grad_of(grads32, x32)?
+    let gx32_c = bloodspark.tensor.tensor_contiguous(mut pool, gx32_t)?
+    let gx32 = bloodspark.tensor.tensor_data_f32(pool, gx32_c)?
+    let j: u64 = 0
+    while j < 12 {
+        assert abs_diff_f32(gx32[j], exp_gx[j].to_f32()) < 1e-5
+        j += 1
+    }
+
+    let _ = dbg("S2.1.2 golden: loss=$loss_val max_f64_err=$max_err")
+}
+
+test "S2.1.2 (T2): Max, max_axis tie-splitting and mean_axis gradients" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+
+    // 1. var_max tie-splitting: [2.0, 2.0, 1.0] -> [0.5, 0.5, 0.0]
+    let t1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [2.0, 2.0, 1.0])?
+    let x1 = bloodspark.autograd.tape_param(mut tape, t1)
+    let m1 = var_max(mut pool, mut tape, x1)?
+    let g1 = bloodspark.autograd.tape_backward(mut pool, tape, m1)?
+    let gx1_t = bloodspark.autograd.grad_of(g1, x1)?
+    let gx1_c = bloodspark.tensor.tensor_contiguous(mut pool, gx1_t)?
+    let gx1 = bloodspark.tensor.tensor_data_f64(pool, gx1_c)?
+    assert abs_diff_f64(gx1[0], 0.5) < 1e-12
+    assert abs_diff_f64(gx1[1], 0.5) < 1e-12
+    assert abs_diff_f64(gx1[2], 0.0) < 1e-12
+
+    // 2. var_max_axis tie-splitting (keepdim=false and keepdim=true)
+    bloodspark.autograd.tape_reset(mut tape)
+    let t2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [2.0, 2.0, 1.0, 3.0, 3.0, 3.0])?
+    let x2 = bloodspark.autograd.tape_param(mut tape, t2)
+    let m2 = var_max_axis(mut pool, mut tape, x2, 1, false)?
+    let loss2 = bloodspark.autograd.var_sum(mut pool, mut tape, m2)?
+    let g2 = bloodspark.autograd.tape_backward(mut pool, tape, loss2)?
+    let gx2_t = bloodspark.autograd.grad_of(g2, x2)?
+    let gx2_c = bloodspark.tensor.tensor_contiguous(mut pool, gx2_t)?
+    let gx2 = bloodspark.tensor.tensor_data_f64(pool, gx2_c)?
+    assert abs_diff_f64(gx2[0], 0.5) < 1e-12
+    assert abs_diff_f64(gx2[1], 0.5) < 1e-12
+    assert abs_diff_f64(gx2[2], 0.0) < 1e-12
+    assert abs_diff_f64(gx2[3], 1.0 / 3.0) < 1e-12
+    assert abs_diff_f64(gx2[4], 1.0 / 3.0) < 1e-12
+    assert abs_diff_f64(gx2[5], 1.0 / 3.0) < 1e-12
+
+    // 3. var_mean_axis (keepdim=false)
+    bloodspark.autograd.tape_reset(mut tape)
+    let t3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    let x3 = bloodspark.autograd.tape_param(mut tape, t3)
+    let ma3 = var_mean_axis(mut pool, mut tape, x3, 1, false)?
+    let loss3 = bloodspark.autograd.var_sum(mut pool, mut tape, ma3)?
+    let g3 = bloodspark.autograd.tape_backward(mut pool, tape, loss3)?
+    let gx3_t = bloodspark.autograd.grad_of(g3, x3)?
+    let gx3_c = bloodspark.tensor.tensor_contiguous(mut pool, gx3_t)?
+    let gx3 = bloodspark.tensor.tensor_data_f64(pool, gx3_c)?
+    let k: u64 = 0
+    while k < 8 {
+        assert abs_diff_f64(gx3[k], 0.25) < 1e-12
+        k += 1
+    }
+}
