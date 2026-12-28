@@ -21,12 +21,6 @@ namespace bloodspark.training_tests
 //         regression seam recovering `y = 2*x0 - 3*x1 + 0.5`.
 // ---------------------------------------------------------------------------
 
-priv layer TestSeededRandom(seed: u64): std.sys.Random {
-    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        std.rand.stream_bytes(seed, n)
-    }
-}
-
 @derive(Copy, Eq, Show)
 priv struct TrainProgressF32 {
     first_loss: f32
@@ -314,10 +308,10 @@ test "Zero-alloc 30-step full 2-layer MLP training loop (Linear+SiLU+CrossEntrop
     let tape32 = bloodspark.autograd.tape_with_capacity(128)
     let grads32 = bloodspark.autograd.grad_store_with_capacity(128)
 
-    let l1_32 = provide { TestSeededRandom(77) } {
+    let l1_32 = provide { bloodspark.rng.SeededRandom(77) } {
         bloodspark.nn.linear_init_f32(mut pool32, 3, 4)?
     }
-    let l2_32 = provide { TestSeededRandom(78) } {
+    let l2_32 = provide { bloodspark.rng.SeededRandom(78) } {
         bloodspark.nn.linear_init_f32(mut pool32, 4, 2)?
     }
     let sw1_32 = bloodspark.optim.adamw_param_state_new(mut pool32, l1_32.weight)?
@@ -375,10 +369,10 @@ test "Zero-alloc 30-step full 2-layer MLP training loop (Linear+SiLU+CrossEntrop
     let tape64 = bloodspark.autograd.tape_with_capacity(128)
     let grads64 = bloodspark.autograd.grad_store_with_capacity(128)
 
-    let l1_64 = provide { TestSeededRandom(77) } {
+    let l1_64 = provide { bloodspark.rng.SeededRandom(77) } {
         bloodspark.nn.linear_init_f64(mut pool64, 3, 4)?
     }
-    let l2_64 = provide { TestSeededRandom(78) } {
+    let l2_64 = provide { bloodspark.rng.SeededRandom(78) } {
         bloodspark.nn.linear_init_f64(mut pool64, 4, 2)?
     }
     let sw1_64 = bloodspark.optim.adamw_param_state_new(mut pool64, l1_64.weight)?
@@ -642,10 +636,10 @@ test "Pure-Blood 2-layer MLP converges on nonlinear XOR classification (seeded n
     let tape = bloodspark.autograd.tape_with_capacity(128)
     let grads = bloodspark.autograd.grad_store_with_capacity(128)
 
-    let l1 = provide { TestSeededRandom(1234) } {
+    let l1 = provide { bloodspark.rng.SeededRandom(1234) } {
         bloodspark.nn.linear_init_f32(mut pool, 2, 8)?
     }
-    let l2 = provide { TestSeededRandom(1234) } {
+    let l2 = provide { bloodspark.rng.SeededRandom(1234) } {
         bloodspark.nn.linear_init_f32(mut pool, 8, 2)?
     }
     let sw1 = bloodspark.optim.adamw_param_state_new(mut pool, l1.weight)?

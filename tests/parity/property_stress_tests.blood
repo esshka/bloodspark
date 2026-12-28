@@ -24,21 +24,13 @@ namespace bloodspark.property_stress_tests
 //          DtypeMismatch, EmptyReduction, MatmulShapeMismatch.
 // ---------------------------------------------------------------------------
 
-priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
-    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
-}
-
-priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
-    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
-}
-
 priv fn slices_approx_f32(a: [f32], b: [f32], tol: f32) -> bool {
     if a.len() != b.len() {
         return false
     }
     let i: u64 = 0
     while i < a.len() {
-        if !approx_f32(a[i], b[i], tol) {
+        if !bloodspark.invariants.helpers.approx_f32(a[i], b[i], tol) {
             return false
         }
         i += 1
@@ -52,7 +44,7 @@ priv fn slices_approx_f64(a: [f64], b: [f64], tol: f64) -> bool {
     }
     let i: u64 = 0
     while i < a.len() {
-        if !approx_f64(a[i], b[i], tol) {
+        if !bloodspark.invariants.helpers.approx_f64(a[i], b[i], tol) {
             return false
         }
         i += 1
@@ -270,7 +262,7 @@ test "pkg/verify 250-trial algebraic & stride-invariance stress (f32 + f64)" {
             let sig_sum32_d = bloodspark.tensor.tensor_data_f32(pool, sig_sum32)?
             let s32_i: u64 = 0
             while s32_i < sig_sum32_d.len() {
-                if !approx_f32(sig_sum32_d[s32_i], 1.0, 1e-5) {
+                if !bloodspark.invariants.helpers.approx_f32(sig_sum32_d[s32_i], 1.0, 1e-5) {
                     all_ok = false
                 }
                 s32_i += 1
@@ -296,7 +288,7 @@ test "pkg/verify 250-trial algebraic & stride-invariance stress (f32 + f64)" {
             let sig_sum64_d = bloodspark.tensor.tensor_data_f64(pool, sig_sum64)?
             let s64_i: u64 = 0
             while s64_i < sig_sum64_d.len() {
-                if !approx_f64(sig_sum64_d[s64_i], 1.0, 1e-12) {
+                if !bloodspark.invariants.helpers.approx_f64(sig_sum64_d[s64_i], 1.0, 1e-12) {
                     all_ok = false
                 }
                 s64_i += 1
@@ -329,7 +321,7 @@ test "pkg/verify 250-trial algebraic & stride-invariance stress (f32 + f64)" {
                 trace32 += bloodspark.tensor.tensor_get_f32(pool, at_b32, [d32, d32])?
                 d32 += 1
             }
-            if !approx_f32(frob32, trace32, 1e-4) {
+            if !bloodspark.invariants.helpers.approx_f32(frob32, trace32, 1e-4) {
                 all_ok = false
             }
 
@@ -346,7 +338,7 @@ test "pkg/verify 250-trial algebraic & stride-invariance stress (f32 + f64)" {
                 trace64 += bloodspark.tensor.tensor_get_f64(pool, at_b64, [d64, d64])?
                 d64 += 1
             }
-            if !approx_f64(frob64, trace64, 1e-11) {
+            if !bloodspark.invariants.helpers.approx_f64(frob64, trace64, 1e-11) {
                 all_ok = false
             }
 
@@ -483,7 +475,7 @@ test "100-step multi-pool zero-alloc Arc 1 pipeline stress (f32 + f64, bit-exact
         1,
     )?
     // Each of the 4 softmax rows sums to 1.0 -> 4.0 (f32) + 4.0 (f64) = 8.0 per step
-    assert approx_f64(step1, 8.0, 1e-5)
+    assert bloodspark.invariants.helpers.approx_f64(step1, 8.0, 1e-5)
 
     // 100 consecutive iterations under @budget(max_heap_allocs: 0)
     let allocs_before = std.perf.heap_allocs()
@@ -500,8 +492,8 @@ test "100-step multi-pool zero-alloc Arc 1 pipeline stress (f32 + f64, bit-exact
     )?
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     assert allocs_delta == 0
-    assert approx_f64(total, 100.0 * step1, 1e-9)
-    assert approx_f64(total, 800.0, 1e-3)
+    assert bloodspark.invariants.helpers.approx_f64(total, 100.0 * step1, 1e-9)
+    assert bloodspark.invariants.helpers.approx_f64(total, 800.0, 1e-3)
 
     // Verify all persistent weights in work_pool remain bit-exact untouched
     let x32_now = bloodspark.tensor.tensor_data_f32(work_pool, x32)?

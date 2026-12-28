@@ -19,14 +19,6 @@ namespace bloodspark.ops_integration_tests
 //         softmax normalization, sum linearity, and ReLU decomposition.
 // ---------------------------------------------------------------------------
 
-priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
-    std.f32.abs(a - b) <= tol
-}
-
-priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
-    std.f64.abs(a - b) <= tol
-}
-
 priv fn ref_silu_f64(x: f64) -> f64 {
     if x >= 0.0 {
         x / (1.0 + std.f64.exp(-x))
@@ -186,7 +178,7 @@ test "Zero-alloc 2-layer MLP forward seam (f32 + f64, 25 steps, bit-exact weight
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     assert allocs_delta == 0
     assert std.f64.is_finite(total)
-    assert approx_f64(total, 25.0 * step1, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(total, 25.0 * step1, 1e-12)
 
     // Stale activation handle MUST be rejected after slot reuse
     let caught_stale: bool = try {
@@ -353,23 +345,23 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
     let lsm32_d = bloodspark.tensor.tensor_data_f32(pool, lsm_32)?
     let idx: u64 = 0
     while idx < 4 {
-        assert approx_f64(lsm64_d[idx], ref_lsm[idx], 1e-12)
-        assert approx_f32(lsm32_d[idx], ref_lsm[idx].to_f32(), 1e-5)
-        assert approx_f64(lsm32_d[idx].to_f64(), lsm64_d[idx], 1e-5)
+        assert bloodspark.invariants.helpers.approx_f64(lsm64_d[idx], ref_lsm[idx], 1e-12)
+        assert bloodspark.invariants.helpers.approx_f32(lsm32_d[idx], ref_lsm[idx].to_f32(), 1e-5)
+        assert bloodspark.invariants.helpers.approx_f64(lsm32_d[idx].to_f64(), lsm64_d[idx], 1e-5)
         idx += 1
     }
 
     let loss64_v = bloodspark.tensor.tensor_get_f64(pool, loss_64, [])?
     let loss32_v = bloodspark.tensor.tensor_get_f32(pool, loss_32, [])?
-    assert approx_f64(loss64_v, ref_mean, 1e-12)
-    assert approx_f32(loss32_v, ref_mean.to_f32(), 1e-5)
-    assert approx_f64(loss32_v.to_f64(), loss64_v, 1e-5)
+    assert bloodspark.invariants.helpers.approx_f64(loss64_v, ref_mean, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f32(loss32_v, ref_mean.to_f32(), 1e-5)
+    assert bloodspark.invariants.helpers.approx_f64(loss32_v.to_f64(), loss64_v, 1e-5)
 
     // exp(log_softmax) sums to 1.0 along axis=1 in both f64 and f32
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [0])?, 1.0, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [1])?, 1.0, 1e-12)
-    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [0])?, 1.0, 1e-5)
-    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [1])?, 1.0, 1e-5)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [0])?, 1.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [1])?, 1.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [0])?, 1.0, 1e-5)
+    assert bloodspark.invariants.helpers.approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [1])?, 1.0, 1e-5)
 
     // -----------------------------------------------------------------------
     // Part B: Chained view + op pipeline:
@@ -427,8 +419,8 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
             ref_col_sum += ref_silu_f64(dot + bias_raw64[col])
             row += 1
         }
-        assert approx_f64(pipe64_d[col], ref_col_sum, 1e-12)
-        assert approx_f32(pipe32_d[col], ref_col_sum.to_f32(), 1e-5)
+        assert bloodspark.invariants.helpers.approx_f64(pipe64_d[col], ref_col_sum, 1e-12)
+        assert bloodspark.invariants.helpers.approx_f32(pipe32_d[col], ref_col_sum.to_f32(), 1e-5)
         col += 1
     }
 
@@ -451,7 +443,7 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
     let rhs_th_d = bloodspark.tensor.tensor_data_f64(pool, rhs_th)?
     let p: u64 = 0
     while p < 6 {
-        assert approx_f64(th_d[p], rhs_th_d[p], 1e-12)
+        assert bloodspark.invariants.helpers.approx_f64(th_d[p], rhs_th_d[p], 1e-12)
         p += 1
     }
 
@@ -471,9 +463,9 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
     let orig_d = bloodspark.tensor.tensor_data_f64(pool, v64)?
     let q: u64 = 0
     while q < 6 {
-        assert approx_f64(sqrt_d[q], abs_d[q], 1e-12)
-        assert approx_f64(le_d[q], orig_d[q], 1e-12)
-        assert approx_f64(div_d[q], orig_d[q], 1e-12)
+        assert bloodspark.invariants.helpers.approx_f64(sqrt_d[q], abs_d[q], 1e-12)
+        assert bloodspark.invariants.helpers.approx_f64(le_d[q], orig_d[q], 1e-12)
+        assert bloodspark.invariants.helpers.approx_f64(div_d[q], orig_d[q], 1e-12)
         q += 1
     }
 
@@ -481,12 +473,12 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
     let vmax = bloodspark.ops.reduce.tensor_max(mut pool, v64)?
     let vmax_ax1 = bloodspark.ops.reduce.tensor_max_axis(mut pool, v64, 1, false)?
     let vmean_ax0 = bloodspark.ops.reduce.tensor_mean_axis(mut pool, v64, 0, false)?
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax, [])?, 2.0, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [0])?, 0.0, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [1])?, 2.0, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [0])?, -0.5, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [1])?, 0.5, 1e-12)
-    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [2])?, 1.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax, [])?, 2.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [0])?, 0.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [1])?, 2.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [0])?, -0.5, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [1])?, 0.5, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [2])?, 1.0, 1e-12)
 
 }
 
@@ -578,7 +570,7 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
                 while c < m {
                     let lv = bloodspark.tensor.tensor_get_f64(pool, ab_t, [r, c])?
                     let rv = bloodspark.tensor.tensor_get_f64(pool, bt_at, [r, c])?
-                    if !approx_f64(lv, rv, 1e-11) {
+                    if !bloodspark.invariants.helpers.approx_f64(lv, rv, 1e-11) {
                         all_ok = false
                     }
                     c += 1
@@ -607,7 +599,7 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
                     while c3 < m {
                         let lv3 = bloodspark.tensor.tensor_get_f64(pool, ab3_t, [bi, r3, c3])?
                         let rv3 = bloodspark.tensor.tensor_get_f64(pool, bt3_at3, [bi, r3, c3])?
-                        if !approx_f64(lv3, rv3, 1e-11) {
+                        if !bloodspark.invariants.helpers.approx_f64(lv3, rv3, 1e-11) {
                             all_ok = false
                         }
                         c3 += 1
@@ -624,10 +616,10 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
             let sm32_sum = bloodspark.ops.reduce.tensor_sum_axis(mut pool, sm32, 1, false)?
             let rr: u64 = 0
             while rr < m {
-                if !approx_f64(bloodspark.tensor.tensor_get_f64(pool, sm64_sum, [rr])?, 1.0, 1e-12) {
+                if !bloodspark.invariants.helpers.approx_f64(bloodspark.tensor.tensor_get_f64(pool, sm64_sum, [rr])?, 1.0, 1e-12) {
                     all_ok = false
                 }
-                if !approx_f32(bloodspark.tensor.tensor_get_f32(pool, sm32_sum, [rr])?, 1.0, 1e-5) {
+                if !bloodspark.invariants.helpers.approx_f32(bloodspark.tensor.tensor_get_f32(pool, sm32_sum, [rr])?, 1.0, 1e-5) {
                     all_ok = false
                 }
                 rr += 1
@@ -639,7 +631,7 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
             while b_idx < batch {
                 let k_idx: u64 = 0
                 while k_idx < k {
-                    if !approx_f64(
+                    if !bloodspark.invariants.helpers.approx_f64(
                         bloodspark.tensor.tensor_get_f64(pool, sm3_sum, [b_idx, k_idx])?,
                         1.0,
                         1e-12,
@@ -660,7 +652,7 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
             let sum_xy64 = bloodspark.tensor.tensor_get_f64(pool, s_xy64, [])?
             let sum_x64 = bloodspark.tensor.tensor_get_f64(pool, s_x64, [])?
             let sum_y64 = bloodspark.tensor.tensor_get_f64(pool, s_y64, [])?
-            if !approx_f64(sum_xy64, sum_x64 + sum_y64, 1e-11) {
+            if !bloodspark.invariants.helpers.approx_f64(sum_xy64, sum_x64 + sum_y64, 1e-11) {
                 all_ok = false
             }
 
@@ -672,7 +664,7 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
             let sum_xy32 = bloodspark.tensor.tensor_get_f32(pool, s_xy32, [])?
             let sum_x32 = bloodspark.tensor.tensor_get_f32(pool, s_x32, [])?
             let sum_y32 = bloodspark.tensor.tensor_get_f32(pool, s_y32, [])?
-            if !approx_f32(sum_xy32, sum_x32 + sum_y32, 1e-4) {
+            if !bloodspark.invariants.helpers.approx_f32(sum_xy32, sum_x32 + sum_y32, 1e-4) {
                 all_ok = false
             }
 
@@ -695,12 +687,12 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
                 while cc < m {
                     let x64_v = bloodspark.tensor.tensor_get_f64(pool, xt64, [rc, cc])?
                     let r64_v = bloodspark.tensor.tensor_get_f64(pool, recon64, [rc, cc])?
-                    if !approx_f64(r64_v, x64_v, 1e-12) {
+                    if !bloodspark.invariants.helpers.approx_f64(r64_v, x64_v, 1e-12) {
                         all_ok = false
                     }
                     let x32_v = bloodspark.tensor.tensor_get_f32(pool, xt32, [rc, cc])?
                     let r32_v = bloodspark.tensor.tensor_get_f32(pool, recon32, [rc, cc])?
-                    if !approx_f32(r32_v, x32_v, 1e-6) {
+                    if !bloodspark.invariants.helpers.approx_f32(r32_v, x32_v, 1e-6) {
                         all_ok = false
                     }
                     cc += 1

@@ -4,6 +4,51 @@ test "toolchain smoke" {
     assert version() == "0.1.0"
 }
 
+@budget(max_heap_allocs: 0)
+priv fn flat_root_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    mark: bloodspark.storage.StorageMark,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    x_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+) -> f32 fails {
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    tape_reset(mut tape)
+    let x = tape_const(mut tape, x_t)
+    let lv1 = linear_bind(mut tape, l1)
+    let lv2 = linear_bind(mut tape, l2)
+    let z1 = linear_forward(mut pool, mut tape, lv1, x)?
+    let h1 = var_silu(mut pool, mut tape, z1)?
+    let logits = linear_forward(mut pool, mut tape, lv2, h1)?
+    let loss = cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = get_f32(pool, loss.tensor, [])?
+    let stepped = adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 3
+    pool_reset(mut pool, mark)
+    loss_val
+}
+
 test "Flat bloodspark.* surface + multi-param bloodspark.optim.AdamW/bloodspark.optim.Sgd (mixed no-bias/bias, unused-param skip, 0-alloc, checkpoint)" {
     let pool = pool_with_capacity(256, 8192, 2048)
     let tape = tape_with_capacity(128)

@@ -12,12 +12,6 @@ namespace bloodspark.tensor_views_tests
 //         `get(view, coords) == get(contiguous(view), coords)` + reshape parity.
 // ---------------------------------------------------------------------------
 
-priv layer SeamSeededRandom(seed: u64): std.sys.Random {
-    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        std.rand.stream_bytes(seed, n)
-    }
-}
-
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_view_pipeline(
     mut scratch: bloodspark.storage.StoragePool,
@@ -128,8 +122,8 @@ test "Edge cases (0-D scalar broadcast, empty tensor transpose, seeded randn->tr
     assert empty_data.len() == 0
 
     // 3. Seeded randn (f32 + f64) -> transpose -> contiguous is bit-identical across runs
-    let r1 = provide { SeamSeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
-    let r2 = provide { SeamSeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
+    let r1 = provide { bloodspark.rng.SeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
+    let r2 = provide { bloodspark.rng.SeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
     let r1_tc = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(r1, 0, 1)?)?
     let r2_tc = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(r2, 0, 1)?)?
     let d1 = bloodspark.tensor.tensor_data_f32(pool, r1_tc)?

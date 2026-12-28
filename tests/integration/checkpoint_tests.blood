@@ -10,12 +10,6 @@ namespace bloodspark.checkpoint_tests
 //   - Binary BSPK v1 Checkpoint io with SHA-256 & atomic write
 // ---------------------------------------------------------------------------
 
-priv layer SeamRng(seed: u64): std.sys.Random {
-    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        std.rand.stream_bytes(seed, n)
-    }
-}
-
 priv fn run_mlp_adamw_step_f32(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,
@@ -127,8 +121,8 @@ test "Train(5) -> Save -> Fresh Pool -> Load -> Resume(5) is bit-exact with unin
 
     // --- Run A: uninterrupted 10 steps ---
     let pool_a = bloodspark.storage.pool_with_capacity(256, 4096, 64)
-    let l1_a = provide { SeamRng(2026) } { bloodspark.nn.linear_init_f32(mut pool_a, 3, 6)? }
-    let l2_a = provide { SeamRng(2027) } { bloodspark.nn.linear_init_f32(mut pool_a, 6, 2)? }
+    let l1_a = provide { bloodspark.rng.SeededRandom(2026) } { bloodspark.nn.linear_init_f32(mut pool_a, 3, 6)? }
+    let l2_a = provide { bloodspark.rng.SeededRandom(2027) } { bloodspark.nn.linear_init_f32(mut pool_a, 6, 2)? }
     let sw1_a = bloodspark.optim.adamw_param_state_new(mut pool_a, l1_a.weight)?
     let sb1_a = bloodspark.optim.adamw_param_state_new(mut pool_a, l1_a.bias)?
     let sw2_a = bloodspark.optim.adamw_param_state_new(mut pool_a, l2_a.weight)?
@@ -151,8 +145,8 @@ test "Train(5) -> Save -> Fresh Pool -> Load -> Resume(5) is bit-exact with unin
 
     // --- Run B: 5 steps -> atomic save -> brand-new StoragePool -> load -> 5 resumed steps ---
     let pool_b1 = bloodspark.storage.pool_with_capacity(256, 4096, 64)
-    let l1_b1 = provide { SeamRng(2026) } { bloodspark.nn.linear_init_f32(mut pool_b1, 3, 6)? }
-    let l2_b1 = provide { SeamRng(2027) } { bloodspark.nn.linear_init_f32(mut pool_b1, 6, 2)? }
+    let l1_b1 = provide { bloodspark.rng.SeededRandom(2026) } { bloodspark.nn.linear_init_f32(mut pool_b1, 3, 6)? }
+    let l2_b1 = provide { bloodspark.rng.SeededRandom(2027) } { bloodspark.nn.linear_init_f32(mut pool_b1, 6, 2)? }
     let sw1_b1 = bloodspark.optim.adamw_param_state_new(mut pool_b1, l1_b1.weight)?
     let sb1_b1 = bloodspark.optim.adamw_param_state_new(mut pool_b1, l1_b1.bias)?
     let sw2_b1 = bloodspark.optim.adamw_param_state_new(mut pool_b1, l2_b1.weight)?
@@ -237,7 +231,7 @@ test "Train(4) -> Save -> Reload -> Resume(4) bit-exact parity for SGD+momentum 
 
     // Uninterrupted 8 steps
     let pool_a = bloodspark.storage.pool_with_capacity(128, 64, 2048)
-    let lin_a = provide { SeamRng(777) } { bloodspark.nn.linear_init_f64(mut pool_a, 2, 1)? }
+    let lin_a = provide { bloodspark.rng.SeededRandom(777) } { bloodspark.nn.linear_init_f64(mut pool_a, 2, 1)? }
     let sw_a = bloodspark.optim.sgd_param_state_new(mut pool_a, lin_a.weight)?
     let sb_a = bloodspark.optim.sgd_param_state_new(mut pool_a, lin_a.bias)?
     let x_a = bloodspark.tensor.tensor_from_slice_f64(mut pool_a, [3, 2], x_data)?
@@ -264,7 +258,7 @@ test "Train(4) -> Save -> Reload -> Resume(4) bit-exact parity for SGD+momentum 
     // 4 steps -> MemFs checkpoint -> reload in fresh pool -> 4 steps
     provide { std.sys.MemFs } {
         let pool_b1 = bloodspark.storage.pool_with_capacity(128, 64, 2048)
-        let lin_b1 = provide { SeamRng(777) } { bloodspark.nn.linear_init_f64(mut pool_b1, 2, 1)? }
+        let lin_b1 = provide { bloodspark.rng.SeededRandom(777) } { bloodspark.nn.linear_init_f64(mut pool_b1, 2, 1)? }
         let sw_b1 = bloodspark.optim.sgd_param_state_new(mut pool_b1, lin_b1.weight)?
         let sb_b1 = bloodspark.optim.sgd_param_state_new(mut pool_b1, lin_b1.bias)?
         let x_b1 = bloodspark.tensor.tensor_from_slice_f64(mut pool_b1, [3, 2], x_data)?
@@ -389,8 +383,8 @@ test "Reloaded checkpoint runs 25 resumed training steps with @budget(max_heap_a
 
     provide { std.sys.MemFs } {
         let pool1 = bloodspark.storage.pool_with_capacity(256, 4096, 64)
-        let l1 = provide { SeamRng(42) } { bloodspark.nn.linear_init_f32(mut pool1, 2, 8)? }
-        let l2 = provide { SeamRng(43) } { bloodspark.nn.linear_init_f32(mut pool1, 8, 2)? }
+        let l1 = provide { bloodspark.rng.SeededRandom(42) } { bloodspark.nn.linear_init_f32(mut pool1, 2, 8)? }
+        let l2 = provide { bloodspark.rng.SeededRandom(43) } { bloodspark.nn.linear_init_f32(mut pool1, 8, 2)? }
         let sw1 = bloodspark.optim.adamw_param_state_new(mut pool1, l1.weight)?
         let sb1 = bloodspark.optim.adamw_param_state_new(mut pool1, l1.bias)?
         let sw2 = bloodspark.optim.adamw_param_state_new(mut pool1, l2.weight)?
@@ -447,8 +441,8 @@ test "End-to-end XOR train -> atomic disk save -> fresh inference pool -> 4/4 bi
     let targets: Vec<u64> = [0, 1, 1, 0]
 
     let train_pool = bloodspark.storage.pool_with_capacity(256, 8192, 64)
-    let l1 = provide { SeamRng(1337) } { bloodspark.nn.linear_init_f32(mut train_pool, 2, 8)? }
-    let l2 = provide { SeamRng(1338) } { bloodspark.nn.linear_init_f32(mut train_pool, 8, 2)? }
+    let l1 = provide { bloodspark.rng.SeededRandom(1337) } { bloodspark.nn.linear_init_f32(mut train_pool, 2, 8)? }
+    let l2 = provide { bloodspark.rng.SeededRandom(1338) } { bloodspark.nn.linear_init_f32(mut train_pool, 8, 2)? }
     let sw1 = bloodspark.optim.adamw_param_state_new(mut train_pool, l1.weight)?
     let sb1 = bloodspark.optim.adamw_param_state_new(mut train_pool, l1.bias)?
     let sw2 = bloodspark.optim.adamw_param_state_new(mut train_pool, l2.weight)?
