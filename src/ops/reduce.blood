@@ -171,6 +171,62 @@ pub fn cpu_sum_contiguous_f64(src: [f64], start: u64, n: u64) -> f64 {
     total
 }
 
+priv fn max_nan_f32(a: f32, b: f32) -> f32 {
+    if a != a {
+        a
+    } else if b != b {
+        b
+    } else {
+        std.f32.max(a, b)
+    }
+}
+
+priv fn max_nan_f64(a: f64, b: f64) -> f64 {
+    if a != a {
+        a
+    } else if b != b {
+        b
+    } else {
+        std.f64.max(a, b)
+    }
+}
+
+priv fn simd_max_nan_f32x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let m = std.simd.f32x8.max(a, b)
+    let with_b_nan = std.simd.f32x8.select(b == b, m, b)
+    std.simd.f32x8.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_max_nan_f64x4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let m = std.simd.f64x4.max(a, b)
+    let with_b_nan = std.simd.f64x4.select(b == b, m, b)
+    std.simd.f64x4.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_reduce_max_nan_f32x8(v: simd<f32, 8>) -> f32 {
+    let lanes: [f32; 8] = [0.0; 8]
+    std.simd.f32x8.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 8 {
+        best = max_nan_f32(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
+priv fn simd_reduce_max_nan_f64x4(v: simd<f64, 4>) -> f64 {
+    let lanes: [f64; 4] = [0.0; 4]
+    std.simd.f64x4.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 4 {
+        best = max_nan_f64(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
 // Precondition: n > 0.
 pub fn cpu_max_contiguous_f32(src: [f32], start: u64, n: u64) -> f32 {
     let seed = src[start]
@@ -181,20 +237,20 @@ pub fn cpu_max_contiguous_f32(src: [f32], start: u64, n: u64) -> f32 {
     let v3 = std.simd.f32x8.splat(seed)
     while i + 32 <= n {
         let p = start + i
-        v0 = std.simd.f32x8.max(v0, std.simd.f32x8.load_slice(src, p))
-        v1 = std.simd.f32x8.max(v1, std.simd.f32x8.load_slice(src, p + 8))
-        v2 = std.simd.f32x8.max(v2, std.simd.f32x8.load_slice(src, p + 16))
-        v3 = std.simd.f32x8.max(v3, std.simd.f32x8.load_slice(src, p + 24))
+        v0 = simd_max_nan_f32x8(v0, std.simd.f32x8.load_slice(src, p))
+        v1 = simd_max_nan_f32x8(v1, std.simd.f32x8.load_slice(src, p + 8))
+        v2 = simd_max_nan_f32x8(v2, std.simd.f32x8.load_slice(src, p + 16))
+        v3 = simd_max_nan_f32x8(v3, std.simd.f32x8.load_slice(src, p + 24))
         i += 32
     }
-    let acc = std.simd.f32x8.max(std.simd.f32x8.max(v0, v1), std.simd.f32x8.max(v2, v3))
+    let acc = simd_max_nan_f32x8(simd_max_nan_f32x8(v0, v1), simd_max_nan_f32x8(v2, v3))
     while i + 8 <= n {
-        acc = std.simd.f32x8.max(acc, std.simd.f32x8.load_slice(src, start + i))
+        acc = simd_max_nan_f32x8(acc, std.simd.f32x8.load_slice(src, start + i))
         i += 8
     }
-    let best = std.simd.f32x8.reduce_max(acc)
+    let best = simd_reduce_max_nan_f32x8(acc)
     while i < n {
-        best = std.f32.max(best, src[start + i])
+        best = max_nan_f32(best, src[start + i])
         i += 1
     }
     best
@@ -210,20 +266,20 @@ pub fn cpu_max_contiguous_f64(src: [f64], start: u64, n: u64) -> f64 {
     let v3 = std.simd.f64x4.splat(seed)
     while i + 16 <= n {
         let p = start + i
-        v0 = std.simd.f64x4.max(v0, std.simd.f64x4.load_slice(src, p))
-        v1 = std.simd.f64x4.max(v1, std.simd.f64x4.load_slice(src, p + 4))
-        v2 = std.simd.f64x4.max(v2, std.simd.f64x4.load_slice(src, p + 8))
-        v3 = std.simd.f64x4.max(v3, std.simd.f64x4.load_slice(src, p + 12))
+        v0 = simd_max_nan_f64x4(v0, std.simd.f64x4.load_slice(src, p))
+        v1 = simd_max_nan_f64x4(v1, std.simd.f64x4.load_slice(src, p + 4))
+        v2 = simd_max_nan_f64x4(v2, std.simd.f64x4.load_slice(src, p + 8))
+        v3 = simd_max_nan_f64x4(v3, std.simd.f64x4.load_slice(src, p + 12))
         i += 16
     }
-    let acc = std.simd.f64x4.max(std.simd.f64x4.max(v0, v1), std.simd.f64x4.max(v2, v3))
+    let acc = simd_max_nan_f64x4(simd_max_nan_f64x4(v0, v1), simd_max_nan_f64x4(v2, v3))
     while i + 4 <= n {
-        acc = std.simd.f64x4.max(acc, std.simd.f64x4.load_slice(src, start + i))
+        acc = simd_max_nan_f64x4(acc, std.simd.f64x4.load_slice(src, start + i))
         i += 4
     }
-    let best = std.simd.f64x4.reduce_max(acc)
+    let best = simd_reduce_max_nan_f64x4(acc)
     while i < n {
-        best = std.f64.max(best, src[start + i])
+        best = max_nan_f64(best, src[start + i])
         i += 1
     }
     best
@@ -351,14 +407,14 @@ pub fn cpu_max_strided_f32(src: [f32], base: u64, layout: bloodspark.layout.Layo
 
     loop {
         if inner_stride == 1 {
-            best = std.f32.max(best, cpu_max_contiguous_f32(src, base + off, inner_len))
+            best = max_nan_f32(best, cpu_max_contiguous_f32(src, base + off, inner_len))
         } else if inner_stride == 0 {
-            best = std.f32.max(best, src[base + off])
+            best = max_nan_f32(best, src[base + off])
         } else {
             let p = base + off
             let j: u64 = 0
             while j < inner_len {
-                best = std.f32.max(best, src[p])
+                best = max_nan_f32(best, src[p])
                 p += inner_stride
                 j += 1
             }
@@ -401,14 +457,14 @@ pub fn cpu_max_strided_f64(src: [f64], base: u64, layout: bloodspark.layout.Layo
 
     loop {
         if inner_stride == 1 {
-            best = std.f64.max(best, cpu_max_contiguous_f64(src, base + off, inner_len))
+            best = max_nan_f64(best, cpu_max_contiguous_f64(src, base + off, inner_len))
         } else if inner_stride == 0 {
-            best = std.f64.max(best, src[base + off])
+            best = max_nan_f64(best, src[base + off])
         } else {
             let p = base + off
             let j: u64 = 0
             while j < inner_len {
-                best = std.f64.max(best, src[p])
+                best = max_nan_f64(best, src[p])
                 p += inner_stride
                 j += 1
             }
@@ -586,22 +642,22 @@ pub fn cpu_max_axis_outer_f32(
             let j: u64 = 0
             while j + 8 <= inner {
                 let acc = std.simd.f32x8.load_slice(slab, dst_row + j)
-                let m01 = std.simd.f32x8.max(
+                let m01 = simd_max_nan_f32x8(
                     std.simd.f32x8.load_slice(slab, r0 + j),
                     std.simd.f32x8.load_slice(slab, r1 + j),
                 )
-                let m23 = std.simd.f32x8.max(
+                let m23 = simd_max_nan_f32x8(
                     std.simd.f32x8.load_slice(slab, r2 + j),
                     std.simd.f32x8.load_slice(slab, r3 + j),
                 )
-                let next = std.simd.f32x8.max(acc, std.simd.f32x8.max(m01, m23))
+                let next = simd_max_nan_f32x8(acc, simd_max_nan_f32x8(m01, m23))
                 std.simd.f32x8.store_slice(next, mut slab, dst_row + j)
                 j += 8
             }
             while j < inner {
-                let m01 = std.f32.max(slab[r0 + j], slab[r1 + j])
-                let m23 = std.f32.max(slab[r2 + j], slab[r3 + j])
-                slab[dst_row + j] = std.f32.max(slab[dst_row + j], std.f32.max(m01, m23))
+                let m01 = max_nan_f32(slab[r0 + j], slab[r1 + j])
+                let m23 = max_nan_f32(slab[r2 + j], slab[r3 + j])
+                slab[dst_row + j] = max_nan_f32(slab[dst_row + j], max_nan_f32(m01, m23))
                 j += 1
             }
             k += 4
@@ -612,11 +668,11 @@ pub fn cpu_max_axis_outer_f32(
             while j + 8 <= inner {
                 let a = std.simd.f32x8.load_slice(slab, dst_row + j)
                 let b = std.simd.f32x8.load_slice(slab, r + j)
-                std.simd.f32x8.store_slice(std.simd.f32x8.max(a, b), mut slab, dst_row + j)
+                std.simd.f32x8.store_slice(simd_max_nan_f32x8(a, b), mut slab, dst_row + j)
                 j += 8
             }
             while j < inner {
-                slab[dst_row + j] = std.f32.max(slab[dst_row + j], slab[r + j])
+                slab[dst_row + j] = max_nan_f32(slab[dst_row + j], slab[r + j])
                 j += 1
             }
             k += 1
@@ -648,22 +704,22 @@ pub fn cpu_max_axis_outer_f64(
             let j: u64 = 0
             while j + 4 <= inner {
                 let acc = std.simd.f64x4.load_slice(slab, dst_row + j)
-                let m01 = std.simd.f64x4.max(
+                let m01 = simd_max_nan_f64x4(
                     std.simd.f64x4.load_slice(slab, r0 + j),
                     std.simd.f64x4.load_slice(slab, r1 + j),
                 )
-                let m23 = std.simd.f64x4.max(
+                let m23 = simd_max_nan_f64x4(
                     std.simd.f64x4.load_slice(slab, r2 + j),
                     std.simd.f64x4.load_slice(slab, r3 + j),
                 )
-                let next = std.simd.f64x4.max(acc, std.simd.f64x4.max(m01, m23))
+                let next = simd_max_nan_f64x4(acc, simd_max_nan_f64x4(m01, m23))
                 std.simd.f64x4.store_slice(next, mut slab, dst_row + j)
                 j += 4
             }
             while j < inner {
-                let m01 = std.f64.max(slab[r0 + j], slab[r1 + j])
-                let m23 = std.f64.max(slab[r2 + j], slab[r3 + j])
-                slab[dst_row + j] = std.f64.max(slab[dst_row + j], std.f64.max(m01, m23))
+                let m01 = max_nan_f64(slab[r0 + j], slab[r1 + j])
+                let m23 = max_nan_f64(slab[r2 + j], slab[r3 + j])
+                slab[dst_row + j] = max_nan_f64(slab[dst_row + j], max_nan_f64(m01, m23))
                 j += 1
             }
             k += 4
@@ -674,11 +730,11 @@ pub fn cpu_max_axis_outer_f64(
             while j + 4 <= inner {
                 let a = std.simd.f64x4.load_slice(slab, dst_row + j)
                 let b = std.simd.f64x4.load_slice(slab, r + j)
-                std.simd.f64x4.store_slice(std.simd.f64x4.max(a, b), mut slab, dst_row + j)
+                std.simd.f64x4.store_slice(simd_max_nan_f64x4(a, b), mut slab, dst_row + j)
                 j += 4
             }
             while j < inner {
-                slab[dst_row + j] = std.f64.max(slab[dst_row + j], slab[r + j])
+                slab[dst_row + j] = max_nan_f64(slab[dst_row + j], slab[r + j])
                 j += 1
             }
             k += 1
@@ -864,7 +920,7 @@ priv fn cpu_max_axis_strided_f32(
             p += axis_stride
             let k: u64 = 1
             while k < axis_len {
-                best = std.f32.max(best, slab[p])
+                best = max_nan_f32(best, slab[p])
                 p += axis_stride
                 k += 1
             }
@@ -935,7 +991,7 @@ priv fn cpu_max_axis_strided_f64(
             p += axis_stride
             let k: u64 = 1
             while k < axis_len {
-                best = std.f64.max(best, slab[p])
+                best = max_nan_f64(best, slab[p])
                 p += axis_stride
                 k += 1
             }

@@ -64,19 +64,20 @@ pub fn cpu_relu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) 
         let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
         let v2 = std.simd.f32x8.load_slice(slab, src_off + i + 16)
         let v3 = std.simd.f32x8.load_slice(slab, src_off + i + 24)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(v0, zero), mut slab, dst_off + i)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(v1, zero), mut slab, dst_off + i + 8)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(v2, zero), mut slab, dst_off + i + 16)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(v3, zero), mut slab, dst_off + i + 24)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(v0 < zero, zero, v0), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(v1 < zero, zero, v1), mut slab, dst_off + i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(v2 < zero, zero, v2), mut slab, dst_off + i + 16)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(v3 < zero, zero, v3), mut slab, dst_off + i + 24)
         i += 32
     }
     while i + 8 <= n {
         let v = std.simd.f32x8.load_slice(slab, src_off + i)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(v, zero), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(v < zero, zero, v), mut slab, dst_off + i)
         i += 8
     }
     while i < n {
-        slab[dst_off + i] = std.f32.max(slab[src_off + i], 0.0)
+        let x = slab[src_off + i]
+        slab[dst_off + i] = if x < 0.0 { 0.0 } else { x }
         i += 1
     }
 }
@@ -86,12 +87,13 @@ pub fn cpu_relu_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64) 
     let i: u64 = 0
     while i + 4 <= n {
         let v = std.simd.f64x4.load_slice(slab, src_off + i)
-        let r = std.simd.f64x4.max(v, zero)
+        let r = std.simd.f64x4.select(v < zero, zero, v)
         std.simd.f64x4.store_slice(r, mut slab, dst_off + i)
         i += 4
     }
     while i < n {
-        slab[dst_off + i] = std.f64.max(slab[src_off + i], 0.0)
+        let x = slab[src_off + i]
+        slab[dst_off + i] = if x < 0.0 { 0.0 } else { x }
         i += 1
     }
 }
@@ -106,7 +108,8 @@ pub fn cpu_relu_strided_f32(
         return
     }
     if layout.rank == 0 {
-        slab[dst_base] = std.f32.max(slab[src_base + layout.offset], 0.0)
+        let x = slab[src_base + layout.offset]
+        slab[dst_base] = if x < 0.0 { 0.0 } else { x }
         return
     }
 
@@ -121,7 +124,8 @@ pub fn cpu_relu_strided_f32(
         if inner_stride == 1 {
             cpu_relu_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
-            let v = std.f32.max(slab[src_base + src_off], 0.0)
+            let x = slab[src_base + src_off]
+            let v = if x < 0.0 { 0.0 } else { x }
             let j: u64 = 0
             while j < inner_len {
                 slab[dst_pos + j] = v
@@ -131,7 +135,8 @@ pub fn cpu_relu_strided_f32(
             let s_pos = src_base + src_off
             let j: u64 = 0
             while j < inner_len {
-                slab[dst_pos + j] = std.f32.max(slab[s_pos], 0.0)
+                let x = slab[s_pos]
+                slab[dst_pos + j] = if x < 0.0 { 0.0 } else { x }
                 s_pos += inner_stride
                 j += 1
             }
@@ -172,7 +177,8 @@ pub fn cpu_relu_strided_f64(
         return
     }
     if layout.rank == 0 {
-        slab[dst_base] = std.f64.max(slab[src_base + layout.offset], 0.0)
+        let x = slab[src_base + layout.offset]
+        slab[dst_base] = if x < 0.0 { 0.0 } else { x }
         return
     }
 
@@ -187,7 +193,8 @@ pub fn cpu_relu_strided_f64(
         if inner_stride == 1 {
             cpu_relu_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
-            let v = std.f64.max(slab[src_base + src_off], 0.0)
+            let x = slab[src_base + src_off]
+            let v = if x < 0.0 { 0.0 } else { x }
             let j: u64 = 0
             while j < inner_len {
                 slab[dst_pos + j] = v
@@ -197,7 +204,8 @@ pub fn cpu_relu_strided_f64(
             let s_pos = src_base + src_off
             let j: u64 = 0
             while j < inner_len {
-                slab[dst_pos + j] = std.f64.max(slab[s_pos], 0.0)
+                let x = slab[s_pos]
+                slab[dst_pos + j] = if x < 0.0 { 0.0 } else { x }
                 s_pos += inner_stride
                 j += 1
             }
