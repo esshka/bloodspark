@@ -130,6 +130,9 @@ flowchart LR
   %% ===== Arc 3: End-to-End Proofs, Benchmarks & v0.1 Ship =====
   A3["Arc 3: End-to-End Proofs & v0.1 Ship"]
   A3 --> G3_1["G3.1: Pure-Blood Regression & MNIST Proofs"]
+  G3_1 --> S3_1_1["S3.1.1: Pure-Blood regression proof (linear + nonlinear)"]
+  G3_1 --> S3_1_2["S3.1.2: Pure-Blood MNIST MLP training, save & eval"]
+  G3_1 --> S3_1_3["S3.1.3: [Test] G3.1 seam, deterministic replay & regression"]
   A3 --> G3_2["G3.2: [Bench] Suite vs NumPy, PyTorch, candle"]
   A3 --> G3_3["G3.3: [Deploy] v0.1 Release (README, MIT, public)"]
   G3_3 --> MS4(["MS4: v0.1 Release Milestone + Sweep"])
@@ -140,9 +143,9 @@ flowchart LR
   G3_3 -.-> N5["Next?: Lazy graph fusion & safetensors/GGUF"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,S2_7_4,G2_7,A2,U2_3_1 locked;
-  class MS3 active;
-  class A3,G3_1,G3_2,G3_3 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,S2_7_4,G2_7,A2,MS3,U2_3_1 locked;
+  class A3,G3_1,S3_1_1 active;
+  class S3_1_2,S3_1_3,G3_2,G3_3 pending;
   class MS4 milestone;
   class U1_1_4 blocked;
   class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
@@ -156,17 +159,17 @@ flowchart LR
 | `U1_2_4` | `partial -> UPR3` | `4×` `relu` hit `38.24 µs` (🏆 #1); SIMD `softmax` cut `1,836 -> 627.8 µs` (`2.93×`, beats C/Rust/NumPy), remaining gap to PT `341.8 µs` is `exp` bitcast (`UPR3`) | `UPR3` |
 | `U1_2_1` | `partial -> UPR1` | `4×` unrolled `add_contig_262k` cut `135.6 -> 118.4 µs` (`1.15×`); remaining gap to C `71 µs` / PT `38 µs` suspected shared-slab aliasing/bounds checks (`UPR1`) or 1 MB cache-set conflict | `UPR1` |
 | `U2_3_1` | `locked (S2.7.2)` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab, 1 tape node, 0-exp bwd) & 1-pass SIMD `mse_loss` (`mlp_train_b32_h64` `84.24 -> 80.14 µs` 🏆 #1) | `S2.7.2` |
-| `U1_2_5` | `partial (S2.7.3)` | `6×16` FMA + L1 `B`-pack cut `matmul_512` `8,575 -> 4,455 µs` (`1.92×`, within 5% of PT MKL `4,250 µs`); closing last 5–7% needs `A`-panel packing + prefetch | `parked` |
-| `U2_1_3` | `partial (S2.7.3)` | Zero-copy `f32` `NT`/`TN` made `mlp_train_b32_h64` (`36.86 µs` 🏆 #1) & `mlp_train_b64_h128` (`176.87 µs` 🏆 #1); `mlp_bwd_b64_h128` (`311.7 µs` vs NP `141.5 µs`) still needs `f64` `NT`/`TN` + `U2_1_2` | `parked` |
-| `U1_1_4` | `blocked` | Direct-slab `tensor_randn` (zero temp `Vec` via `pool_alloc_uninit`) | `UPR2` (`Vec.resize_uninit`) |
-| `U1_1_4b` | `parked` | 2D cache-blocked tiled transpose fast-path in `contiguous()` — beat PyTorch `249 µs` | — |
-| `U1_1_4c` | `parked` | SIMD/memcpy bulk copy & splat in `contiguous()` — beat NumPy `20.4 µs` / PyTorch `32.7 µs` | — |
-| `U1_2_3` | `parked` | SIMD `sum_axis0` tuning — beat PyTorch `25.2 µs` (already beats C `1.21×`, NumPy `2.40×`) | — |
-| `U2_1_2` | `parked` | Fused 1-pass SIMD `vjp_softmax` / `vjp_log_softmax` (`dy - sum(dy) * p`, 0 temp slab allocs) | — |
-| `U2_3_2` | `parked` | Fused `Linear` GEMM + bias epilogue | — |
-| `U2_3_3` | `parked` | `2×`-unrolled `AdamW` kernel + `weight_decay == 0.0` fast-path — beat NumPy `228 µs` on `B64 H128` | — |
-| `U2_4_1` | `parked` | Bulk byte-slice memcpy & `Fs.mmap_ro` zero-copy `BSPK` checkpoint reader | — |
-| `U2_5_2` | `parked` | AVX2 8-wide index-tracking SIMD `argmax_axis` for large-vocab (`C >= 1024`) logits | — |
+| `U1_2_5` | `deferred (post-v0.1)` | `6×16` FMA + L1 `B`-pack cut `matmul_512` `8,575 -> 4,455 µs` (`1.92×`, within 5% of PT MKL `4,250 µs`); closing last 5–7% needs `A`-panel packing + prefetch | `Arc 4` |
+| `U2_1_3` | `deferred (post-v0.1)` | Zero-copy `f32` `NT`/`TN` made `mlp_train_b32_h64` (`36.86 µs` 🏆 #1) & `mlp_train_b64_h128` (`176.87 µs` 🏆 #1); `mlp_bwd_b64_h128` (`311.7 µs` vs NP `141.5 µs`) still needs `f64` `NT`/`TN` + `U2_1_2` | `Arc 4` |
+| `U1_1_4` | `blocked (post-v0.1)` | Direct-slab `tensor_randn` (zero temp `Vec` via `pool_alloc_uninit`) | `UPR2` (`Vec.resize_uninit`) |
+| `U1_1_4b` | `deferred (post-v0.1)` | 2D cache-blocked tiled transpose fast-path in `contiguous()` — beat PyTorch `249 µs` | `Arc 4` |
+| `U1_1_4c` | `deferred (post-v0.1)` | SIMD/memcpy bulk copy & splat in `contiguous()` — beat NumPy `20.4 µs` / PyTorch `32.7 µs` | `Arc 4` |
+| `U1_2_3` | `deferred (post-v0.1)` | SIMD `sum_axis0` tuning — beat PyTorch `25.2 µs` (already beats C `1.21×`, NumPy `2.40×`) | `Arc 4` |
+| `U2_1_2` | `deferred (post-v0.1)` | Fused 1-pass SIMD `vjp_softmax` / `vjp_log_softmax` (`dy - sum(dy) * p`, 0 temp slab allocs) | `Arc 4` |
+| `U2_3_2` | `deferred (post-v0.1)` | Fused `Linear` GEMM + bias epilogue (removes 1 `M×N` pass per Linear layer) | `Arc 4` |
+| `U2_3_3` | `deferred (post-v0.1)` | `2×`-unrolled `AdamW` kernel + `weight_decay == 0.0` fast-path | `Arc 4` |
+| `U2_4_1` | `deferred (post-v0.1)` | Bulk byte-slice memcpy & `Fs.mmap_ro` zero-copy `BSPK` checkpoint reader | `Arc 4` |
+| `U2_5_2` | `deferred (post-v0.1)` | AVX2 8-wide index-tracking SIMD `argmax_axis` for large-vocab (`C >= 1024`) logits | `Arc 4` |
 
 ## Upstream Blood PRs (`anomalyco/blood`)
 
