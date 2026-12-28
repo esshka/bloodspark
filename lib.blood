@@ -1065,6 +1065,37 @@ pub fn var_squeeze(
     bloodspark.autograd.matmul_view.var_squeeze(mut tape, a, axis)?
 }
 
+pub fn gradcheck_default_config() -> bloodspark.gradcheck.GradCheckConfig {
+    bloodspark.gradcheck.default_config()
+}
+
+pub fn gradcheck_fn_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    dims: [u64],
+    x_data: [f64],
+    cfg: bloodspark.gradcheck.GradCheckConfig,
+    f: (mut bloodspark.storage.StoragePool, mut bloodspark.autograd.Tape, bloodspark.autograd.Var) -> bloodspark.autograd.Var fails E,
+) -> bloodspark.gradcheck.GradCheckReport fails {
+    E,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, dims, x_data, cfg, f)?
+}
+
 // ---------------------------------------------------------------------------
 // Neural Network Layers (`nn.Linear`), Losses, Optimizers & bloodspark.io.Checkpoint I/O
 // ---------------------------------------------------------------------------

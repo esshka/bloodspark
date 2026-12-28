@@ -449,6 +449,78 @@ pub fn gradcheck_binary_f64(
     }
 }
 
-// ===========================================================================
-// Differential Grad-Check Property Suite (All 29 VJPs)
-// ===========================================================================
+// Generic closure-based central finite-difference grad-checker (`fails E` row
+// polymorphism): verifies any arbitrary scalar-returning composition `f(pool, tape, x)`
+// without needing a hardcoded `UnaryOp` / `BinaryOp` enum variant.
+pub fn gradcheck_fn_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    dims: [u64],
+    x_data: [f64],
+    cfg: GradCheckConfig,
+    f: (mut bloodspark.storage.StoragePool, mut bloodspark.autograd.Tape, bloodspark.autograd.Var) -> bloodspark.autograd.Var fails E,
+) -> GradCheckReport fails {
+    E,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let mark = bloodspark.storage.pool_mark(pool)
+    errdefer {
+        bloodspark.storage.pool_reset(mut pool, mark)
+    }
+
+    // 1. Analytic reverse-mode pass
+    bloodspark.autograd.tape_reset(mut tape)
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, dims, x_data)?
+    let x = bloodspark.autograd.tape_param(mut tape, x_t)
+    let loss = f(mut pool, mut tape, x)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let gx_raw = bloodspark.autograd.grad_of(grads, x)?
+    let gx_c = bloodspark.tensor.tensor_contiguous(mut pool, gx_raw)?
+    let gx_slice = bloodspark.tensor.tensor_data_f64(pool, gx_c)?
+    let analytic = copy_slice_f64(gx_slice)
+    bloodspark.storage.pool_reset(mut pool, mark)
+
+    // 2. Central finite-difference pass
+    let x_buf = copy_slice_f64(x_data)
+    let n = x_buf.len()
+    let numeric = Vec.with_capacity<f64>(n)
+    let i: u64 = 0
+    while i < n {
+        let orig = x_buf[i]
+
+        x_buf[i] = orig + cfg.eps
+        bloodspark.autograd.tape_reset(mut tape)
+        let xp_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, dims, x_buf)?
+        let xp = bloodspark.autograd.tape_const(mut tape, xp_t)
+        let lp = f(mut pool, mut tape, xp)?
+        let f_plus = bloodspark.tensor.tensor_get_f64(pool, lp.tensor, [])?
+        bloodspark.storage.pool_reset(mut pool, mark)
+
+        x_buf[i] = orig - cfg.eps
+        bloodspark.autograd.tape_reset(mut tape)
+        let xm_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, dims, x_buf)?
+        let xm = bloodspark.autograd.tape_const(mut tape, xm_t)
+        let lm = f(mut pool, mut tape, xm)?
+        let f_minus = bloodspark.tensor.tensor_get_f64(pool, lm.tensor, [])?
+        bloodspark.storage.pool_reset(mut pool, mark)
+
+        x_buf[i] = orig
+        numeric.push((f_plus - f_minus) / (2.0 * cfg.eps))
+        i += 1
+    }
+
+    compare_analytic_vs_numeric(analytic, numeric, cfg)
+}
