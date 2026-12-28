@@ -217,3 +217,83 @@ test "zero-alloc views + warmed contiguous/reshape loop, unsqueeze/squeeze, and 
 
     let _ = dbg("_budget: 25_steps_total=$total heap_allocs=$allocs_delta bad_reshape_zero_waste=true non_contig_caught=$bad_data")
 }
+
+test "QoL constructors (*_like, rand, arange, eye) and item_f32/f64 parity & error guards" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 1024, 512)
+
+    // *_like preserves dtype and logical shape even on non-contiguous views
+    let base = tensor_from_slice_f32(mut pool, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let t_view = tensor_transpose(base, 0, 1)?
+    let zl = tensor_zeros_like(mut pool, t_view)
+    let ol = tensor_ones_like(mut pool, t_view)
+    let fl = tensor_full_like(mut pool, t_view, 2.5)
+    assert zl.dtype == .F32 && zl.layout.contiguous && zl.layout.shape[0] == 3 && zl.layout.shape[1] == 2
+    assert tensor_get_f32(pool, zl, [2, 1])? == 0.0
+    assert tensor_get_f32(pool, ol, [2, 1])? == 1.0
+    assert tensor_get_f32(pool, fl, [1, 0])? == 2.5
+
+    let base64 = tensor_ones_f64(mut pool, [2, 2])?
+    let fl64 = tensor_full_like(mut pool, base64, -3.25)
+    assert fl64.dtype == .F64 && tensor_get_f64(pool, fl64, [1, 1])? == -3.25
+
+    // Uniform rand in [0, 1) is bit-identical per seed
+    let r1 = provide { TestSeededRandom(7) } { tensor_rand_f32(mut pool, [64])? }
+    let r2 = provide { TestSeededRandom(7) } { tensor_rand_f32(mut pool, [64])? }
+    let r64 = provide { TestSeededRandom(7) } { tensor_rand_f64(mut pool, [16])? }
+    let sr1 = tensor_data_f32(pool, r1)?
+    let sr2 = tensor_data_f32(pool, r2)?
+    let sr64 = tensor_data_f64(pool, r64)?
+    let i: u64 = 0
+    while i < sr1.len() {
+        assert std.f32.to_bits(sr1[i]) == std.f32.to_bits(sr2[i])
+        assert sr1[i] >= 0.0 && sr1[i] < 1.0
+        i += 1
+    }
+    assert sr64[0] >= 0.0 && sr64[0] < 1.0
+
+    // arange: positive step, negative step, empty range, and InvalidRange guard
+    let a_pos = tensor_arange_f32(mut pool, 1.0, 5.0, 1.5)?
+    let da_pos = tensor_data_f32(pool, a_pos)?
+    assert da_pos.len() == 3 && da_pos[0] == 1.0 && da_pos[1] == 2.5 && da_pos[2] == 4.0
+
+    let a_neg = tensor_arange_f64(mut pool, 5.0, 1.0, -2.0)?
+    let da_neg = tensor_data_f64(pool, a_neg)?
+    assert da_neg.len() == 2 && da_neg[0] == 5.0 && da_neg[1] == 3.0
+
+    let a_empty = tensor_arange_f32(mut pool, 2.0, 2.0, 1.0)?
+    assert a_empty.layout.numel == 0
+
+    let caught_range: bool = try {
+        let _ = tensor_arange_f32(mut pool, 0.0, 5.0, 0.0)?
+        false
+    } catch {
+        InvalidRange { .. } => true
+    }
+    assert caught_range == true
+
+    // eye_f32 / eye_f64
+    let id3 = tensor_eye_f32(mut pool, 3)
+    assert tensor_get_f32(pool, id3, [0, 0])? == 1.0
+    assert tensor_get_f32(pool, id3, [0, 1])? == 0.0
+    assert tensor_get_f32(pool, id3, [2, 2])? == 1.0
+    let id2_64 = tensor_eye_f64(mut pool, 2)
+    assert tensor_get_f64(pool, id2_64, [1, 1])? == 1.0 && tensor_get_f64(pool, id2_64, [1, 0])? == 0.0
+
+    // item_f32 / item_f64 on 0-D, [1, 1], sliced non-zero-offset view, and NonScalarTensor guard
+    let s0 = tensor_full_f32(mut pool, [], 7.25)?
+    assert tensor_item_f32(pool, s0)? == 7.25
+    let s_slice = tensor_slice(tensor_slice(base, 0, 1, 1, 1)?, 1, 2, 1, 1)?
+    assert tensor_item_f32(pool, s_slice)? == 6.0
+    let s64 = tensor_full_f64(mut pool, [1, 1], -9.5)?
+    assert tensor_item_f64(pool, s64)? == -9.5
+
+    let caught_non_scalar: bool = try {
+        let _ = tensor_item_f32(pool, base)?
+        false
+    } catch {
+        NonScalarTensor { numel } => numel == 6
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_non_scalar == true
+}

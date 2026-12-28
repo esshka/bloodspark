@@ -238,3 +238,21 @@ test "tape_param leaf deduplication accumulates exact weight-tied gradients acro
     assert v_r0.node != v_r1.node
     assert tape.leaf_used == 2
 }
+
+test "var_detach stops gradient flow without copying storage" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 64, 128)
+    let tape = tape_with_capacity(32)
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let x = tape_param(mut tape, x_t)
+    let x_det = var_detach(x)
+    assert !x_det.requires_grad
+    assert x_det.tensor.id == x.tensor.id
+
+    // y = x * x.detach() => dy/dx = x.detach() = [3.0, 4.0] (NOT 2*x = [6.0, 8.0])
+    let prod = var_mul(mut pool, mut tape, x, x_det)?
+    let loss = var_sum(mut pool, mut tape, prod)?
+    let grads = tape_backward(mut pool, tape, loss)?
+    let gx = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, x)?)?
+    assert abs_diff_f64(gx[0], 3.0) < 1e-12
+    assert abs_diff_f64(gx[1], 4.0) < 1e-12
+}
