@@ -357,6 +357,14 @@ priv layer TestSeededRandom(seed: u64): std.sys.Random {
 
 
 
+pub fn tensor_clone(t: Tensor) -> Tensor {
+    Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.layout_clone(t.layout),
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_views_and_contig_loop(
     mut pool: bloodspark.storage.StoragePool,

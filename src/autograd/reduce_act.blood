@@ -700,7 +700,7 @@ pub fn vjp_sum_axis(
 } {
     let _ = pool.f32_slab.len()
     let d_layout = if keepdim {
-        bloodspark.autograd.layout_clone(dout.layout)
+        bloodspark.layout.layout_clone(dout.layout)
     } else {
         bloodspark.layout.layout_unsqueeze(dout.layout, axis)?
     }
@@ -742,7 +742,7 @@ pub fn vjp_mean_axis(
         )?,
     }
     let d_layout = if keepdim {
-        bloodspark.autograd.layout_clone(scaled.layout)
+        bloodspark.layout.layout_clone(scaled.layout)
     } else {
         bloodspark.layout.layout_unsqueeze(scaled.layout, axis)?
     }

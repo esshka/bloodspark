@@ -251,8 +251,8 @@ pub fn linear_from_tensors(
         fail InvalidFeatureDim { in_features: w0, out_features: w1 }
     }
     Linear {
-        weight: bloodspark.autograd.tensor_clone(weight),
-        bias: bloodspark.autograd.tensor_clone(bias),
+        weight: bloodspark.tensor.tensor_clone(weight),
+        bias: bloodspark.tensor.tensor_clone(bias),
         in_features: w0,
         out_features: w1,
         has_bias: true,
@@ -281,7 +281,7 @@ pub fn linear_from_weight(
         fail InvalidFeatureDim { in_features: w0, out_features: w1 }
     }
     Linear {
-        weight: bloodspark.autograd.tensor_clone(weight),
+        weight: bloodspark.tensor.tensor_clone(weight),
         bias: no_bias_sentinel(weight.dtype),
         in_features: w0,
         out_features: w1,

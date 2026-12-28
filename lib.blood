@@ -166,6 +166,14 @@ pub fn data_f64(
     bloodspark.tensor.tensor_data_f64(pool, t)?
 }
 
+pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
+    bloodspark.layout.layout_clone(l)
+}
+
+pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_clone(t)
+}
+
 pub fn transpose(
     t: bloodspark.tensor.Tensor,
     d0: u64,

@@ -116,22 +116,11 @@ pub struct GradStore {
 // ---------------------------------------------------------------------------
 
 pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
-    bloodspark.layout.Layout {
-        rank: l.rank,
-        offset: l.offset,
-        numel: l.numel,
-        shape: l.shape,
-        strides: l.strides,
-        contiguous: l.contiguous,
-    }
+    bloodspark.layout.layout_clone(l)
 }
 
 pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
-    bloodspark.tensor.Tensor {
-        id: t.id,
-        dtype: t.dtype,
-        layout: layout_clone(t.layout),
-    }
+    bloodspark.tensor.tensor_clone(t)
 }
 
 pub fn var_clone(v: Var) -> Var {

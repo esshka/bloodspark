@@ -648,6 +648,17 @@ priv fn zero_alloc_lookup_check() -> u64 fails { RankOverflow, IndexOutOfBounds 
 
 
 
+pub fn layout_clone(l: Layout) -> Layout {
+    Layout {
+        rank: l.rank,
+        offset: l.offset,
+        numel: l.numel,
+        shape: l.shape,
+        strides: l.strides,
+        contiguous: l.contiguous,
+    }
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_views_chain() -> u64 fails {
     RankOverflow,
