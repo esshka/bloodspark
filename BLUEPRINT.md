@@ -140,12 +140,12 @@ flowchart LR
   G3_3 -.-> N5["Next?: Lazy graph fusion & safetensors/GGUF"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,U1_2_4,U2_3_1 locked;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,U2_3_1 locked;
   class A2,G2_7,S2_7_4 active;
   class A3,G3_1,G3_2,G3_3 pending;
   class MS3,MS4 milestone;
   class U1_1_4 blocked;
-  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_5,U2_1_2,U2_1_3,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
+  class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
 ```
 
 ## Parked Upgrades & Benchmark Targets
@@ -153,7 +153,7 @@ flowchart LR
 | Node | Status | Target / Context | Scheduled / Blocker |
 | :--- | :--- | :--- | :--- |
 | `U1_2_2` | `partial -> UPR3` | 8-wide `f32x8` poly `exp` cut `1,621 -> 512.85 µs` (`3.16×`, beats C/Rust); closing to PyTorch `92.6 µs` awaits in-reg bitcast | `UPR3` |
-| `U1_2_4` | `locked (S2.7.1)` | SIMD `softmax` (`1,836 -> 625.84 µs`, `2.93×`), `log_softmax`, `silu`/`vjp_silu`, `sigmoid`, `4×` `relu` (`38.77 µs` 🏆 #1) | `S2.7.1` |
+| `U1_2_4` | `partial -> UPR3` | `4×` `relu` hit `38.24 µs` (🏆 #1); SIMD `softmax` cut `1,836 -> 627.8 µs` (`2.93×`, beats C/Rust/NumPy), remaining gap to PT `341.8 µs` is `exp` bitcast (`UPR3`) | `UPR3` |
 | `U1_2_1` | `partial -> UPR1` | `4×` unrolled `add_contig_262k` cut `135.6 -> 118.4 µs` (`1.15×`); remaining gap to C `71 µs` / PT `38 µs` suspected shared-slab aliasing/bounds checks (`UPR1`) or 1 MB cache-set conflict | `UPR1` |
 | `U2_3_1` | `locked (S2.7.2)` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab, 1 tape node, 0-exp bwd) & 1-pass SIMD `mse_loss` (`mlp_train_b32_h64` `84.24 -> 80.14 µs` 🏆 #1) | `S2.7.2` |
 | `U1_2_5` | `partial (S2.7.3)` | `6×16` FMA + L1 `B`-pack cut `matmul_512` `8,575 -> 4,455 µs` (`1.92×`, within 5% of PT MKL `4,250 µs`); closing last 5–7% needs `A`-panel packing + prefetch | `parked` |
