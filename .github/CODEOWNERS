@@ -1,0 +1,12 @@
+# Public API, package metadata, and invariants
+/lib.blood                      @gl00mt1t4n
+/package.blood                  @gl00mt1t4n
+/package.lock                   @gl00mt1t4n
+/tests/invariants/manifest.blood @gl00mt1t4n
+/tests/invariants/api.golden    @gl00mt1t4n
+
+# Governance, CI, and release verification
+/scripts/verify_release.sh      @gl00mt1t4n
+/scripts/check_api_golden.py    @gl00mt1t4n
+/.github/                       @gl00mt1t4n
+/docs/adr/                      @gl00mt1t4n

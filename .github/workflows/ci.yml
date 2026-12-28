@@ -49,3 +49,22 @@ jobs:
 
       - name: Run deterministic release gate
         run: BLOOD_BIN="$HOME/.blood-ci/blood" ./scripts/verify_release.sh
+
+  conventional-commits:
+    name: Conventional Commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          PATTERN='^(feat|fix|refactor|perf|test|docs|chore|ci|build|revert)(\([a-z0-9,._/-]+\))?(!)?: .+'
+          if [[ ! "$PR_TITLE" =~ $PATTERN ]]; then
+            echo "::error::PR title does not follow Conventional Commits format."
+            echo "Got:      $PR_TITLE"
+            echo "Expected: <type>[(<scope>)][!]: <description>"
+            echo "Types:    feat, fix, refactor, perf, test, docs, chore, ci, build, revert"
+            echo "Example:  feat(ops): add fused gelu kernel"
+            exit 1
+          fi
