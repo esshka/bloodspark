@@ -460,3 +460,136 @@ test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     assert allocs_delta == 0
     assert total > 0.0
 }
+
+test "max and max_axis propagate NaN across SIMD, scalar tail, and strided f32 and f64" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 1024, 1024)
+    let nan32: f32 = 0.0 / 0.0
+    let nan64: f64 = 0.0 / 0.0
+
+    // 1. tensor_max f32: NaN at first, mid, last
+    let f32_first = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [nan32, 1.0, 2.0])?
+    let f32_mid = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [1.0, nan32, 2.0])?
+    let f32_last = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], [1.0, 2.0, nan32])?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, f32_first)?, [])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, f32_mid)?, [])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, f32_last)?, [])?)
+
+    // 2. tensor_max f64: NaN at first, mid, last
+    let f64_first = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [nan64, 1.0, 2.0])?
+    let f64_mid = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [1.0, nan64, 2.0])?
+    let f64_last = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [1.0, 2.0, nan64])?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, f64_first)?, [])?)
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, f64_mid)?, [])?)
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, f64_last)?, [])?)
+
+    // 3. tensor_max on 18-element SIMD tensors (f32: 2x8 SIMD + 2 tail; f64: 16 unrolled + 2 tail)
+    let simd32_mid = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [18],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            9.0, 10.0, 11.0, nan32, 13.0, 14.0, 15.0, 16.0,
+            17.0, 18.0,
+        ],
+    )?
+    let simd32_tail = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [18],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+            17.0, nan32,
+        ],
+    )?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, simd32_mid)?, [])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, simd32_tail)?, [])?)
+
+    let simd64_mid = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [18],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            9.0, 10.0, 11.0, nan64, 13.0, 14.0, 15.0, 16.0,
+            17.0, 18.0,
+        ],
+    )?
+    let simd64_tail = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [18],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+            17.0, nan64,
+        ],
+    )?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, simd64_mid)?, [])?)
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, simd64_tail)?, [])?)
+
+    // 4. tensor_max_axis f32: inner (axis=1), outer SIMD+tail (axis=0), and strided transpose
+    let m32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [5, 10],
+        [
+            nan32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+            10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0,
+            20.0, 21.0, 22.0, nan32, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0,
+            30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0,
+            40.0, 41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0, nan32,
+        ],
+    )?
+    let m32_ax1 = tensor_max_axis(mut pool, m32, 1, false)?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax1, [0])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, m32_ax1, [1])? == 19.0
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax1, [2])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, m32_ax1, [3])? == 39.0
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax1, [4])?)
+
+    let m32_ax0 = tensor_max_axis(mut pool, m32, 0, false)?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax0, [0])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, m32_ax0, [1])? == 41.0
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax0, [3])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, m32_ax0, [8])? == 48.0
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_ax0, [9])?)
+
+    let m32_tr = bloodspark.tensor.tensor_transpose(m32, 0, 1)?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, m32_tr)?, [])?)
+    let m32_tr_ax1 = tensor_max_axis(mut pool, m32_tr, 1, false)?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_tr_ax1, [0])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, m32_tr_ax1, [1])? == 41.0
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_tr_ax1, [3])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, m32_tr_ax1, [9])?)
+
+    // 5. tensor_max_axis f64: inner (axis=1), outer SIMD+tail (axis=0), and strided transpose
+    let m64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [5, 6],
+        [
+            nan64, 1.0, 2.0, 3.0, 4.0, 5.0,
+            10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            20.0, 21.0, nan64, 23.0, 24.0, 25.0,
+            30.0, 31.0, 32.0, 33.0, 34.0, 35.0,
+            40.0, 41.0, 42.0, 43.0, 44.0, nan64,
+        ],
+    )?
+    let m64_ax1 = tensor_max_axis(mut pool, m64, 1, false)?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax1, [0])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, m64_ax1, [1])? == 15.0
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax1, [2])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, m64_ax1, [3])? == 35.0
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax1, [4])?)
+
+    let m64_ax0 = tensor_max_axis(mut pool, m64, 0, false)?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax0, [0])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, m64_ax0, [1])? == 41.0
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax0, [2])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, m64_ax0, [4])? == 44.0
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_ax0, [5])?)
+
+    let m64_tr = bloodspark.tensor.tensor_transpose(m64, 0, 1)?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, tensor_max(mut pool, m64_tr)?, [])?)
+    let m64_tr_ax1 = tensor_max_axis(mut pool, m64_tr, 1, false)?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_tr_ax1, [0])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, m64_tr_ax1, [1])? == 41.0
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_tr_ax1, [2])?)
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, m64_tr_ax1, [5])?)
+}

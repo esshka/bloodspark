@@ -383,3 +383,70 @@ test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     assert allocs_delta == 0
     assert std.f64.is_finite(total)
 }
+
+test "relu propagates NaN on contiguous SIMD/tail and strided f32 and f64" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let nan32: f32 = 0.0 / 0.0
+    let nan64: f64 = 0.0 / 0.0
+
+    // 42 elements exercises 32-wide unrolled SIMD (0..31), 8-wide SIMD (32..39), and scalar tail (40..41)
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [6, 7],
+        [
+            -2.0, nan32, 3.0, std.f32.NEG_INFINITY, std.f32.INFINITY, -0.0, 0.0,
+            1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0,
+            -4.0, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0,
+            8.0, -8.0, 9.0, -9.0, 10.0, -10.0, 11.0,
+            -11.0, 12.0, -12.0, nan32, -1.5, 1.5, nan32,
+            2.5, -2.5, 3.5, -3.5, 4.5, nan32, -0.5,
+        ],
+    )?
+    let r32 = tensor_relu(mut pool, x32)?
+    let rd32 = bloodspark.tensor.tensor_data_f32(pool, r32)?
+    assert rd32[0] == 0.0
+    assert std.f32.is_nan(rd32[1])
+    assert rd32[2] == 3.0
+    assert rd32[3] == 0.0
+    assert rd32[4] == std.f32.INFINITY
+    assert rd32[5] == 0.0
+    assert std.f32.is_nan(rd32[31])
+    assert std.f32.is_nan(rd32[34])
+    assert std.f32.is_nan(rd32[40])
+    assert rd32[41] == 0.0
+
+    // Strided f32 via transpose
+    let xt32 = bloodspark.tensor.tensor_transpose(x32, 0, 1)?
+    let rt32 = tensor_relu(mut pool, xt32)?
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, rt32, [1, 0])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, rt32, [3, 4])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, rt32, [6, 4])?)
+    assert std.f32.is_nan(bloodspark.tensor.tensor_get_f32(pool, rt32, [5, 5])?)
+    assert bloodspark.tensor.tensor_get_f32(pool, rt32, [0, 0])? == 0.0
+    assert bloodspark.tensor.tensor_get_f32(pool, rt32, [2, 0])? == 3.0
+
+    // 10 elements exercises 4-wide SIMD (0..7) and scalar tail (8..9)
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 5],
+        [-2.0, nan64, 3.0, std.f64.NEG_INFINITY, std.f64.INFINITY, -0.0, 1.5, -1.5, nan64, -0.5],
+    )?
+    let r64 = tensor_relu(mut pool, x64)?
+    let rd64 = bloodspark.tensor.tensor_data_f64(pool, r64)?
+    assert rd64[0] == 0.0
+    assert std.f64.is_nan(rd64[1])
+    assert rd64[2] == 3.0
+    assert rd64[3] == 0.0
+    assert rd64[4] == std.f64.INFINITY
+    assert rd64[5] == 0.0
+    assert std.f64.is_nan(rd64[8])
+    assert rd64[9] == 0.0
+
+    // Strided f64 via transpose
+    let xt64 = bloodspark.tensor.tensor_transpose(x64, 0, 1)?
+    let rt64 = tensor_relu(mut pool, xt64)?
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, rt64, [1, 0])?)
+    assert std.f64.is_nan(bloodspark.tensor.tensor_get_f64(pool, rt64, [3, 1])?)
+    assert bloodspark.tensor.tensor_get_f64(pool, rt64, [0, 0])? == 0.0
+    assert bloodspark.tensor.tensor_get_f64(pool, rt64, [2, 0])? == 3.0
+}
