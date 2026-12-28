@@ -16,7 +16,7 @@ namespace bloodspark.property_stress_tests
 //          sum_axis + pool_reset) in both f32 and f64 across 100 consecutive
 //          iterations, proving heap_allocs == 0 and persistent weights in both
 //          pools remain bit-exact untouched.
-//   3. Adversarial Error Matrix (T1/T4 negative checks):
+//   3. Adversarial Error Matrix (negative checks):
 //        - Triggers every typed error across without panicking or
 //          corrupting the StoragePool: RankOverflow, AxisOutOfBounds,
 //          SliceOutOfBounds, BroadcastIncompatible, ShapeMismatch,
@@ -433,7 +433,7 @@ priv fn zero_alloc_arc1_pipeline_steps(
     acc
 }
 
-test "100-step multi-pool zero-alloc Arc 1 pipeline stress (f32 + f64, bit-exact weights)" {
+test "100-step multi-pool zero-alloc pipeline stress (f32 + f64, bit-exact weights)" {
     let weights_pool = bloodspark.storage.pool_with_capacity(16, 128, 128)
     let work_pool = bloodspark.storage.pool_with_capacity(64, 2048, 2048)
 
@@ -534,10 +534,10 @@ test "100-step multi-pool zero-alloc Arc 1 pipeline stress (f32 + f64, bit-exact
 }
 
 // ---------------------------------------------------------------------------
-// 3. Adversarial Error Matrix (T1/T4 Negative Checks)
+// 3. Adversarial Error Matrix (Negative Checks)
 // ---------------------------------------------------------------------------
 
-test "Adversarial error matrix catches all 10 Arc 1 typed errors without corrupting pool" {
+test "Adversarial error matrix catches all 10 typed errors without corrupting pool" {
     let pool = bloodspark.storage.pool_with_capacity(32, 512, 512)
 
     let live32_ref = gen_det_f32(6, 5, 1, 0.5)

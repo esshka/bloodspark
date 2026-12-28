@@ -1,10 +1,10 @@
 namespace bloodspark.checkpoint_tests
 
 // ---------------------------------------------------------------------------
-// Closing Seam — Train -> Save -> Reload -> Resume Parity
+// Train -> Save -> Reload -> Resume Parity
 //
-// Proves the complete + stack wired end-to-end with zero mocks:
-//   - StoragePool + Tensor + Backend ops (Arc 1)
+// Proves the complete stack wired end-to-end with zero mocks:
+//   - StoragePool + Tensor + Backend ops
 //   - Arena Wengert Tape + VJPs + GradStore
 //   - Losses + nn.Linear (needs Random) + SIMD SGD/AdamW
 //   - Binary BSPK v1 Checkpoint io with SHA-256 & atomic write

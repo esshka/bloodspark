@@ -6,17 +6,17 @@ namespace bloodspark.ops_integration_tests
 // Wires ALL views (transpose, slice, broadcast) and ALL ops
 // (elemwise, unary/scalar, reductions, activations/softmax, matmul) together
 // end-to-end with zero mocks:
-//   - T1: Zero-alloc 2-layer MLP forward pass (f32 + f64) inside a warmed
-//         StoragePool with pool_mark/pool_reset under @budget(max_heap_allocs: 0)
-//         across 25 steps, verifying bit-exact weight preservation and stale
-//         handle rejection.
-//   - T2: Deterministic golden oracle for exact analytic 2-layer MLP forward
-//         values (f64 + f32), exp(log_softmax) normalization, f32/f64 parity,
-//         chained view+op pipeline (`A.T @ B + bias -> silu -> sum_axis(0)`),
-//         and full op-family algebraic parity.
-//   - T3: pkg/verify 100-trial cross-op stress across random 2D & 3D tensors
-//         proving matmul transpose product identity (2D + batched 3D),
-//         softmax normalization, sum linearity, and ReLU decomposition.
+//   - Zero-alloc 2-layer MLP forward pass (f32 + f64) inside a warmed
+//     StoragePool with pool_mark/pool_reset under @budget(max_heap_allocs: 0)
+//     across 25 steps, verifying bit-exact weight preservation and stale
+//     handle rejection.
+//   - Deterministic golden oracle for exact analytic 2-layer MLP forward
+//     values (f64 + f32), exp(log_softmax) normalization, f32/f64 parity,
+//     chained view+op pipeline (`A.T @ B + bias -> silu -> sum_axis(0)`),
+//     and full op-family algebraic parity.
+//   - pkg/verify 100-trial cross-op stress across random 2D & 3D tensors
+//     proving matmul transpose product identity (2D + batched 3D),
+//     softmax normalization, sum linearity, and ReLU decomposition.
 // ---------------------------------------------------------------------------
 
 priv fn ref_silu_f64(x: f64) -> f64 {

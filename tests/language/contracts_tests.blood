@@ -1,4 +1,4 @@
-namespace bloodspark.lab.verify_lab
+namespace bloodspark.language.contracts_tests
 
 // ---------------------------------------------------------------------------
 // Refinement Types (`where` / `requires` / `ensures`) + `pkg/verify`

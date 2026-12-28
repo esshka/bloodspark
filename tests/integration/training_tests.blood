@@ -11,14 +11,14 @@ namespace bloodspark.training_tests
 //   - `bloodspark.storage` (O(1) `StoragePool` arena mark/reset)
 //
 // Tests:
-//   - T1: Zero-alloc 30-step full 2-layer MLP training loop (f32 & f64) under
-//         `@budget(max_heap_allocs: 0)` verifying strict loss decrease.
-//   - T2: PyTorch golden oracle for 3 consecutive steps of 2-layer MLP +
-//         CrossEntropy + AdamW (`f64` tol `1e-12`, `f32` tol `1e-5`).
-//   - T3: Nonlinear XOR classification convergence with seeded `needs Random`
-//         `linear_init_f32` (`2 -> 8 -> 2`) + SiLU + CrossEntropy + AdamW.
-//   - T4: End-to-end `SGD(momentum=0.9, weight_decay=0.01)` + MSE linear
-//         regression seam recovering `y = 2*x0 - 3*x1 + 0.5`.
+//   - Zero-alloc 30-step full 2-layer MLP training loop (f32 & f64) under
+//     `@budget(max_heap_allocs: 0)` verifying strict loss decrease.
+//   - PyTorch golden oracle for 3 consecutive steps of 2-layer MLP +
+//     CrossEntropy + AdamW (`f64` tol `1e-12`, `f32` tol `1e-5`).
+//   - Nonlinear XOR classification convergence with seeded `needs Random`
+//     `linear_init_f32` (`2 -> 8 -> 2`) + SiLU + CrossEntropy + AdamW.
+//   - End-to-end `SGD(momentum=0.9, weight_decay=0.01)` + MSE linear
+//     regression seam recovering `y = 2*x0 - 3*x1 + 0.5`.
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)

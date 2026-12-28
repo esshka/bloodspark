@@ -1,4 +1,4 @@
-namespace bloodspark.lab.seam
+namespace bloodspark.language.integration_tests
 
 // ---------------------------------------------------------------------------
 // Seam + Regression

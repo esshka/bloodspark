@@ -1,4 +1,4 @@
-namespace bloodspark.lab.ownership
+namespace bloodspark.language.ownership_tests
 
 // ---------------------------------------------------------------------------
 // Ownership without lifetimes + Arena allocation/drop

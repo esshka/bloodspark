@@ -9,16 +9,16 @@ namespace bloodspark.autograd_tests
 //   - `bloodspark.autograd.matmul_view` (matmul)
 //
 // Tests:
-//   - T1: Zero-alloc 25-step 2-layer MLP forward+backward+reset seam (f32 + f64)
-//         under `@budget(max_heap_allocs: 0)` with bit-exact gradients across
-//         all 25 steps and bit-exact persistent weights after `pool_reset`.
-//   - T2: PyTorch golden oracle for 2-layer SiLU + LogSoftmax MLP forward &
-//         backward (`f64` tol `1e-12`, `f32` tol `1e-5`).
-//   - T3: `pkg/verify` 50-trial cross-op autograd laws (gradient linearity,
-//         chain rule, and `requires_grad = false` isolation).
-//   - T4: Typed error guards (`NonScalarBackward`, `InvalidNodeId`,
-//         `MissingGrad`) verifying clean error handling with zero `StoragePool`
-//         or `Tape` corruption.
+//   - Zero-alloc 25-step 2-layer MLP forward+backward+reset seam (f32 + f64)
+//     under `@budget(max_heap_allocs: 0)` with bit-exact gradients across
+//     all 25 steps and bit-exact persistent weights after `pool_reset`.
+//   - PyTorch golden oracle for 2-layer SiLU + LogSoftmax MLP forward &
+//     backward (`f64` tol `1e-12`, `f32` tol `1e-5`).
+//   - `pkg/verify` 50-trial cross-op autograd laws (gradient linearity,
+//     chain rule, and `requires_grad = false` isolation).
+//   - Typed error guards (`NonScalarBackward`, `InvalidNodeId`,
+//     `MissingGrad`) verifying clean error handling with zero `StoragePool`
+//     or `Tape` corruption.
 // ---------------------------------------------------------------------------
 
 priv struct MlpGradsF32 {

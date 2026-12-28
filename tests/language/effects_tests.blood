@@ -1,4 +1,4 @@
-namespace bloodspark.lab.effects
+namespace bloodspark.language.effects_tests
 
 // ---------------------------------------------------------------------------
 // Typed Effects (needs Random, needs Fs, fails)

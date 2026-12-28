@@ -1,18 +1,18 @@
 namespace bloodspark.neural_shader_mlp_tests
 
 // ---------------------------------------------------------------------------
-// Mirage Checkpoint & Parity Seam Suite
+// Neural-Shader MLP Checkpoint & Parity Seam Suite
 //
-// Permanent regression proofs covering all three Mirage neural-shader loss &
-// architecture seams through the root `bloodspark.*` public surface:
-//   - T1: Compiler-enforced `@budget(max_heap_allocs: 0)` CloudNet training
-//         step using `grad_store_with_capacity` (zero dummy-push warmup).
-//   - T3: `f64` central finite-difference gradcheck (`< 1e-7`) on both
-//         CloudNet's broadcasted weighted `SmoothL1 + MSE` loss and
-//         TerrainNet's `4*sigmoid^2 -> log1p(4*x) -> Huber + 0.15*MSE` loss.
-//   - T4: Full `BSPK` checkpoint encode -> decode -> `checkpoint_get_linear`
-//         round-trip into a fresh `StoragePool` with bit-exact (`0.0` diff)
-//         `linear_eval` inference.
+// Permanent regression proofs covering neural-shader loss & architecture
+// seams through the root `bloodspark.*` public surface:
+//   - Compiler-enforced `@budget(max_heap_allocs: 0)` CloudNet training
+//     step using `grad_store_with_capacity` (zero dummy-push warmup).
+//   - `f64` central finite-difference gradcheck (`< 1e-7`) on both
+//     CloudNet's broadcasted weighted `SmoothL1 + MSE` loss and
+//     TerrainNet's `4*sigmoid^2 -> log1p(4*x) -> Huber + 0.15*MSE` loss.
+//   - Full `BSPK` checkpoint encode -> decode -> `checkpoint_get_linear`
+//     round-trip into a fresh `StoragePool` with bit-exact (`0.0` diff)
+//     `linear_eval` inference.
 // ---------------------------------------------------------------------------
 
 priv fn abs_f64(x: f64) -> f64 {

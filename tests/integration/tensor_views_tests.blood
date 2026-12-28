@@ -4,12 +4,12 @@ namespace bloodspark.tensor_views_tests
 // Seam + Regression Suite
 //
 // Wires Layout + StoragePool + Tensor end-to-end with zero mocks:
-//   - T1: Multi-pool isolation, @budget(max_heap_allocs: 0) full pipeline,
-//         generational stale-handle safety (f32 + f64), seeded `needs Random`.
-//   - T2: Edge cases (0-D scalar broadcast+contiguous, empty [0,4] transpose+
-//         contiguous, bit-exact seeded randn -> transpose -> contiguous).
-//   - T3: pkg/verify 200-trial randomized N-D Tensor property fuzzer proving
-//         `get(view, coords) == get(contiguous(view), coords)` + reshape parity.
+//   - Multi-pool isolation, @budget(max_heap_allocs: 0) full pipeline,
+//     generational stale-handle safety (f32 + f64), seeded `needs Random`.
+//   - Edge cases (0-D scalar broadcast+contiguous, empty [0,4] transpose+
+//     contiguous, bit-exact seeded randn -> transpose -> contiguous).
+//   - pkg/verify 200-trial randomized N-D Tensor property fuzzer proving
+//     `get(view, coords) == get(contiguous(view), coords)` + reshape parity.
 // ---------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)

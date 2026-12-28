@@ -1,10 +1,10 @@
-namespace bloodspark.public_api_tests
+namespace bloodspark.integration.sequence_classifier_tests
 
 // ---------------------------------------------------------------------------
 // Seam + Regression Suite
 //
-// End-to-end integration of ALL hardening, Arc 1<->2 symmetry, and
-// flat public UX slices () with zero mocks, driven purely
+// End-to-end integration of hardening, view/op symmetry, and
+// flat public UX APIs with zero mocks, driven purely
 // through the root `bloodspark.*` surface (`lib.blood`):
 //   - `tape_param` / `linear_bind` O(leaves) weight-tying dedup,
 //               stateful `bloodspark.rng.SeededRandom`, validated `Linear`,

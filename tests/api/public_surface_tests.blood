@@ -1,4 +1,4 @@
-namespace bloodspark.invariants.public_surface_tests
+namespace bloodspark.api.public_surface_tests
 
 // ---------------------------------------------------------------------------
 // Public `bloodspark.*` Surface Coverage Tests
