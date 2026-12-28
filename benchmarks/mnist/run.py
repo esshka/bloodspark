@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = ROOT / "benchmarks" / ".venv" / "bin" / "python"
-BLOOD_BIN = Path.home() / ".blood" / "bin" / "blood"
+BLOOD_BIN = os.environ.get("BLOOD_BIN", str(Path.home() / ".blood" / "bin" / "blood"))
 DATA_DIR = ROOT / "data" / "mnist"
 OUT_JSON = ROOT / "benchmarks" / "mnist" / "results.json"
 

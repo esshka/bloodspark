@@ -33,6 +33,7 @@ DATA_DIR = _NS_DATA if _NS_DATA.exists() else (BLOODSPARK_ROOT / "data" / "mirag
 BIN_PATH = BLOODSPARK_ROOT / "benchmarks" / "bin" / "neural_shader_bench"
 RESULTS_PATH = SCRIPT_DIR / "results.json"
 MARKDOWN_PATH = SCRIPT_DIR / "README.md"
+BLOOD_BIN = os.environ.get("BLOOD_BIN", str(Path.home() / ".blood" / "bin" / "blood"))
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import bench_pytorch as bp  # noqa: E402
@@ -55,11 +56,10 @@ def git_sha() -> str:
 
 
 def build_blood_bench() -> None:
-    blood_bin = Path.home() / ".blood" / "bin" / "blood"
     env = os.environ.copy()
     env["BLOOD_CPU"] = "native"
     cmd = [
-        str(blood_bin),
+        BLOOD_BIN,
         "build",
         "--opt",
         "3",

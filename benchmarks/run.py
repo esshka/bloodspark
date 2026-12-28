@@ -136,7 +136,7 @@ def format_md_table(headers: list[str], alignments: list[str], rows: list[list[s
 def render_micro_section(rows: list[dict]) -> str:
     latest: dict[tuple[str, str], dict] = {}
     for r in rows:
-        suite = r.get("suite") or r.get("gate", "ops")
+        suite = r.get("suite", "ops")
         latest[(suite, r["op"])] = r
 
     if not latest:
@@ -286,7 +286,7 @@ def main() -> int:
         if a == "--render-only":
             i += 1
             continue
-        if a in ("--suite", "--gate") and i + 1 < len(args):
+        if a == "--suite" and i + 1 < len(args):
             targets.append(args[i + 1])
             i += 2
             continue
