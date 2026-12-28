@@ -1,7 +1,7 @@
 namespace bloodspark.nn
 
 // ---------------------------------------------------------------------------
-// S2.3.2: Neural Network Layers — Linear (f32 + f64)
+// Neural Network Layers — Linear (f32 + f64)
 //
 // Blood-native design choices:
 //   - Weight layout is `[in_features, out_features]` so `linear_forward` runs
@@ -342,7 +342,7 @@ pub fn linear_eval(
 }
 
 // ---------------------------------------------------------------------------
-// S2.3.2 Tests (T1–T3)
+// 
 // ---------------------------------------------------------------------------
 
 priv layer TestSeededRandom(seed: u64): std.sys.Random {

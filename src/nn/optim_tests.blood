@@ -3,7 +3,7 @@ namespace bloodspark.optim
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S2.3.3 (T3): pkg/verify SIMD-vs-scalar parity across arbitrary lengths and decoupled decay law" {
+test "pkg/verify SIMD-vs-scalar parity across arbitrary lengths and decoupled decay law" {
     let trials_done: u64 = 0
     verify.property(verify.TrialOptions { trials: 50, name: "s2_3_3_optim_simd_laws" }) { mut t =>
         let n = t.uint_span(1, 65)
@@ -83,7 +83,7 @@ test "S2.3.3 (T3): pkg/verify SIMD-vs-scalar parity across arbitrary lengths and
     assert trials_done == 50
 }
 
-test "S2.3.3 (T2): Exact PyTorch 3-step golden oracle for SGD and AdamW (f64 tol=1e-12, f32 tol=1e-5)" {
+test "Exact PyTorch 3-step golden oracle for SGD and AdamW (f64 tol=1e-12, f32 tol=1e-5)" {
     let pool = bloodspark.storage.pool_with_capacity(128, 512, 512)
 
     // Parameters and optimizer state allocated BEFORE step_mark so they persist across resets
@@ -157,7 +157,7 @@ test "S2.3.3 (T2): Exact PyTorch 3-step golden oracle for SGD and AdamW (f64 tol
     }
 }
 
-test "S2.3.3 (T1): @budget(max_heap_allocs: 0) over 20 warmed AdamW steps on [256] f32 + error guards" {
+test "@budget(max_heap_allocs: 0) over 20 warmed AdamW steps on [256] f32 + error guards" {
     let pool = bloodspark.storage.pool_with_capacity(64, 2048, 256)
     let p_init = Vec.with_capacity<f32>(256)
     let g_init = Vec.with_capacity<f32>(256)
@@ -253,7 +253,7 @@ test "S2.3.3 (T1): @budget(max_heap_allocs: 0) over 20 warmed AdamW steps on [25
     assert caught_len
 }
 
-test "S2.5.3 (T1/T2): Multi-param Sgd (momentum + weight_decay) + checkpoint round-trip + mismatch guards" {
+test "Multi-param Sgd (momentum + weight_decay) + checkpoint round-trip + mismatch guards" {
     let pool = bloodspark.storage.pool_new()
     let tape = bloodspark.autograd.tape_new()
     let grads = bloodspark.autograd.grad_store_new()

@@ -1,7 +1,7 @@
 namespace bloodspark_examples.mnist
 
 // ---------------------------------------------------------------------------
-// S3.1.2: Pure-Blood MNIST Digit Classifier (784 -> 128 -> 10 MLP)
+// Pure-Blood MNIST Digit Classifier (784 -> 128 -> 10 MLP)
 //
 // End-to-end pure-Blood deep learning proof:
 //   - Parses raw MNIST IDX binary files directly via `needs { std.sys.Fs }`
@@ -568,7 +568,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if ok { 0 } else { 1 }
 }
 
-test "S3.1.2 (T1/T2): IDX parser + 0-alloc MNIST MLP step + BSPK checkpoint reload bit-exactness" {
+test "IDX parser + 0-alloc MNIST MLP step + BSPK checkpoint reload bit-exactness" {
     // 1. Verify IDX image & label binary decoders on synthetic big-endian buffers
     let img_buf: [u8; 24] = [
         0, 0, 8, 3,    // magic = 2051

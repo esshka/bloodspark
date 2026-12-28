@@ -1,0 +1,226 @@
+namespace bloodspark.tensor_views_tests
+
+// ---------------------------------------------------------------------------
+// Seam + Regression Suite
+//
+// Wires Layout + StoragePool + Tensor end-to-end with zero mocks:
+//   - T1: Multi-pool isolation, @budget(max_heap_allocs: 0) full pipeline,
+//         generational stale-handle safety (f32 + f64), seeded `needs Random`.
+//   - T2: Edge cases (0-D scalar broadcast+contiguous, empty [0,4] transpose+
+//         contiguous, bit-exact seeded randn -> transpose -> contiguous).
+//   - T3: pkg/verify 200-trial randomized N-D Tensor property fuzzer proving
+//         `get(view, coords) == get(contiguous(view), coords)` + reshape parity.
+// ---------------------------------------------------------------------------
+
+priv layer SeamSeededRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_view_pipeline(
+    mut scratch: bloodspark.storage.StoragePool,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let a32 = bloodspark.tensor.tensor_full_f32(mut scratch, [4, 6], 2.5)?
+        let t32 = bloodspark.tensor.tensor_transpose(a32, 0, 1)?
+        let sl32 = bloodspark.tensor.tensor_slice(t32, 0, 1, 4, 1)?
+        let r32 = bloodspark.tensor.tensor_reshape(mut scratch, sl32, [16])?
+        let d32 = bloodspark.tensor.tensor_data_f32(scratch, r32)?
+        acc += d32[0].to_f64() + d32[15].to_f64()
+
+        let a64 = bloodspark.tensor.tensor_full_f64(mut scratch, [1, 4], 1.25)?
+        let b64 = bloodspark.tensor.tensor_broadcast_to(a64, [3, 4])?
+        let c64 = bloodspark.tensor.tensor_contiguous(mut scratch, b64)?
+        let d64 = bloodspark.tensor.tensor_data_f64(scratch, c64)?
+        acc += d64[0] + d64[11]
+        bloodspark.storage.pool_reset(mut scratch, mark)
+        s += 1
+    }
+    acc
+}
+
+test "Multi-pool isolation, zero-alloc 30-step f32/f64 seam pipeline, and stale handle catch" {
+    let weights_pool = bloodspark.storage.pool_with_capacity(8, 32, 32)
+    let scratch_pool = bloodspark.storage.pool_with_capacity(32, 256, 256)
+
+    // Persistent weights live in their own pool
+    let w32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut weights_pool,
+        [2, 2],
+        [1.0, 2.0, 3.0, 4.0],
+    )?
+    let w64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut weights_pool,
+        [2],
+        [10.5, -20.25],
+    )?
+    let mark = bloodspark.storage.pool_mark(scratch_pool)
+
+    // Warm up scratch pool 1 step + capture a stale f64 handle before reset
+    let stale_f64 = bloodspark.tensor.tensor_ones_f64(mut scratch_pool, [2, 2])?
+    let _ = zero_alloc_view_pipeline(mut scratch_pool, mark, 1)?
+
+    // 30 steps under @budget(max_heap_allocs: 0)
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_view_pipeline(mut scratch_pool, mark, 30)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert total == 30.0 * (2.5 + 2.5 + 1.25 + 1.25)
+
+    // Reallocate into slot 0 of scratch_pool; stale_f64 MUST still be rejected by generation
+    let fresh = bloodspark.tensor.tensor_zeros_f64(mut scratch_pool, [2, 2])?
+    assert fresh.id.index == stale_f64.id.index && fresh.id.gen != stale_f64.id.gen
+    let caught_stale: bool = try {
+        let _ = bloodspark.tensor.tensor_get_f64(scratch_pool, stale_f64, [0, 0])?
+        false
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => true
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.layout.IndexOutOfBounds { .. } => false
+    }
+    assert caught_stale == true
+
+    // Persistent weights pool completely untouched
+    let wt = bloodspark.tensor.tensor_transpose(w32, 0, 1)?
+    assert bloodspark.tensor.tensor_get_f32(weights_pool, wt, [1, 0])? == 2.0
+    assert bloodspark.tensor.tensor_get_f64(weights_pool, w64, [1])? == -20.25
+
+    let _ = dbg("30_steps_total=$total heap_allocs=$allocs_delta stale_f64_caught=$caught_stale weights_intact=true")
+}
+
+test "Edge cases (0-D scalar broadcast, empty tensor transpose, seeded randn->transpose->contiguous)" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 256, 256)
+
+    // 1. 0-D scalar -> broadcast_to([2, 3]) -> contiguous()
+    let sc = bloodspark.tensor.tensor_full_f32(mut pool, [], 7.25)?
+    let sc_b = bloodspark.tensor.tensor_broadcast_to(sc, [2, 3])?
+    let sc_c = bloodspark.tensor.tensor_contiguous(mut pool, sc_b)?
+    let sc_data = bloodspark.tensor.tensor_data_f32(pool, sc_c)?
+    assert sc_data.len() == 6
+    let i: u64 = 0
+    while i < 6 {
+        assert sc_data[i] == 7.25
+        i += 1
+    }
+
+    // 2. Empty tensor [0, 4] -> transpose(0, 1) -> [4, 0] -> contiguous()
+    let empty = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 4])?
+    let empty_t = bloodspark.tensor.tensor_transpose(empty, 0, 1)?
+    assert empty_t.layout.shape[0] == 4 && empty_t.layout.shape[1] == 0 && empty_t.layout.numel == 0
+    let empty_c = bloodspark.tensor.tensor_contiguous(mut pool, empty_t)?
+    let empty_data = bloodspark.tensor.tensor_data_f32(pool, empty_c)?
+    assert empty_data.len() == 0
+
+    // 3. Seeded randn (f32 + f64) -> transpose -> contiguous is bit-identical across runs
+    let r1 = provide { SeamSeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
+    let r2 = provide { SeamSeededRandom(777) } { bloodspark.tensor.tensor_randn_f32(mut pool, [4, 5])? }
+    let r1_tc = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(r1, 0, 1)?)?
+    let r2_tc = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(r2, 0, 1)?)?
+    let d1 = bloodspark.tensor.tensor_data_f32(pool, r1_tc)?
+    let d2 = bloodspark.tensor.tensor_data_f32(pool, r2_tc)?
+    assert d1.len() == 20
+    let j: u64 = 0
+    while j < 20 {
+        assert std.f32.to_bits(d1[j]) == std.f32.to_bits(d2[j])
+        j += 1
+    }
+
+    let _ = dbg("scalar_bcast_6=exact empty_4x0=ok randn_transpose_bit_exact=true")
+}
+
+test "pkg/verify proves view == contiguous == reshape across 200 random 3D tensors (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 1024, 1024)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 200, name: "tensor_view_laws" }) { mut t =>
+        let d0 = t.uint_span(1, 5)
+        let d1 = t.uint_span(1, 5)
+        let d2 = t.uint_span(1, 5)
+        let ax0 = t.uint_span(0, 2)
+        let ax1 = t.uint_span(0, 2)
+
+        let ok = try {
+            let n = d0 * d1 * d2
+            let vals = Vec.with_capacity<f32>(n)
+            let k: u64 = 0
+            while k < n {
+                vals.push((k.to_f32() * 0.5) - 3.25)
+                k += 1
+            }
+            let base = bloodspark.tensor.tensor_from_slice_f32(mut pool, [d0, d1, d2], vals)?
+            let tr = bloodspark.tensor.tensor_transpose(base, ax0, ax1)?
+
+            // Random valid slice along axis 1 of the transposed tensor
+            let s_dim = tr.layout.shape[1]
+            let start = t.uint_span(0, s_dim - 1)
+            let max_rem = s_dim - start
+            let step = t.uint_span(1, 2)
+            let max_len = ((max_rem - 1) / step) + 1
+            let sl_len = t.uint_span(1, max_len)
+            let view = bloodspark.tensor.tensor_slice(tr, 1, start, sl_len, step)?
+
+            let contig = bloodspark.tensor.tensor_contiguous(mut pool, view)?
+            let flat = bloodspark.tensor.tensor_reshape(mut pool, view, [view.layout.numel])?
+            let flat_data = bloodspark.tensor.tensor_data_f32(pool, flat)?
+
+            // Pick a random valid coordinate inside `view` and check all 3 match bit-for-bit
+            let c0 = t.uint_span(0, view.layout.shape[0] - 1)
+            let c1 = t.uint_span(0, view.layout.shape[1] - 1)
+            let c2 = t.uint_span(0, view.layout.shape[2] - 1)
+            let v_val = bloodspark.tensor.tensor_get_f32(pool, view, [c0, c1, c2])?
+            let c_val = bloodspark.tensor.tensor_get_f32(pool, contig, [c0, c1, c2])?
+            let lin = (c0 * view.layout.shape[1] + c1) * view.layout.shape[2] + c2
+            let f_val = flat_data[lin]
+
+            // f64 broadcast -> contiguous law
+            let row_vals = Vec.with_capacity<f64>(d2)
+            let rj: u64 = 0
+            while rj < d2 {
+                row_vals.push((rj.to_f64() + 1.0) * 1.125)
+                rj += 1
+            }
+            let row64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, d2], row_vals)?
+            let b64 = bloodspark.tensor.tensor_broadcast_to(row64, [d0, d2])?
+            let bc64 = bloodspark.tensor.tensor_contiguous(mut pool, b64)?
+            let br = t.uint_span(0, d0 - 1)
+            let bc = t.uint_span(0, d2 - 1)
+            let b_ok = bloodspark.tensor.tensor_get_f64(pool, b64, [br, bc])?
+                == bloodspark.tensor.tensor_get_f64(pool, bc64, [br, bc])?
+
+            v_val == c_val && c_val == f_val && b_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.SliceOutOfBounds { .. } => false
+            bloodspark.layout.BroadcastIncompatible { .. } => false
+            bloodspark.layout.ShapeMismatch { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.layout.IndexOutOfBounds { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.storage.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 200
+    let _ = dbg("pkg/verify tensor_view_laws passed across $trials_done random 3D tensors (f32+f64)")
+}

@@ -1,0 +1,125 @@
+namespace bloodspark.lab.ownership
+
+// ---------------------------------------------------------------------------
+// Ownership without lifetimes + Arena allocation/drop
+// ---------------------------------------------------------------------------
+
+// 1. Read borrow: caller keeps ownership; function may only read.
+priv fn sum_slice(xs: [f32]) -> f32 {
+    let acc: f32 = 0.0
+    for x in xs {
+        acc += x
+    }
+    acc
+}
+
+// 2. Mutable borrow: exclusive write access, zero copies.
+priv fn scale_in_place(mut xs: Vec<f32>, factor: f32) {
+    for x in mut xs {
+        x = x * factor
+    }
+}
+
+// 3. Ownership transfer (move): caller gives up the Vec; callee frees it on exit.
+priv fn consume_and_sum(move xs: Vec<f32>) -> f32 {
+    let acc: f32 = 0.0
+    for x in xs {
+        acc += x
+    }
+    acc
+}
+
+// 4. Returning a view WITHOUT lifetime annotations (`'a`).
+//    Blood infers that the returned `[f32]` originates from `xs`.
+priv fn first_half(xs: [f32]) -> [f32] {
+    let mid = xs.len() / 2
+    xs[0..mid]
+}
+
+// 5. Scoped Arena step: temporary `std.slice.new` lives on the Arena whiteboard
+//    and is wiped in O(1) when `provide { std.mem.Arena }` exits.
+priv fn arena_step(mut weights: Vec<f32>, lr: f32) -> f32 {
+    provide { std.mem.Arena } {
+        let n = weights.len()
+        let scratch = std.slice.new<f32>(n, 0.0)
+        let i: u64 = 0
+        while i < n {
+            // Toy gradient = 2 * w (minimizing w^2)
+            scratch[i] = 2.0 * weights[i]
+            i += 1
+        }
+        let loss: f32 = 0.0
+        let j: u64 = 0
+        while j < n {
+            loss += weights[j] * weights[j]
+            weights[j] = weights[j] - lr * scratch[j]
+            j += 1
+        }
+        loss
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_borrow_and_view_check(mut w: Vec<f32>) -> (f32, f32) {
+    let before_sum = sum_slice(w)
+    scale_in_place(mut w, 2.0)
+    // Borrow a zero-copy view of the first half (no lifetime syntax).
+    let half = first_half(w)
+    let half_sum = sum_slice(half)
+    // `half` is no longer used after this line, so the borrow ends automatically
+    // and we can immediately mutate `w` again!
+    scale_in_place(mut w, 0.5)
+    (before_sum, half_sum)
+}
+
+test "read borrow, mut borrow, move, and zero-copy view have 0 copies/allocs" {
+    let w: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+
+    let res = zero_alloc_borrow_and_view_check(mut w)
+
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let copies_delta = std.perf.buffer_copies() - copies_before
+    dbg("borrow+view: before_sum=${res.0} half_sum=${res.1} heap_allocs=$allocs_delta buffer_copies=$copies_delta")
+
+    assert res.0 == 10.0
+    assert res.1 == 6.0
+    assert allocs_delta == 0
+    assert copies_delta == 0
+
+    // Ownership transfer (`move`): `w` is consumed and freed inside `consume_and_sum`.
+    let final_sum = consume_and_sum(move w)
+    assert final_sum == 10.0
+}
+
+test "scoped Arena step wipes scratch buffers in O(1) across 50 steps" {
+    let weights: Vec<f32> = Vec.with_capacity<f32>(256)
+    let i: u64 = 0
+    while i < 256 {
+        weights.push(1.0)
+        i += 1
+    }
+
+    let first_loss = arena_step(mut weights, 0.1)
+
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    let copies_before = std.perf.buffer_copies()
+
+    let step: u64 = 0
+    let last_loss: f32 = first_loss
+    while step < 50 {
+        last_loss = arena_step(mut weights, 0.1)
+        step += 1
+    }
+
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let bytes_delta = std.perf.heap_bytes() - bytes_before
+    let copies_delta = std.perf.buffer_copies() - copies_before
+    dbg("arena_50_steps: first_loss=$first_loss last_loss=$last_loss heap_allocs=$allocs_delta heap_bytes=$bytes_delta buffer_copies=$copies_delta")
+
+    assert first_loss == 256.0
+    assert last_loss < 0.001
+    assert copies_delta == 0
+}

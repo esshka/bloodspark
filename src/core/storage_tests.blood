@@ -1,6 +1,6 @@
 namespace bloodspark.storage
 
-test "S1.1.3: StoragePool O(1) mark/reset achieves 0 heap allocs across 50 steps & catches stale handles" {
+test "StoragePool O(1) mark/reset achieves 0 heap allocs across 50 steps & catches stale handles" {
     let pool = pool_with_capacity(16, 256, 128)
     // Persistent weights allocated BEFORE mark
     let w_id = pool_alloc_from_f32(mut pool, [10.0, 20.0, 30.0])

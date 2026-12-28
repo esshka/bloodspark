@@ -1,7 +1,7 @@
 namespace bloodspark.losses
 
 // ---------------------------------------------------------------------------
-// S2.3.1: Loss Functions — MSE & Cross-Entropy (Soft Targets + Class Indices)
+// Loss Functions — MSE & Cross-Entropy (Soft Targets + Class Indices)
 //
 // Differentiable losses composed directly over `bloodspark.autograd` primitives
 // so backward passes reuse SIMD forward/VJP kernels and O(1) StoragePool reset.
@@ -211,7 +211,7 @@ priv fn same_shape(a: bloodspark.layout.Layout, b: bloodspark.layout.Layout) -> 
 
 // Mean Squared Error: mean((pred - target) * (pred - target)).
 // Matches `torch.nn.functional.mse_loss(pred, target, reduction='mean')`.
-// S2.7.2: Fused 1-pass SIMD forward + 1-pass SIMD backward when `pred` and `target`
+// Fused 1-pass SIMD forward + 1-pass SIMD backward when `pred` and `target`
 // share shape (0 intermediate `diff`/`sq` slabs); falls back to broadcast ops otherwise.
 pub fn mse_loss(
     mut pool: bloodspark.storage.StoragePool,
@@ -471,7 +471,7 @@ pub fn cross_entropy_indices(
         b += 1
     }
 
-    // S2.7.2: Fused gather-NLL forward + 1-pass softmax-minus-1 backward.
+    // Fused gather-NLL forward + 1-pass softmax-minus-1 backward.
     // Zero one-hot `[B, C]` allocation, 1 tape node instead of 5, and 0 `exp` calls in backward.
     let lc = bloodspark.tensor.tensor_contiguous(mut pool, logits.tensor)?
     let total = batch_size * num_classes
@@ -762,7 +762,7 @@ pub fn vjp_cross_entropy_indices(
 }
 
 // ===========================================================================
-// S2.3.1 Tests (T1-T3): PyTorch Golden Parity, Error Guards, Zero-Alloc, Verify
+// PyTorch Golden Parity, Error Guards, Zero-Alloc, Verify
 // ===========================================================================
 
 priv fn abs_diff_f64(a: f64, b: f64) -> f64 {

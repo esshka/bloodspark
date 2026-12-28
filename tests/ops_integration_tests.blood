@@ -1,0 +1,731 @@
+namespace bloodspark.ops_integration_tests
+
+// ---------------------------------------------------------------------------
+// Seam + Regression Suite
+//
+// Wires ALL views (transpose, slice, broadcast) and ALL ops
+// (elemwise, unary/scalar, reductions, activations/softmax, matmul) together
+// end-to-end with zero mocks:
+//   - T1: Zero-alloc 2-layer MLP forward pass (f32 + f64) inside a warmed
+//         StoragePool with pool_mark/pool_reset under @budget(max_heap_allocs: 0)
+//         across 25 steps, verifying bit-exact weight preservation and stale
+//         handle rejection.
+//   - T2: Deterministic golden oracle for exact analytic 2-layer MLP forward
+//         values (f64 + f32), exp(log_softmax) normalization, f32/f64 parity,
+//         chained view+op pipeline (`A.T @ B + bias -> silu -> sum_axis(0)`),
+//         and full op-family algebraic parity.
+//   - T3: pkg/verify 100-trial cross-op stress across random 2D & 3D tensors
+//         proving matmul transpose product identity (2D + batched 3D),
+//         softmax normalization, sum linearity, and ReLU decomposition.
+// ---------------------------------------------------------------------------
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn ref_silu_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        x / (1.0 + std.f64.exp(-x))
+    } else {
+        let e = std.f64.exp(x)
+        x * (e / (1.0 + e))
+    }
+}
+
+priv fn gen_det_f32(n: u64, mult: u64, add: u64, scale: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        let v = (((i * mult + add) % 33).to_f32() - 16.0) * scale
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn gen_det_f64(n: u64, mult: u64, add: u64, scale: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let i: u64 = 0
+    while i < n {
+        let v = (((i * mult + add) % 33).to_f64() - 16.0) * scale
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mlp_forward_steps(
+    mut pool: bloodspark.storage.StoragePool,
+    x32: bloodspark.tensor.Tensor,
+    w1_32: bloodspark.tensor.Tensor,
+    b1_32: bloodspark.tensor.Tensor,
+    w2_32: bloodspark.tensor.Tensor,
+    b2_32: bloodspark.tensor.Tensor,
+    x64: bloodspark.tensor.Tensor,
+    w1_64: bloodspark.tensor.Tensor,
+    b1_64: bloodspark.tensor.Tensor,
+    w2_64: bloodspark.tensor.Tensor,
+    b2_64: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        // f32 2-layer MLP: [4,6] @ [6,8] + [8] -> relu -> @ [8,3] + [3] -> log_softmax(1) -> mean()
+        let h1_32 = bloodspark.ops.matmul.tensor_matmul(mut pool, x32, w1_32)?
+        let z1_32 = bloodspark.ops.elemwise.tensor_add(mut pool, h1_32, b1_32)?
+        let a1_32 = bloodspark.ops.activation.tensor_relu(mut pool, z1_32)?
+        let h2_32 = bloodspark.ops.matmul.tensor_matmul(mut pool, a1_32, w2_32)?
+        let z2_32 = bloodspark.ops.elemwise.tensor_add(mut pool, h2_32, b2_32)?
+        let lsm_32 = bloodspark.ops.activation.tensor_log_softmax(mut pool, z2_32, 1)?
+        let loss_32 = bloodspark.ops.reduce.tensor_mean(mut pool, lsm_32)?
+        let d32 = bloodspark.tensor.tensor_data_f32(pool, loss_32)?
+        let v32 = d32[0].to_f64()
+
+        // f64 2-layer MLP: [4,6] @ [6,8] + [8] -> relu -> @ [8,3] + [3] -> log_softmax(1) -> mean()
+        let h1_64 = bloodspark.ops.matmul.tensor_matmul(mut pool, x64, w1_64)?
+        let z1_64 = bloodspark.ops.elemwise.tensor_add(mut pool, h1_64, b1_64)?
+        let a1_64 = bloodspark.ops.activation.tensor_relu(mut pool, z1_64)?
+        let h2_64 = bloodspark.ops.matmul.tensor_matmul(mut pool, a1_64, w2_64)?
+        let z2_64 = bloodspark.ops.elemwise.tensor_add(mut pool, h2_64, b2_64)?
+        let lsm_64 = bloodspark.ops.activation.tensor_log_softmax(mut pool, z2_64, 1)?
+        let loss_64 = bloodspark.ops.reduce.tensor_mean(mut pool, lsm_64)?
+        let d64 = bloodspark.tensor.tensor_data_f64(pool, loss_64)?
+        let v64 = d64[0]
+
+        acc += v32 + v64
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
+test "Zero-alloc 2-layer MLP forward seam (f32 + f64, 25 steps, bit-exact weights)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
+
+    let x32_ref = gen_det_f32(24, 7, 3, 0.05)
+    let w1_32_ref = gen_det_f32(48, 11, 5, 0.04)
+    let b1_32_ref = gen_det_f32(8, 13, 1, 0.03)
+    let w2_32_ref = gen_det_f32(24, 17, 2, 0.05)
+    let b2_32_ref = gen_det_f32(3, 19, 4, 0.02)
+
+    let x64_ref = gen_det_f64(24, 7, 3, 0.05)
+    let w1_64_ref = gen_det_f64(48, 11, 5, 0.04)
+    let b1_64_ref = gen_det_f64(8, 13, 1, 0.03)
+    let w2_64_ref = gen_det_f64(24, 17, 2, 0.05)
+    let b2_64_ref = gen_det_f64(3, 19, 4, 0.02)
+
+    // Persistent inputs & weights allocated before `mark`
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 6], x32_ref)?
+    let w1_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [6, 8], w1_32_ref)?
+    let b1_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [8], b1_32_ref)?
+    let w2_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [8, 3], w2_32_ref)?
+    let b2_32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3], b2_32_ref)?
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 6], x64_ref)?
+    let w1_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [6, 8], w1_64_ref)?
+    let b1_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [8], b1_64_ref)?
+    let w2_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [8, 3], w2_64_ref)?
+    let b2_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], b2_64_ref)?
+
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Capture a transient activation handle before warmup reset to verify stale rejection
+    let stale_act = bloodspark.ops.matmul.tensor_matmul(mut pool, x32, w1_32)?
+    bloodspark.storage.pool_reset(mut pool, mark)
+
+    // Warm up slab high-water marks once
+    let step1 = zero_alloc_mlp_forward_steps(
+        mut pool,
+        x32,
+        w1_32,
+        b1_32,
+        w2_32,
+        b2_32,
+        x64,
+        w1_64,
+        b1_64,
+        w2_64,
+        b2_64,
+        mark,
+        1,
+    )?
+    assert std.f64.is_finite(step1)
+
+    // 25 steps under @budget(max_heap_allocs: 0)
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_mlp_forward_steps(
+        mut pool,
+        x32,
+        w1_32,
+        b1_32,
+        w2_32,
+        b2_32,
+        x64,
+        w1_64,
+        b1_64,
+        w2_64,
+        b2_64,
+        mark,
+        25,
+    )?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert std.f64.is_finite(total)
+    assert approx_f64(total, 25.0 * step1, 1e-12)
+
+    // Stale activation handle MUST be rejected after slot reuse
+    let caught_stale: bool = try {
+        let _ = bloodspark.tensor.tensor_get_f32(pool, stale_act, [0, 0])?
+        false
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => true
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.layout.IndexOutOfBounds { .. } => false
+    }
+    assert caught_stale == true
+
+    // Assert every weight & bias remains bit-exact untouched across all 25 steps
+    let w1_32_now = bloodspark.tensor.tensor_data_f32(pool, w1_32)?
+    let i: u64 = 0
+    while i < 48 {
+        assert std.f32.to_bits(w1_32_now[i]) == std.f32.to_bits(w1_32_ref[i])
+        i += 1
+    }
+    let b1_32_now = bloodspark.tensor.tensor_data_f32(pool, b1_32)?
+    let j: u64 = 0
+    while j < 8 {
+        assert std.f32.to_bits(b1_32_now[j]) == std.f32.to_bits(b1_32_ref[j])
+        j += 1
+    }
+    let w2_32_now = bloodspark.tensor.tensor_data_f32(pool, w2_32)?
+    let k: u64 = 0
+    while k < 24 {
+        assert std.f32.to_bits(w2_32_now[k]) == std.f32.to_bits(w2_32_ref[k])
+        k += 1
+    }
+    let b2_32_now = bloodspark.tensor.tensor_data_f32(pool, b2_32)?
+    let m: u64 = 0
+    while m < 3 {
+        assert std.f32.to_bits(b2_32_now[m]) == std.f32.to_bits(b2_32_ref[m])
+        m += 1
+    }
+
+    let w1_64_now = bloodspark.tensor.tensor_data_f64(pool, w1_64)?
+    let i64: u64 = 0
+    while i64 < 48 {
+        assert std.f64.to_bits(w1_64_now[i64]) == std.f64.to_bits(w1_64_ref[i64])
+        i64 += 1
+    }
+    let b1_64_now = bloodspark.tensor.tensor_data_f64(pool, b1_64)?
+    let j64: u64 = 0
+    while j64 < 8 {
+        assert std.f64.to_bits(b1_64_now[j64]) == std.f64.to_bits(b1_64_ref[j64])
+        j64 += 1
+    }
+    let w2_64_now = bloodspark.tensor.tensor_data_f64(pool, w2_64)?
+    let k64: u64 = 0
+    while k64 < 24 {
+        assert std.f64.to_bits(w2_64_now[k64]) == std.f64.to_bits(w2_64_ref[k64])
+        k64 += 1
+    }
+    let b2_64_now = bloodspark.tensor.tensor_data_f64(pool, b2_64)?
+    let m64: u64 = 0
+    while m64 < 3 {
+        assert std.f64.to_bits(b2_64_now[m64]) == std.f64.to_bits(b2_64_ref[m64])
+        m64 += 1
+    }
+
+    let _ = dbg("mlp_25_steps_total=$total heap_allocs=$allocs_delta stale_caught=$caught_stale weights_bit_exact=true")
+}
+
+test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op parity" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 2048, 2048)
+
+    // -----------------------------------------------------------------------
+    // Part A: Exact analytic 2-layer MLP (2x3 @ 3x4 + 4 -> relu -> @ 4x2 + 2
+    //         -> log_softmax(axis=1) -> mean()) in f64 and f32.
+    //
+    // Analytic intermediate values (exact in binary floating-point):
+    //   h1 = [[0.0, 2.5, -1.25, 0.25], [-2.25, 3.0, 3.5, -1.5]]
+    //   a1 = relu(h1) = [[0.0, 2.5, 0.0, 0.25], [0.0, 3.0, 3.5, 0.0]]
+    //   z2 = a1 @ W2 + b2 = [[2.0, -0.75], [0.0, 3.25]]
+    // -----------------------------------------------------------------------
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [1.0, -2.0, 0.5, -1.0, 0.5, 2.0],
+    )?
+    let w1_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3, 4],
+        [1.0, 0.0, -1.0, 0.5, 0.5, -1.0, 0.5, 0.0, -1.0, 2.0, 1.0, -0.5],
+    )?
+    let b1_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4],
+        [0.5, -0.5, 0.25, 0.0],
+    )?
+    let w2_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 2],
+        [1.0, -1.0, 0.5, 0.0, -0.5, 1.0, 2.0, -2.0],
+    )?
+    let b2_64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2],
+        [0.25, -0.25],
+    )?
+
+    let mm1_64 = bloodspark.ops.matmul.tensor_matmul(mut pool, x64, w1_64)?
+    let h1_64 = bloodspark.ops.elemwise.tensor_add(mut pool, mm1_64, b1_64)?
+    let a1_64 = bloodspark.ops.activation.tensor_relu(mut pool, h1_64)?
+    let mm2_64 = bloodspark.ops.matmul.tensor_matmul(mut pool, a1_64, w2_64)?
+    let z2_64 = bloodspark.ops.elemwise.tensor_add(mut pool, mm2_64, b2_64)?
+    let lsm_64 = bloodspark.ops.activation.tensor_log_softmax(mut pool, z2_64, 1)?
+    let loss_64 = bloodspark.ops.reduce.tensor_mean(mut pool, lsm_64)?
+    let probs_64 = bloodspark.ops.unary.tensor_exp(mut pool, lsm_64)?
+    let psum_64 = bloodspark.ops.reduce.tensor_sum_axis(mut pool, probs_64, 1, false)?
+
+    // Same MLP in f32
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [1.0, -2.0, 0.5, -1.0, 0.5, 2.0],
+    )?
+    let w1_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [3, 4],
+        [1.0, 0.0, -1.0, 0.5, 0.5, -1.0, 0.5, 0.0, -1.0, 2.0, 1.0, -0.5],
+    )?
+    let b1_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4],
+        [0.5, -0.5, 0.25, 0.0],
+    )?
+    let w2_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 2],
+        [1.0, -1.0, 0.5, 0.0, -0.5, 1.0, 2.0, -2.0],
+    )?
+    let b2_32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2],
+        [0.25, -0.25],
+    )?
+
+    let mm1_32 = bloodspark.ops.matmul.tensor_matmul(mut pool, x32, w1_32)?
+    let h1_32 = bloodspark.ops.elemwise.tensor_add(mut pool, mm1_32, b1_32)?
+    let a1_32 = bloodspark.ops.activation.tensor_relu(mut pool, h1_32)?
+    let mm2_32 = bloodspark.ops.matmul.tensor_matmul(mut pool, a1_32, w2_32)?
+    let z2_32 = bloodspark.ops.elemwise.tensor_add(mut pool, mm2_32, b2_32)?
+    let lsm_32 = bloodspark.ops.activation.tensor_log_softmax(mut pool, z2_32, 1)?
+    let loss_32 = bloodspark.ops.reduce.tensor_mean(mut pool, lsm_32)?
+    let probs_32 = bloodspark.ops.unary.tensor_exp(mut pool, lsm_32)?
+    let psum_32 = bloodspark.ops.reduce.tensor_sum_axis(mut pool, probs_32, 1, false)?
+
+    // Exact analytic reference for log_softmax(z2, axis=1) and mean
+    let log1p_r0 = std.f64.ln(1.0 + std.f64.exp(-2.75))
+    let log1p_r1 = std.f64.ln(1.0 + std.f64.exp(-3.25))
+    let ref_lsm: [f64; 4] = [
+        -log1p_r0,
+        -2.75 - log1p_r0,
+        -3.25 - log1p_r1,
+        -log1p_r1,
+    ]
+    let ref_mean = (ref_lsm[0] + ref_lsm[1] + ref_lsm[2] + ref_lsm[3]) / 4.0
+
+    let lsm64_d = bloodspark.tensor.tensor_data_f64(pool, lsm_64)?
+    let lsm32_d = bloodspark.tensor.tensor_data_f32(pool, lsm_32)?
+    let idx: u64 = 0
+    while idx < 4 {
+        assert approx_f64(lsm64_d[idx], ref_lsm[idx], 1e-12)
+        assert approx_f32(lsm32_d[idx], ref_lsm[idx].to_f32(), 1e-5)
+        assert approx_f64(lsm32_d[idx].to_f64(), lsm64_d[idx], 1e-5)
+        idx += 1
+    }
+
+    let loss64_v = bloodspark.tensor.tensor_get_f64(pool, loss_64, [])?
+    let loss32_v = bloodspark.tensor.tensor_get_f32(pool, loss_32, [])?
+    assert approx_f64(loss64_v, ref_mean, 1e-12)
+    assert approx_f32(loss32_v, ref_mean.to_f32(), 1e-5)
+    assert approx_f64(loss32_v.to_f64(), loss64_v, 1e-5)
+
+    // exp(log_softmax) sums to 1.0 along axis=1 in both f64 and f32
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [0])?, 1.0, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, psum_64, [1])?, 1.0, 1e-12)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [0])?, 1.0, 1e-5)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, psum_32, [1])?, 1.0, 1e-5)
+
+    // -----------------------------------------------------------------------
+    // Part B: Chained view + op pipeline:
+    //   A [4, 3] -> A.T [3, 4], B_full [5, 6] -> slice [1:5, 0:5] = B [4, 5]
+    //   out = sum_axis(silu((A.T @ B) + bias), 0) -> [5]
+    // -----------------------------------------------------------------------
+    let a_raw64 = gen_det_f64(12, 5, 2, 0.125)
+    let b_full64 = gen_det_f64(30, 7, 1, 0.1)
+    let bias_raw64 = gen_det_f64(5, 3, 4, 0.25)
+
+    let a_raw32 = gen_det_f32(12, 5, 2, 0.125)
+    let b_full32 = gen_det_f32(30, 7, 1, 0.1)
+    let bias_raw32 = gen_det_f32(5, 3, 4, 0.25)
+
+    let a64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 3], a_raw64)?
+    let b64_full = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5, 6], b_full64)?
+    let bias64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5], bias_raw64)?
+
+    let at64 = bloodspark.tensor.tensor_transpose(a64, 0, 1)?
+    let b64_r = bloodspark.tensor.tensor_slice(b64_full, 0, 1, 4, 1)?
+    let b64_v = bloodspark.tensor.tensor_slice(b64_r, 1, 0, 5, 1)?
+    let mm64 = bloodspark.ops.matmul.tensor_matmul(mut pool, at64, b64_v)?
+    let add64 = bloodspark.ops.elemwise.tensor_add(mut pool, mm64, bias64)?
+    let silu64 = bloodspark.ops.activation.tensor_silu(mut pool, add64)?
+    let pipe64 = bloodspark.ops.reduce.tensor_sum_axis(mut pool, silu64, 0, false)?
+
+    let a32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 3], a_raw32)?
+    let b32_full = bloodspark.tensor.tensor_from_slice_f32(mut pool, [5, 6], b_full32)?
+    let bias32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [5], bias_raw32)?
+
+    let at32 = bloodspark.tensor.tensor_transpose(a32, 0, 1)?
+    let b32_r = bloodspark.tensor.tensor_slice(b32_full, 0, 1, 4, 1)?
+    let b32_v = bloodspark.tensor.tensor_slice(b32_r, 1, 0, 5, 1)?
+    let mm32 = bloodspark.ops.matmul.tensor_matmul(mut pool, at32, b32_v)?
+    let add32 = bloodspark.ops.elemwise.tensor_add(mut pool, mm32, bias32)?
+    let silu32 = bloodspark.ops.activation.tensor_silu(mut pool, add32)?
+    let pipe32 = bloodspark.ops.reduce.tensor_sum_axis(mut pool, silu32, 0, false)?
+
+    // Naive scalar reference for A.T [3, 4] @ B [4, 5] + bias [5] -> silu -> sum_axis(0)
+    let pipe64_d = bloodspark.tensor.tensor_data_f64(pool, pipe64)?
+    let pipe32_d = bloodspark.tensor.tensor_data_f32(pool, pipe32)?
+    let col: u64 = 0
+    while col < 5 {
+        let ref_col_sum: f64 = 0.0
+        let row: u64 = 0
+        while row < 3 {
+            let dot: f64 = 0.0
+            let kk: u64 = 0
+            while kk < 4 {
+                // A.T[row, kk] == A[kk, row] = a_raw64[kk * 3 + row]
+                // B[kk, col] == B_full[kk + 1, col] = b_full64[(kk + 1) * 6 + col]
+                dot += a_raw64[kk * 3 + row] * b_full64[(kk + 1) * 6 + col]
+                kk += 1
+            }
+            ref_col_sum += ref_silu_f64(dot + bias_raw64[col])
+            row += 1
+        }
+        assert approx_f64(pipe64_d[col], ref_col_sum, 1e-12)
+        assert approx_f32(pipe32_d[col], ref_col_sum.to_f32(), 1e-5)
+        col += 1
+    }
+
+    // -----------------------------------------------------------------------
+    // Part C: Broad op seam check (sigmoid/tanh, div/sqrt/abs/log,
+    //         scalar ops, max/mean_axis/max_axis)
+    // -----------------------------------------------------------------------
+    let v64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3],
+        [-1.5, -0.25, 0.0, 0.5, 1.25, 2.0],
+    )?
+    // tanh(v) == 2 * sigmoid(2 * v) - 1
+    let th = bloodspark.ops.activation.tensor_tanh(mut pool, v64)?
+    let v2 = bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, v64, 2.0)?
+    let sig2 = bloodspark.ops.activation.tensor_sigmoid(mut pool, v2)?
+    let sig2_scaled = bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, sig2, 2.0)?
+    let rhs_th = bloodspark.ops.unary.tensor_add_scalar_f64(mut pool, sig2_scaled, -1.0)?
+    let th_d = bloodspark.tensor.tensor_data_f64(pool, th)?
+    let rhs_th_d = bloodspark.tensor.tensor_data_f64(pool, rhs_th)?
+    let p: u64 = 0
+    while p < 6 {
+        assert approx_f64(th_d[p], rhs_th_d[p], 1e-12)
+        p += 1
+    }
+
+    // sqrt(v * v) == abs(v), log(exp(v)) == v, (v * 2) / 2 == v
+    let v_sq = bloodspark.ops.elemwise.tensor_mul(mut pool, v64, v64)?
+    let v_sqrt = bloodspark.ops.unary.tensor_sqrt(mut pool, v_sq)?
+    let v_abs = bloodspark.ops.unary.tensor_abs(mut pool, v64)?
+    let v_exp = bloodspark.ops.unary.tensor_exp(mut pool, v64)?
+    let v_logexp = bloodspark.ops.unary.tensor_log(mut pool, v_exp)?
+    let two_t = bloodspark.tensor.tensor_full_f64(mut pool, [1], 2.0)?
+    let v_div = bloodspark.ops.elemwise.tensor_div(mut pool, v2, two_t)?
+
+    let sqrt_d = bloodspark.tensor.tensor_data_f64(pool, v_sqrt)?
+    let abs_d = bloodspark.tensor.tensor_data_f64(pool, v_abs)?
+    let le_d = bloodspark.tensor.tensor_data_f64(pool, v_logexp)?
+    let div_d = bloodspark.tensor.tensor_data_f64(pool, v_div)?
+    let orig_d = bloodspark.tensor.tensor_data_f64(pool, v64)?
+    let q: u64 = 0
+    while q < 6 {
+        assert approx_f64(sqrt_d[q], abs_d[q], 1e-12)
+        assert approx_f64(le_d[q], orig_d[q], 1e-12)
+        assert approx_f64(div_d[q], orig_d[q], 1e-12)
+        q += 1
+    }
+
+    // max(), max_axis(1), mean_axis(0)
+    let vmax = bloodspark.ops.reduce.tensor_max(mut pool, v64)?
+    let vmax_ax1 = bloodspark.ops.reduce.tensor_max_axis(mut pool, v64, 1, false)?
+    let vmean_ax0 = bloodspark.ops.reduce.tensor_mean_axis(mut pool, v64, 0, false)?
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax, [])?, 2.0, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [0])?, 0.0, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmax_ax1, [1])?, 2.0, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [0])?, -0.5, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [1])?, 0.5, 1e-12)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [2])?, 1.0, 1e-12)
+
+    let _ = dbg("mlp_loss64=$loss64_v mlp_loss32=$loss32_v ref_mean=$ref_mean view_silu_sum_ok=true")
+}
+
+test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "cross_op_view_laws" }) { mut t =>
+        let batch = t.uint_span(1, 3)
+        let m = t.uint_span(1, 5)
+        let k = t.uint_span(1, 5)
+        let n = t.uint_span(1, 5)
+
+        // Generate slightly larger 2D backing buffers so we test non-contiguous slices
+        let a_rows = m + 1
+        let a_cols = k + 1
+        let a_vals64 = Vec.with_capacity<f64>(a_rows * a_cols)
+        let a_vals32 = Vec.with_capacity<f32>(a_rows * a_cols)
+        let i: u64 = 0
+        while i < a_rows * a_cols {
+            let v = (t.uint_span(0, 16).to_f64() - 8.0) * 0.25
+            a_vals64.push(v)
+            a_vals32.push(v.to_f32())
+            i += 1
+        }
+
+        let b_vals64 = Vec.with_capacity<f64>(k * n)
+        let j: u64 = 0
+        while j < k * n {
+            b_vals64.push((t.uint_span(0, 16).to_f64() - 8.0) * 0.25)
+            j += 1
+        }
+
+        let z_vals64 = Vec.with_capacity<f64>(m * k)
+        let z_vals32 = Vec.with_capacity<f32>(m * k)
+        let q: u64 = 0
+        while q < m * k {
+            let v = (t.uint_span(0, 16).to_f64() - 8.0) * 0.25
+            z_vals64.push(v)
+            z_vals32.push(v.to_f32())
+            q += 1
+        }
+
+        // Generate 3D batched operands [batch, m, k] and [batch, k, n]
+        let a3_vals64 = Vec.with_capacity<f64>(batch * m * k)
+        let p3: u64 = 0
+        while p3 < batch * m * k {
+            a3_vals64.push((t.uint_span(0, 16).to_f64() - 8.0) * 0.25)
+            p3 += 1
+        }
+        let b3_vals64 = Vec.with_capacity<f64>(batch * k * n)
+        let q3: u64 = 0
+        while q3 < batch * k * n {
+            b3_vals64.push((t.uint_span(0, 16).to_f64() - 8.0) * 0.25)
+            q3 += 1
+        }
+
+        let ok = try {
+            // Build non-contiguous sliced view A [m, k] from [m+1, k+1]
+            let a_big64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [a_rows, a_cols], a_vals64)?
+            let a_r64 = bloodspark.tensor.tensor_slice(a_big64, 0, 1, m, 1)?
+            let a64 = bloodspark.tensor.tensor_slice(a_r64, 1, 1, k, 1)?
+            let b64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, n], b_vals64)?
+
+            let a_big32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [a_rows, a_cols], a_vals32)?
+            let a_r32 = bloodspark.tensor.tensor_slice(a_big32, 0, 1, m, 1)?
+            let a32 = bloodspark.tensor.tensor_slice(a_r32, 1, 1, k, 1)?
+
+            let z64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [m, k], z_vals64)?
+            let z32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [m, k], z_vals32)?
+
+            let all_ok = true
+
+            // Law 1A (2D): matmul(A, B).T == matmul(B.T, A.T)
+            let ab_t = bloodspark.tensor.tensor_transpose(
+                bloodspark.ops.matmul.tensor_matmul(mut pool, a64, b64)?,
+                0,
+                1,
+            )?
+            let bt_at = bloodspark.ops.matmul.tensor_matmul(
+                mut pool,
+                bloodspark.tensor.tensor_transpose(b64, 0, 1)?,
+                bloodspark.tensor.tensor_transpose(a64, 0, 1)?,
+            )?
+            let r: u64 = 0
+            while r < n {
+                let c: u64 = 0
+                while c < m {
+                    let lv = bloodspark.tensor.tensor_get_f64(pool, ab_t, [r, c])?
+                    let rv = bloodspark.tensor.tensor_get_f64(pool, bt_at, [r, c])?
+                    if !approx_f64(lv, rv, 1e-11) {
+                        all_ok = false
+                    }
+                    c += 1
+                }
+                r += 1
+            }
+
+            // Law 1B (3D batched): matmul(A3, B3).T(-2,-1) == matmul(B3.T(-2,-1), A3.T(-2,-1))
+            let a3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, m, k], a3_vals64)?
+            let b3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, k, n], b3_vals64)?
+            let ab3_t = bloodspark.tensor.tensor_transpose(
+                bloodspark.ops.matmul.tensor_matmul(mut pool, a3, b3)?,
+                1,
+                2,
+            )?
+            let bt3_at3 = bloodspark.ops.matmul.tensor_matmul(
+                mut pool,
+                bloodspark.tensor.tensor_transpose(b3, 1, 2)?,
+                bloodspark.tensor.tensor_transpose(a3, 1, 2)?,
+            )?
+            let bi: u64 = 0
+            while bi < batch {
+                let r3: u64 = 0
+                while r3 < n {
+                    let c3: u64 = 0
+                    while c3 < m {
+                        let lv3 = bloodspark.tensor.tensor_get_f64(pool, ab3_t, [bi, r3, c3])?
+                        let rv3 = bloodspark.tensor.tensor_get_f64(pool, bt3_at3, [bi, r3, c3])?
+                        if !approx_f64(lv3, rv3, 1e-11) {
+                            all_ok = false
+                        }
+                        c3 += 1
+                    }
+                    r3 += 1
+                }
+                bi += 1
+            }
+
+            // Law 2: sum_axis(softmax(x, 1), 1) ~= 1.0 (2D f64 + 2D f32 + 3D f64)
+            let sm64 = bloodspark.ops.activation.tensor_softmax(mut pool, a64, 1)?
+            let sm64_sum = bloodspark.ops.reduce.tensor_sum_axis(mut pool, sm64, 1, false)?
+            let sm32 = bloodspark.ops.activation.tensor_softmax(mut pool, a32, 1)?
+            let sm32_sum = bloodspark.ops.reduce.tensor_sum_axis(mut pool, sm32, 1, false)?
+            let rr: u64 = 0
+            while rr < m {
+                if !approx_f64(bloodspark.tensor.tensor_get_f64(pool, sm64_sum, [rr])?, 1.0, 1e-12) {
+                    all_ok = false
+                }
+                if !approx_f32(bloodspark.tensor.tensor_get_f32(pool, sm32_sum, [rr])?, 1.0, 1e-5) {
+                    all_ok = false
+                }
+                rr += 1
+            }
+
+            let sm3 = bloodspark.ops.activation.tensor_softmax(mut pool, a3, 1)?
+            let sm3_sum = bloodspark.ops.reduce.tensor_sum_axis(mut pool, sm3, 1, false)?
+            let b_idx: u64 = 0
+            while b_idx < batch {
+                let k_idx: u64 = 0
+                while k_idx < k {
+                    if !approx_f64(
+                        bloodspark.tensor.tensor_get_f64(pool, sm3_sum, [b_idx, k_idx])?,
+                        1.0,
+                        1e-12,
+                    ) {
+                        all_ok = false
+                    }
+                    k_idx += 1
+                }
+                b_idx += 1
+            }
+
+            // Law 3: sum(x + y) ~= sum(x) + sum(y) where y = x * z (f64 + f32)
+            let y64 = bloodspark.ops.elemwise.tensor_mul(mut pool, a64, z64)?
+            let xy64 = bloodspark.ops.elemwise.tensor_add(mut pool, a64, y64)?
+            let s_xy64 = bloodspark.ops.reduce.tensor_sum(mut pool, xy64)?
+            let s_x64 = bloodspark.ops.reduce.tensor_sum(mut pool, a64)?
+            let s_y64 = bloodspark.ops.reduce.tensor_sum(mut pool, y64)?
+            let sum_xy64 = bloodspark.tensor.tensor_get_f64(pool, s_xy64, [])?
+            let sum_x64 = bloodspark.tensor.tensor_get_f64(pool, s_x64, [])?
+            let sum_y64 = bloodspark.tensor.tensor_get_f64(pool, s_y64, [])?
+            if !approx_f64(sum_xy64, sum_x64 + sum_y64, 1e-11) {
+                all_ok = false
+            }
+
+            let y32 = bloodspark.ops.elemwise.tensor_mul(mut pool, a32, z32)?
+            let xy32 = bloodspark.ops.elemwise.tensor_add(mut pool, a32, y32)?
+            let s_xy32 = bloodspark.ops.reduce.tensor_sum(mut pool, xy32)?
+            let s_x32 = bloodspark.ops.reduce.tensor_sum(mut pool, a32)?
+            let s_y32 = bloodspark.ops.reduce.tensor_sum(mut pool, y32)?
+            let sum_xy32 = bloodspark.tensor.tensor_get_f32(pool, s_xy32, [])?
+            let sum_x32 = bloodspark.tensor.tensor_get_f32(pool, s_x32, [])?
+            let sum_y32 = bloodspark.tensor.tensor_get_f32(pool, s_y32, [])?
+            if !approx_f32(sum_xy32, sum_x32 + sum_y32, 1e-4) {
+                all_ok = false
+            }
+
+            // Law 4: relu(x) - relu(-x) == x on transposed sliced view (f64 + f32)
+            let xt64 = bloodspark.tensor.tensor_transpose(a64, 0, 1)?
+            let rel_pos64 = bloodspark.ops.activation.tensor_relu(mut pool, xt64)?
+            let neg64 = bloodspark.ops.unary.tensor_neg(mut pool, xt64)?
+            let rel_neg64 = bloodspark.ops.activation.tensor_relu(mut pool, neg64)?
+            let recon64 = bloodspark.ops.elemwise.tensor_sub(mut pool, rel_pos64, rel_neg64)?
+
+            let xt32 = bloodspark.tensor.tensor_transpose(a32, 0, 1)?
+            let rel_pos32 = bloodspark.ops.activation.tensor_relu(mut pool, xt32)?
+            let neg32 = bloodspark.ops.unary.tensor_neg(mut pool, xt32)?
+            let rel_neg32 = bloodspark.ops.activation.tensor_relu(mut pool, neg32)?
+            let recon32 = bloodspark.ops.elemwise.tensor_sub(mut pool, rel_pos32, rel_neg32)?
+
+            let rc: u64 = 0
+            while rc < k {
+                let cc: u64 = 0
+                while cc < m {
+                    let x64_v = bloodspark.tensor.tensor_get_f64(pool, xt64, [rc, cc])?
+                    let r64_v = bloodspark.tensor.tensor_get_f64(pool, recon64, [rc, cc])?
+                    if !approx_f64(r64_v, x64_v, 1e-12) {
+                        all_ok = false
+                    }
+                    let x32_v = bloodspark.tensor.tensor_get_f32(pool, xt32, [rc, cc])?
+                    let r32_v = bloodspark.tensor.tensor_get_f32(pool, recon32, [rc, cc])?
+                    if !approx_f32(r32_v, x32_v, 1e-6) {
+                        all_ok = false
+                    }
+                    cc += 1
+                }
+                rc += 1
+            }
+
+            all_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.SliceOutOfBounds { .. } => false
+            bloodspark.layout.BroadcastIncompatible { .. } => false
+            bloodspark.layout.IndexOutOfBounds { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+            bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
+        }
+        bloodspark.storage.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+    let _ = dbg("pkg/verify cross_op_view_laws passed across $trials_done random 2D+3D tensors")
+}

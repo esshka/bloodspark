@@ -1,4 +1,4 @@
-"""G3.2 / S3.2.2: PyTorch CPU (1T & default) + NumPy (1T) 5-epoch MNIST 784->128->10 Benchmark."""
+"""PyTorch CPU (1T & default) and NumPy (1T) 5-epoch MNIST 784->128->10 MLP benchmark."""
 
 import json
 import math

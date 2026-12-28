@@ -3,13 +3,13 @@
 #
 # Runs the same 5 checks locally, in CI, and during Blood compiler upgrades:
 #   [1/5] blood check + blood lint (0 findings)
-#   [2/5] blood test --release (full T1-T4 suite)
+#   [2/5] blood test --release (full unit, parity, gradcheck, and integration suite)
 #   [3/5] runnable example smoke (examples/regression.blood)
 #   [4/5] external consumer smoke test (fresh temp Blood package depending on bloodspark)
 #   [5/5] public repo hygiene & private-leak guard
 #
 # Optional flags:
-#   --with-bench    Also run parity-gated G2.3 MLP training micro-benchmark
+#   --with-bench    Also run parity-gated MLP training step micro-benchmark
 #   --skip-hygiene  Skip check [5/5] (for pre-untrack local runs only)
 
 set -euo pipefail
@@ -162,8 +162,8 @@ fi
 
 if [ "$WITH_BENCH" -eq 1 ]; then
   echo ""
-  echo "[bonus] Running parity-gated G2.3 MLP training benchmark ..."
-  "$ROOT/benchmarks/.venv/bin/python" "$ROOT/benchmarks/run.py" --gate G2.3
+  echo "[bonus] Running parity-gated MLP training step benchmark ..."
+  "$ROOT/benchmarks/.venv/bin/python" "$ROOT/benchmarks/run.py" mlp_step
 fi
 
 echo ""

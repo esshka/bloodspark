@@ -3,7 +3,7 @@ namespace bloodspark.ops.reduce
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.2.3: pkg/verify proves sum(sum_axis(x, axis, false)) == sum(x) and max(max_axis(x, axis, false)) == max(x)" {
+test "pkg/verify proves sum(sum_axis(x, axis, false)) == sum(x) and max(max_axis(x, axis, false)) == max(x)" {
     let trials_done: u64 = 0
 
     verify.property(verify.TrialOptions { trials: 100, name: "reduce_axis_composition_laws" }) { mut t =>
@@ -66,7 +66,7 @@ test "S1.2.3: pkg/verify proves sum(sum_axis(x, axis, false)) == sum(x) and max(
     assert trials_done == 100
 }
 
-test "S2.5.2 (T1/T2/T3): tensor_argmax & tensor_argmax_axis PyTorch parity, ties, NaN, strided views, 0-alloc & pkg/verify" {
+test "tensor_argmax & tensor_argmax_axis PyTorch parity, ties, NaN, strided views, 0-alloc & pkg/verify" {
     let pool = bloodspark.storage.pool_new()
 
     // 1. PyTorch golden matrix [3, 4] with exact ties (4.0 at cols 1 & 3; -1.0 at cols 1 & 2)
@@ -173,7 +173,7 @@ test "S2.5.2 (T1/T2/T3): tensor_argmax & tensor_argmax_axis PyTorch parity, ties
     }
 }
 
-test "S1.2.3: full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty, and strided views (f32 + f64)" {
+test "full-tensor sum, mean, max on contiguous SIMD, all-negative, scalar, empty, and strided views (f32 + f64)" {
     let pool = bloodspark.storage.pool_with_capacity(64, 1024, 512)
 
     // 1. 70-element f32 (hits 4x unrolled 32-wide + 8-wide + scalar tail)
@@ -244,7 +244,7 @@ test "S1.2.3: full-tensor sum, mean, max on contiguous SIMD, all-negative, scala
     assert bloodspark.tensor.tensor_get_f32(pool, tensor_max(mut pool, b_view)?, [])? == 4.5
 }
 
-test "S1.2.3: axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and strided views (f32 + f64)" {
+test "axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contiguous and strided views (f32 + f64)" {
     let pool = bloodspark.storage.pool_with_capacity(128, 2048, 2048)
 
     // 1. 2D [4, 18] f32 (exercises SIMD f32x8 on both dim=0 outer vertical and dim=1 inner horizontal)
@@ -373,7 +373,7 @@ test "S1.2.3: axis reductions (dim=0, 1, 2; keepdim=false/true) on 2D/3D contigu
     assert e03_mx.layout.rank == 1 && e03_mx.layout.shape[0] == 0 && e03_mx.layout.numel == 0
 }
 
-test "S1.2.3: typed errors (AxisOutOfBounds, EmptyReduction, InvalidStorageId)" {
+test "typed errors (AxisOutOfBounds, EmptyReduction, InvalidStorageId)" {
     let pool = bloodspark.storage.pool_with_capacity(32, 128, 128)
     let x = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
     let emp_full = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 3])?
@@ -445,7 +445,7 @@ test "S1.2.3: typed errors (AxisOutOfBounds, EmptyReduction, InvalidStorageId)" 
     assert stale_err == true
 }
 
-test "S1.2.3: @budget(max_heap_allocs: 0) over 20 warmed pool steps" {
+test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     let pool = bloodspark.storage.pool_with_capacity(64, 2048, 2048)
     let x32 = bloodspark.tensor.tensor_full_f32(mut pool, [8, 16], 1.5)?
     let x64 = bloodspark.tensor.tensor_full_f64(mut pool, [8, 16], 2.0)?

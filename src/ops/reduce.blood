@@ -1,7 +1,7 @@
 namespace bloodspark.ops.reduce
 
 // ---------------------------------------------------------------------------
-// S1.2.3: CPU Backend & Tensor API for Full-Tensor and Axis Reductions (f32 + f64)
+// CPU Backend & Tensor API for Full-Tensor and Axis Reductions (f32 + f64)
 //
 // Performance architecture:
 //   - Full-tensor contiguous reductions: 4x unrolled `f32x8` (32 floats/iter) and
@@ -1458,7 +1458,7 @@ pub fn tensor_max_axis(
 }
 
 // ---------------------------------------------------------------------------
-// S2.5.2: Argmax Reductions (`tensor_argmax`, `tensor_argmax_axis_into`, `tensor_argmax_axis`)
+// Argmax Reductions (`tensor_argmax`, `tensor_argmax_axis_into`, `tensor_argmax_axis`)
 //
 // Exact PyTorch `torch.argmax` semantics:
 //   - Ties break toward the FIRST (smallest) index (`v > best` strict).

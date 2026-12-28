@@ -1,6 +1,6 @@
 namespace bloodspark.autograd.reduce_act
 
-test "S2.1.2 (T2): PyTorch golden oracle for reductions, activations, softmax, and log_softmax (f64 + f32)" {
+test "PyTorch golden oracle for reductions, activations, softmax, and log_softmax (f64 + f32)" {
     let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
     let tape = bloodspark.autograd.tape_with_capacity(128)
 
@@ -131,10 +131,10 @@ test "S2.1.2 (T2): PyTorch golden oracle for reductions, activations, softmax, a
         j += 1
     }
 
-    let _ = dbg("S2.1.2 golden: loss=$loss_val max_f64_err=$max_err")
+    let _ = dbg("golden: loss=$loss_val max_f64_err=$max_err")
 }
 
-test "S2.1.2 (T2): Max, max_axis tie-splitting and mean_axis gradients" {
+test "Max, max_axis tie-splitting and mean_axis gradients" {
     let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
     let tape = bloodspark.autograd.tape_with_capacity(64)
 

@@ -3,7 +3,7 @@ namespace bloodspark.ops.elemwise
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.2.1 (T3): pkg/verify commutativity and distributivity across 100 random shapes" {
+test "pkg/verify commutativity and distributivity across 100 random shapes" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
     let mark = bloodspark.storage.pool_mark(pool)
     let trials_done: u64 = 0
@@ -89,7 +89,7 @@ test "S1.2.1 (T3): pkg/verify commutativity and distributivity across 100 random
     let _ = dbg("pkg/verify elemwise_algebraic_laws passed across $trials_done random shapes")
 }
 
-test "S1.2.1: contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 and 19)" {
+test "contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 and 19)" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
 
     // f32 length 19 (2x f32x8 + 3 scalar tail)
@@ -159,7 +159,7 @@ test "S1.2.1: contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 an
     let _ = dbg("elemwise_contig: f32_len19=ok f64_len13=ok")
 }
 
-test "S1.2.1: N-D broadcasting, 0-D scalar, empty, transposed, and offset slices (f32 + f64)" {
+test "N-D broadcasting, 0-D scalar, empty, transposed, and offset slices (f32 + f64)" {
     let pool = bloodspark.storage.pool_with_capacity(128, 1024, 1024)
 
     // 1. Row broadcast: [2, 3] + [3]
@@ -251,7 +251,7 @@ test "S1.2.1: N-D broadcasting, 0-D scalar, empty, transposed, and offset slices
     let _ = dbg("elemwise_broadcast: row+outer+col+scalar+empty+transpose+slice=ok")
 }
 
-test "S1.2.1: typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageId)" {
+test "typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageId)" {
     let pool = bloodspark.storage.pool_with_capacity(16, 64, 64)
     let a32 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
     let b64 = bloodspark.tensor.tensor_ones_f64(mut pool, [2, 3])?
@@ -294,7 +294,7 @@ test "S1.2.1: typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageI
     let _ = dbg("elemwise_errors: dtype=$caught_dtype bcast=$caught_bcast stale=$caught_stale")
 }
 
-test "S1.2.1 (T1): @budget(max_heap_allocs: 0) over 20 warmed pool steps" {
+test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     let pool = bloodspark.storage.pool_with_capacity(64, 1024, 512)
 
     let a32 = bloodspark.tensor.tensor_full_f32(mut pool, [19], 2.0)?

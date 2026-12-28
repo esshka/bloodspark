@@ -1,7 +1,7 @@
 namespace bloodspark.autograd.reduce_act
 
 // ---------------------------------------------------------------------------
-// S2.1.2: Autograd Forward Ops & VJPs for Reductions, Activations, and Softmax
+// Autograd Forward Ops & VJPs for Reductions, Activations, and Softmax
 //
 // Forward ops record unary nodes on `bloodspark.autograd.Tape` (`OpKind` tags:
 // Mean, Max, SumAxis, MeanAxis, MaxAxis, Relu, Sigmoid, Tanh, Silu, Softmax,
@@ -863,7 +863,7 @@ pub fn vjp_log_softmax(
 }
 
 // ===========================================================================
-// S2.1.2 Tests (T2): PyTorch Golden Oracle (f64 + f32) & Max Tie-Splitting
+// PyTorch Golden Oracle (f64 + f32) & Max Tie-Splitting
 // ===========================================================================
 
 priv fn abs_diff_f64(a: f64, b: f64) -> f64 {

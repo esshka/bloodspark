@@ -1,0 +1,140 @@
+namespace bloodspark.lab.effects
+
+// ---------------------------------------------------------------------------
+// Typed Effects (needs Random, needs Fs, fails)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ShapeMismatch {
+    pub left: u64
+    pub right: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadCheckpoint {
+    pub reason: u64
+}
+
+// 1. Pure math with a typed error: no `needs { ... }`, so the compiler
+//    guarantees this function cannot touch disk, network, clock, or RNG.
+priv fn dot(a: [f32], b: [f32]) -> f32 fails { ShapeMismatch } {
+    if a.len() != b.len() {
+        fail ShapeMismatch { left: a.len(), right: b.len() }
+    }
+    let acc: f32 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        acc += a[i] * b[i]
+        i += 1
+    }
+    acc
+}
+
+// 2. Custom deterministic layer for `std.sys.Random`:
+//    Production uses `std.sys.Random.Live` (OS entropy); tests plug in
+//    `SeededRandom(seed)` so every run is 100% reproducible without global state.
+priv layer SeededRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+// Draws an initial seed from the provided `std.sys.Random` service and
+// produces `n` normal-distributed weights.
+priv fn init_weights(n: u64) -> Vec<f32> needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(rng.normal_f32())
+        i += 1
+    }
+    out
+}
+
+// 3. Explicit filesystem effect (`needs { std.sys.Fs }`):
+//    Packs `[f32]` as `[u64 len][u32 bits * len]` (little-endian) and writes atomically.
+priv fn save_weights(path: str, weights: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(8 + weights.len() * 4)
+    buf.push_u64_le(weights.len())
+    for w in weights {
+        buf.push_u32_le(std.f32.to_bits(w))
+    }
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn load_weights(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, BadCheckpoint } {
+    let raw = std.sys.Fs.read(path)?
+    let r = std.bytes.Reader.new(raw)
+    let .Some(count) = r.u64_le() else {
+        fail BadCheckpoint { reason: 1 }
+    }
+    let out = Vec.with_capacity<f32>(count)
+    let i: u64 = 0
+    while i < count {
+        let .Some(bits) = r.u32_le() else {
+            fail BadCheckpoint { reason: 2 }
+        }
+        out.push(std.f32.from_bits(bits))
+        i += 1
+    }
+    out
+}
+
+test "typed fails { ShapeMismatch } catches mismatched dot inputs" {
+    let a: Vec<f32> = [1.0, 2.0, 3.0]
+    let b: Vec<f32> = [4.0, 5.0, 6.0]
+    let ok_val = dot(a, b)?
+
+    let short: Vec<f32> = [1.0, 2.0]
+    let caught: (u64, u64) = try {
+        let _ = dot(short, b)?
+        (0, 0)
+    } catch {
+        ShapeMismatch { left, right } => (left, right)
+    }
+
+    dbg("dot_ok=$ok_val mismatch=(left=${caught.0}, right=${caught.1})")
+    assert ok_val == 32.0
+    assert caught.0 == 2 && caught.1 == 3
+}
+
+test "needs { std.sys.Random } gives bit-identical seeded runs via provide" {
+    let run_a = provide { SeededRandom(42) } { init_weights(4)? }
+    let run_b = provide { SeededRandom(42) } { init_weights(4)? }
+    let run_c = provide { SeededRandom(99) } { init_weights(4)? }
+
+    dbg("seed42_a=[${run_a[0]}, ${run_a[1]}, ${run_a[2]}, ${run_a[3]}]")
+    dbg("seed42_b=[${run_b[0]}, ${run_b[1]}, ${run_b[2]}, ${run_b[3]}]")
+    dbg("seed99_c=[${run_c[0]}, ${run_c[1]}, ${run_c[2]}, ${run_c[3]}]")
+
+    let i: u64 = 0
+    while i < 4 {
+        assert std.f32.to_bits(run_a[i]) == std.f32.to_bits(run_b[i])
+        i += 1
+    }
+    assert std.f32.to_bits(run_a[0]) != std.f32.to_bits(run_c[0])
+}
+
+test "needs { std.sys.Fs } checkpoint save and reload round-trip" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bs_eff")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let path = dir.join("weights.bin")?
+        let original: Vec<f32> = [0.25, -0.5, 1.0, 2.5]
+        save_weights(path, original)?
+        let reloaded = load_weights(path)?
+
+        dbg("checkpoint_roundtrip: len=${reloaded.len()} vals=[${reloaded[0]}, ${reloaded[1]}, ${reloaded[2]}, ${reloaded[3]}]")
+        assert reloaded.len() == original.len()
+        let i: u64 = 0
+        while i < original.len() {
+            assert std.f32.to_bits(reloaded[i]) == std.f32.to_bits(original[i])
+            i += 1
+        }
+    }
+}

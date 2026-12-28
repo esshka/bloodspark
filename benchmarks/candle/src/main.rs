@@ -1,7 +1,7 @@
-//! G3.2 / S3.2.1: Rust `candle` (candle-core + candle-nn, CPU, 1T) Benchmark
+//! Rust `candle` (candle-core + candle-nn, CPU, 1T) operator and MLP step benchmark.
 //!
 //! Matches BloodSpark's exact deterministic inputs, shapes, and checksums from
-//! `benchmarks/blood/g1_2_ops.blood` and `benchmarks/blood/g2_3_train.blood`:
+//! `benchmarks/blood/ops.blood` and `benchmarks/blood/mlp_step.blood`:
 //!   - Core Ops: add_contig_262k, add_bias_512, exp_262k, sum_axis0_512,
 //!               relu_262k, softmax_512, matmul_64, matmul_256, matmul_512
 //!   - Training: mlp_train_b32_h64, mlp_train_b64_h128 (2-layer ReLU MLP + MSE + AdamW)

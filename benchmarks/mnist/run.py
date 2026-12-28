@@ -1,4 +1,4 @@
-"""G3.2 / S3.2.2: 4-Way End-to-End MNIST Benchmark Runner (BloodSpark vs Rust candle vs NumPy vs PyTorch)."""
+"""End-to-end 5-epoch MNIST benchmark runner (BloodSpark, Rust candle, NumPy, PyTorch)."""
 
 import json
 import os

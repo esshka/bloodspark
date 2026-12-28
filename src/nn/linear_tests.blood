@@ -3,7 +3,7 @@ namespace bloodspark.nn
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S2.3.2 (T3): pkg/verify Linear shape, bound, and bias-gradient invariants across random dims" {
+test "pkg/verify Linear shape, bound, and bias-gradient invariants across random dims" {
     let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
     let mark = bloodspark.storage.pool_mark(pool)
     let tape = bloodspark.autograd.tape_with_capacity(64)
@@ -72,7 +72,7 @@ test "S2.3.2 (T3): pkg/verify Linear shape, bound, and bias-gradient invariants 
     }
 }
 
-test "S2.3.2 (T1): InvalidFeatureDim raised when in_features == 0 or out_features == 0" {
+test "InvalidFeatureDim raised when in_features == 0 or out_features == 0" {
     let pool = bloodspark.storage.pool_new()
 
     let bad_in32 = provide { TestSeededRandom(7) } {
@@ -112,7 +112,7 @@ test "S2.3.2 (T1): InvalidFeatureDim raised when in_features == 0 or out_feature
     assert bad_in64 == true
 }
 
-test "S2.3.2 (T2): Seeded linear_init_f32/f64 determinism, Kaiming Uniform bounds, and zero-mean distribution" {
+test "Seeded linear_init_f32/f64 determinism, Kaiming Uniform bounds, and zero-mean distribution" {
     let pool = bloodspark.storage.pool_new()
 
     let l1 = provide { TestSeededRandom(42) } { linear_init_f32(mut pool, 64, 64)? }
@@ -183,7 +183,7 @@ test "S2.3.2 (T2): Seeded linear_init_f32/f64 determinism, Kaiming Uniform bound
     }
 }
 
-test "S2.3.2 (T2): Linear [3, 2] forward and backward exact values (f64 tol=1e-12, f32 tol=1e-5)" {
+test "Linear [3, 2] forward and backward exact values (f64 tol=1e-12, f32 tol=1e-5)" {
     let pool = bloodspark.storage.pool_new()
     let tape = bloodspark.autograd.tape_new()
 
@@ -303,7 +303,7 @@ test "S2.3.2 (T2): Linear [3, 2] forward and backward exact values (f64 tol=1e-1
     }
 }
 
-test "S2.5.1 (T1/T2): Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, weight-tied linear_bind & linear_eval" {
+test "Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, weight-tied linear_bind & linear_eval" {
     let pool = bloodspark.storage.pool_new()
 
     // 1. Reject PyTorch-shaped `[out=2, in=3]` weight paired with `bias [out=2]`? Wait: `[2, 3]` has w1=3 != b0=2!
@@ -399,7 +399,7 @@ test "S2.5.1 (T1/T2): Validated linear_from_tensors, bias-free Linear + checkpoi
         assert err < 1e-8
         idx += 1
     }
-    dbg("S2.5.1 weight-tied 2-step no-bias Linear: leaf_used=${tape.leaf_used}, gw[0]=${gw_copy[0]}, max_fd_err=$max_fd_err")
+    dbg("weight-tied 2-step no-bias Linear: leaf_used=${tape.leaf_used}, gw[0]=${gw_copy[0]}, max_fd_err=$max_fd_err")
 
     // `linear_eval` matches `linear_forward` bit-for-bit on 3D sequence input `[B=2, T=2, in=3]`
     let with_bias = provide { bloodspark.rng.SeededRandom(456) } {

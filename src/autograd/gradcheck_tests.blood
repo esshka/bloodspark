@@ -3,7 +3,7 @@ namespace bloodspark.gradcheck
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S2.2.1 (T3): Binary elemwise + broadcast VJPs" {
+test "Binary elemwise + broadcast VJPs" {
     let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(64)
     let grads = bloodspark.autograd.grad_store_with_capacity(64)
@@ -58,7 +58,7 @@ test "S2.2.1 (T3): Binary elemwise + broadcast VJPs" {
     }
 }
 
-test "S2.2.1 (T3): Unary + scalar VJPs" {
+test "Unary + scalar VJPs" {
     let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(64)
     let grads = bloodspark.autograd.grad_store_with_capacity(64)
@@ -109,7 +109,7 @@ test "S2.2.1 (T3): Unary + scalar VJPs" {
     }
 }
 
-test "S2.2.1 (T3): Reduction VJPs" {
+test "Reduction VJPs" {
     let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(64)
     let grads = bloodspark.autograd.grad_store_with_capacity(64)
@@ -177,7 +177,7 @@ test "S2.2.1 (T3): Reduction VJPs" {
     }
 }
 
-test "S2.2.1 (T3): Activation + Softmax + LogSoftmax VJPs" {
+test "Activation + Softmax + LogSoftmax VJPs" {
     let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(64)
     let grads = bloodspark.autograd.grad_store_with_capacity(64)
@@ -216,7 +216,7 @@ test "S2.2.1 (T3): Activation + Softmax + LogSoftmax VJPs" {
     }
 }
 
-test "S2.2.1 (T3): MatMul (2D + 3D batched broadcast) + View VJPs" {
+test "MatMul (2D + 3D batched broadcast) + View VJPs" {
     let pool = bloodspark.storage.pool_with_capacity(256, 64, 8192)
     let tape = bloodspark.autograd.tape_with_capacity(64)
     let grads = bloodspark.autograd.grad_store_with_capacity(64)
@@ -275,7 +275,7 @@ test "S2.2.1 (T3): MatMul (2D + 3D batched broadcast) + View VJPs" {
     }
 }
 
-test "S2.2.2 (T3): Mutant-VJP catch proof" {
+test "Mutant-VJP catch proof" {
     let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
     let mark = bloodspark.storage.pool_mark(pool)
     let tape = bloodspark.autograd.tape_with_capacity(64)

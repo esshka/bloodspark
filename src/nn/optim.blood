@@ -1,7 +1,7 @@
 namespace bloodspark.optim
 
 // ---------------------------------------------------------------------------
-// S2.3.3: Zero-Alloc In-Place SIMD Optimizers (SGD + AdamW)
+// Zero-Alloc In-Place SIMD Optimizers (SGD + AdamW)
 //
 // Blood-native design choices:
 //   - Parameters and optimizer state (`velocity`, `m`, `v`) live BELOW
@@ -778,7 +778,7 @@ pub fn adamw_step_param(
 }
 
 // ---------------------------------------------------------------------------
-// S2.5.3: Multi-Parameter Optimizers (`Sgd` & `AdamW`)
+// Multi-Parameter Optimizers (`Sgd` & `AdamW`)
 //
 // Ergonomic PyTorch-style `opt.step()` over registered model parameters &
 // `Linear` layers while preserving `@budget(max_heap_allocs: 0)` in warmed

@@ -1,7 +1,7 @@
 namespace bloodspark.ops.unary
 
 // ---------------------------------------------------------------------------
-// S1.2.2: CPU Backend Kernels & Tensor API for Unary and Scalar Elementwise Ops
+// CPU Backend Kernels & Tensor API for Unary and Scalar Elementwise Ops
 //
 // Supported ops (f32 + f64):
 //   - Unary:  tensor_neg, tensor_abs, tensor_sqrt, tensor_exp, tensor_log
@@ -73,7 +73,7 @@ pub fn cpu_sqrt_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64
     }
 }
 
-// S2.7.1: 8-wide AVX2 `f32x8` polynomial `exp(x)` (~1 ULP accuracy in `f32`).
+// 8-wide AVX2 `f32x8` polynomial `exp(x)` (~1 ULP accuracy in `f32`).
 //
 // Computes `e^x = 2^k * e^r` via Cody-Waite range reduction (`|r| <= ln(2)/2`),
 // branchless IEEE-754 magic-constant rounding (`1.5 * 2^23`), a degree-6 FMA

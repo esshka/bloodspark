@@ -3,7 +3,7 @@ namespace bloodspark.ops.matmul
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.2.5: pkg/verify proves matmul associativity (A @ B) @ C == A @ (B @ C)" {
+test "pkg/verify proves matmul associativity (A @ B) @ C == A @ (B @ C)" {
     let trials_done: u64 = 0
     verify.property(verify.TrialOptions { trials: 50, name: "matmul_associativity" }) { mut t =>
         let m = t.uint_span(1, 9)
@@ -68,7 +68,7 @@ test "S1.2.5: pkg/verify proves matmul associativity (A @ B) @ C == A @ (B @ C)"
     let _ = dbg("pkg/verify matmul_associativity passed across $trials_done random 2D shapes")
 }
 
-test "S2.5.2 (T1/T2/T3): 1D matmul (dot, matrix-vec, vec-matrix, batched & strided) + pkg/verify" {
+test "1D matmul (dot, matrix-vec, vec-matrix, batched & strided) + pkg/verify" {
     let pool = bloodspark.storage.pool_new()
 
     // 1. 1D @ 1D -> 0-D scalar dot product (contiguous + strided slice!)
@@ -153,7 +153,7 @@ test "S2.5.2 (T1/T2/T3): 1D matmul (dot, matrix-vec, vec-matrix, batched & strid
     }
 }
 
-test "S1.2.5: 2D f32 & f64 matmul matches naive oracle on multiples of 16 and awkward shapes" {
+test "2D f32 & f64 matmul matches naive oracle on multiples of 16 and awkward shapes" {
     let d32_16 = check_2d_f32(16, 16, 16, 1)?
     let d32_64 = check_2d_f32(64, 64, 64, 2)?
     let d32_5 = check_2d_f32(5, 7, 11, 3)?
@@ -179,7 +179,7 @@ test "S1.2.5: 2D f32 & f64 matmul matches naive oracle on multiples of 16 and aw
     let _ = dbg("2D f32 max_diff: 64x64=$d32_64 13x19x17=$d32_13 | f64 max_diff: 64x64=$d64_64 13x19x17=$d64_13")
 }
 
-test "S1.2.5: non-contiguous transposed inputs (A.T @ B and A @ B.T) in f32 and f64" {
+test "non-contiguous transposed inputs (A.T @ B and A @ B.T) in f32 and f64" {
     let pool = bloodspark.storage.pool_new()
 
     // f32: A_raw [7, 5] -> A.T [5, 7]; B [7, 11] -> A.T @ B [5, 11]
@@ -240,7 +240,7 @@ test "S1.2.5: non-contiguous transposed inputs (A.T @ B and A @ B.T) in f32 and 
     }
 }
 
-test "S1.2.5: batched 3D & 4D matmul with broadcasting" {
+test "batched 3D & 4D matmul with broadcasting" {
     let pool = bloodspark.storage.pool_new()
 
     // 1. [2, 3, 4] @ [1, 4, 5] -> [2, 3, 5] (f32)
@@ -339,7 +339,7 @@ test "S1.2.5: batched 3D & 4D matmul with broadcasting" {
     }
 }
 
-test "S1.2.5: typed fails for MatmulShapeMismatch, DtypeMismatch, and BroadcastIncompatible" {
+test "typed fails for MatmulShapeMismatch, DtypeMismatch, and BroadcastIncompatible" {
     let pool = bloodspark.storage.pool_new()
 
     // 1. Rank == 0 (0-D scalar) -> MatmulShapeMismatch
@@ -399,7 +399,7 @@ test "S1.2.5: typed fails for MatmulShapeMismatch, DtypeMismatch, and BroadcastI
     assert bad_bcast == 2
 }
 
-test "S1.2.5: @budget(max_heap_allocs: 0) on warmed StoragePool for f32 and f64 matmul" {
+test "@budget(max_heap_allocs: 0) on warmed StoragePool for f32 and f64 matmul" {
     let pool = bloodspark.storage.pool_with_capacity(64, 4096, 4096)
     let a32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [16, 16], gen_pattern_f32(256, 1))?
     let b32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [16, 16], gen_pattern_f32(256, 2))?
@@ -419,7 +419,7 @@ test "S1.2.5: @budget(max_heap_allocs: 0) on warmed StoragePool for f32 and f64 
     let _ = dbg("zero_alloc_matmul_loop: 20 steps total=$total heap_allocs=$allocs_delta")
 }
 
-test "S2.7.3 (T1/T2): 6x16 BLIS B-pack GEMM + zero-copy NT/TN/TT parity across kc=128 & odd shapes" {
+test "6x16 BLIS B-pack GEMM + zero-copy NT/TN/TT parity across kc=128 & odd shapes" {
     let pool = bloodspark.storage.pool_new()
     // Cross kc=128 boundary with odd dims not divisible by 6, 8, or 16: (13, 135) @ (135, 21)
     let m: u64 = 13

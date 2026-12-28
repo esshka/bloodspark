@@ -1,7 +1,7 @@
 namespace bloodspark.autograd
 
 // ---------------------------------------------------------------------------
-// S2.1.1: Arena-Scoped Wengert Tape, Var, GradStore, sum_to_shape & Core VJPs
+// Arena-Scoped Wengert Tape, Var, GradStore, sum_to_shape & Core VJPs
 //
 // Blood-native reverse-mode autograd architecture:
 //   - Flat Wengert tape (`Vec<TapeNode>`) is topologically sorted by construction:
@@ -34,7 +34,7 @@ pub struct MissingGrad {
 @derive(Copy, Eq, Show)
 pub enum OpKind {
     Leaf
-    // S2.1.1: Binary elemwise, unary, scalar, full sum
+    // Binary elemwise, unary, scalar, full sum
     Add
     Sub
     Mul
@@ -47,7 +47,7 @@ pub enum OpKind {
     AddScalar
     MulScalar
     Sum
-    // S2.1.2: Reductions, activations, softmax
+    // Reductions, activations, softmax
     Mean
     Max
     SumAxis
@@ -59,7 +59,7 @@ pub enum OpKind {
     Silu
     Softmax
     LogSoftmax
-    // S2.1.3 & S2.5.2: MatMul & views
+    // MatMul & views
     MatMul
     Transpose
     Reshape
@@ -68,7 +68,7 @@ pub enum OpKind {
     Squeeze
     Permute
     Slice
-    // S2.7.2: Fused 1-pass losses
+    // Fused 1-pass losses
     MseLoss
     CrossEntropyIndices
 }
@@ -597,7 +597,7 @@ priv fn abs_vjp_f64(
 }
 
 // ---------------------------------------------------------------------------
-// S2.1.1 Differentiable Forward Ops: Binary Elemwise, Unary, Scalar, Full Sum
+// Differentiable Forward Ops: Binary Elemwise, Unary, Scalar, Full Sum
 // ---------------------------------------------------------------------------
 
 pub fn var_add(
@@ -958,7 +958,7 @@ pub fn tape_backward_into(
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },
-                // S2.1.2: Reductions, activations & softmax
+                // Reductions, activations & softmax
                 .Mean => {
                     if in0_rg {
                         let g0 = bloodspark.autograd.reduce_act.vjp_mean(mut pool, tape.nodes[idx].saved0, dout)?
@@ -1025,7 +1025,7 @@ pub fn tape_backward_into(
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },
-                // S2.1.3: MatMul & views
+                // MatMul & views
                 .MatMul => {
                     if in0_rg {
                         let g0 = bloodspark.autograd.matmul_view.vjp_matmul_a(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout)?
@@ -1139,7 +1139,7 @@ pub fn tape_backward(
 }
 
 // ---------------------------------------------------------------------------
-// S2.1.1 Tests (T1-T3): PyTorch Golden Parity, Fan-out, Zero-Alloc @budget,
+// PyTorch Golden Parity, Fan-out, Zero-Alloc @budget,
 // and pkg/verify Finite-Difference Property Check
 // ---------------------------------------------------------------------------
 

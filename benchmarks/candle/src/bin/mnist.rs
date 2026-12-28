@@ -1,4 +1,4 @@
-//! G3.2 / S3.2.2: Rust `candle` 5-epoch MNIST 784->128->10 MLP Benchmark (1T)
+//! Rust `candle` 5-epoch MNIST 784->128->10 MLP benchmark (1T).
 //!
 //! Matches `examples/mnist.blood` identically:
 //!   - 60,000 train / 10,000 test raw IDX files from `data/mnist`

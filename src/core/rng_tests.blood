@@ -1,6 +1,6 @@
 namespace bloodspark.rng
 
-test "S2.5.1 (T1/T2): Single SeededRandom(42) block gives independent layers & bit-exact reruns" {
+test "Single SeededRandom(42) block gives independent layers & bit-exact reruns" {
     let pool_a = bloodspark.storage.pool_new()
     let (l1_a, l2_a, r1_a, r2_a) = provide { SeededRandom(42) } {
         let a = bloodspark.nn.linear_init_f32(mut pool_a, 16, 16)?

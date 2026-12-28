@@ -1,7 +1,7 @@
 namespace bloodspark.layout
 
 // ---------------------------------------------------------------------------
-// S1.1.1: Core N-D Strided Layout (shape, strides, offset, flat_index)
+// Core N-D Strided Layout (shape, strides, offset, flat_index)
 //
 // Blood-native design choices:
 //   - Stack-inline fixed capacity (MAX_RANK = 8): 0 heap allocs per Layout.
@@ -174,7 +174,7 @@ pub fn layout_flat_index(
 }
 
 // ---------------------------------------------------------------------------
-// S1.1.2: Zero-Copy Layout Views (transpose, slice, broadcast_to, view)
+// Zero-Copy Layout Views (transpose, slice, broadcast_to, view)
 // ---------------------------------------------------------------------------
 
 // Swap two axes in O(1) without copying data (PyTorch `x.transpose(d0, d1)`).

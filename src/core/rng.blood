@@ -1,7 +1,7 @@
 namespace bloodspark.rng
 
 // ---------------------------------------------------------------------------
-// S2.5.1: Public Stateful Deterministic RNG Service (`SeededRandom`)
+// Public Stateful Deterministic RNG Service (`SeededRandom`)
 //
 // Why this exists:
 //   - BloodSpark initializers (`linear_init_*`, `tensor_randn_*`) draw entropy
@@ -28,5 +28,5 @@ pub layer SeededRandom(seed: u64): std.sys.Random {
 }
 
 // ---------------------------------------------------------------------------
-// S2.5.1 Tests (T1–T3): Stateful Independence + Bit-Exact Reproducibility
+// Stateful Independence + Bit-Exact Reproducibility
 // ---------------------------------------------------------------------------

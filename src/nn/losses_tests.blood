@@ -3,7 +3,7 @@ namespace bloodspark.losses
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S2.3.1 (T3): pkg/verify shift-invariance and non-negativity of cross_entropy_indices" {
+test "pkg/verify shift-invariance and non-negativity of cross_entropy_indices" {
     let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
     let mark = bloodspark.storage.pool_mark(pool)
     let tape = bloodspark.autograd.tape_with_capacity(128)
@@ -53,7 +53,7 @@ test "S2.3.1 (T3): pkg/verify shift-invariance and non-negativity of cross_entro
     }
 }
 
-test "S2.3.1 (T2): PyTorch golden oracle for mse_loss and cross_entropy_indices (f64 + f32)" {
+test "PyTorch golden oracle for mse_loss and cross_entropy_indices (f64 + f32)" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(128)
 
@@ -175,10 +175,10 @@ test "S2.3.1 (T2): PyTorch golden oracle for mse_loss and cross_entropy_indices 
         m += 1
     }
 
-    let _ = dbg("S2.3.1 T2 golden: mse=$mse64_val ce=$ce64_val")
+    let _ = dbg("golden: mse=$mse64_val ce=$ce64_val")
 }
 
-test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
+test "Typed error guards and warmed zero-alloc @budget loop" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(128)
     let grads = bloodspark.autograd.grad_store_with_capacity(128)
@@ -273,10 +273,10 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
     }
     assert caught_rank_soft == true
 
-    let _ = dbg("S2.3.1 T1: oob=$caught_oob len=$caught_len rank_idx=$caught_rank_idx rank_soft=$caught_rank_soft")
+    let _ = dbg("oob=$caught_oob len=$caught_len rank_idx=$caught_rank_idx rank_soft=$caught_rank_soft")
 }
 
-test "S2.5.2 (T1/T2): 3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_indices PyTorch golden + 0-alloc" {
+test "3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_indices PyTorch golden + 0-alloc" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
     let tape = bloodspark.autograd.tape_with_capacity(128)
     let grads = bloodspark.autograd.grad_store_with_capacity(128)
@@ -342,7 +342,7 @@ test "S2.5.2 (T1/T2): 3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_i
     }
 }
 
-test "S2.6.1 (T1/T2): PyTorch golden oracle & 0-alloc for l1_loss, huber_loss, smooth_l1_loss" {
+test "PyTorch golden oracle & 0-alloc for l1_loss, huber_loss, smooth_l1_loss" {
     let pool = bloodspark.storage.pool_with_capacity(512, 8192, 8192)
     let tape = bloodspark.autograd.tape_with_capacity(256)
     let grads = bloodspark.autograd.grad_store_new()
@@ -433,7 +433,7 @@ test "S2.6.1 (T1/T2): PyTorch golden oracle & 0-alloc for l1_loss, huber_loss, s
     }
 }
 
-test "S2.6.1 (T3): f64 finite-diff gradcheck for huber_loss & smooth_l1_loss" {
+test "f64 finite-diff gradcheck for huber_loss & smooth_l1_loss" {
     let pool = bloodspark.storage.pool_with_capacity(512, 4096, 16384)
     let tape = bloodspark.autograd.tape_with_capacity(256)
     let grads = bloodspark.autograd.grad_store_new()
@@ -478,7 +478,7 @@ test "S2.6.1 (T3): f64 finite-diff gradcheck for huber_loss & smooth_l1_loss" {
     }
 }
 
-test "S2.7.2 (T2/T3): Fused SIMD mse_loss (pred+target grads) and gather-NLL cross_entropy_indices" {
+test "Fused SIMD mse_loss (pred+target grads) and gather-NLL cross_entropy_indices" {
     let pool = bloodspark.storage.pool_new()
     let tape = bloodspark.autograd.tape_new()
     let grads = bloodspark.autograd.grad_store_new()

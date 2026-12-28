@@ -1,7 +1,7 @@
 namespace bloodspark.io
 
 // ---------------------------------------------------------------------------
-// S2.4.1: Binary Checkpoint I/O (BSPK v1 + SHA-256 + needs { std.sys.Fs })
+// Binary Checkpoint I/O (BSPK v1 + SHA-256 + needs { std.sys.Fs })
 //
 // Blood-native design choices:
 //   - Effect separation: `encode_checkpoint` / `decode_checkpoint` are pure
@@ -277,7 +277,7 @@ pub fn checkpoint_get_sgd_state(
 }
 
 // ---------------------------------------------------------------------------
-// S2.5.3: Multi-Parameter Optimizer Checkpoint Helpers (zero wasted slab allocs)
+// Multi-Parameter Optimizer Checkpoint Helpers (zero wasted slab allocs)
 // ---------------------------------------------------------------------------
 
 pub fn checkpoint_add_adamw(
@@ -932,5 +932,5 @@ pub fn load_checkpoint(
 }
 
 // ---------------------------------------------------------------------------
-// S2.4.1 Tests (T1-T3)
+// 
 // ---------------------------------------------------------------------------

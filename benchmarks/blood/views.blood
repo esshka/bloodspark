@@ -1,0 +1,145 @@
+namespace bloodspark_bench.views
+
+// ---------------------------------------------------------------------------
+// Strided Views & Contiguous Copy Benchmark (Blood, max opt)
+// Exercises real `bloodspark.storage.StoragePool` + `bloodspark.tensor`:
+//   1. transpose_contig_512 : (512, 512) f32 transpose -> contiguous + pool_reset
+//   2. slice_contig_512     : (512, 512) f32 row-step=2 slice -> contiguous + pool_reset
+//   3. bcast_contig_512     : (512, 1) -> (512, 512) f32 broadcast -> contiguous + pool_reset
+// ---------------------------------------------------------------------------
+
+priv fn median_ns(mut samples: Vec<u64>) -> u64 {
+    std.slice.sort_u64(mut samples)
+    samples[samples.len() / 2]
+}
+
+priv fn checksum_slice(s: [f32]) -> f64 {
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        acc += s[i].to_f64() * (((i % 17) + 1).to_f64())
+        i += 1
+    }
+    acc
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    provide { std.sys.Host } {
+        let n: u64 = 512
+        let total: u64 = n * n
+        let samples_n: u64 = 21
+
+        // Pre-size pool for input + col + 1 materialized output (0 mallocs in timed loops)
+        let pool = bloodspark.storage.pool_with_capacity(32, total * 2 + n + 64, 16)
+
+        // Deterministic input matrix [512, 512] and column [512, 1]
+        let mat_data = Vec.with_capacity<f32>(total)
+        let i: u64 = 0
+        while i < total {
+            mat_data.push((((i * 31 + 7) % 1024).to_f32() - 512.0) * 0.001)
+            i += 1
+        }
+        let col_data = Vec.with_capacity<f32>(n)
+        let ci: u64 = 0
+        while ci < n {
+            col_data.push((((ci * 13 + 3) % 256).to_f32() - 128.0) * 0.01)
+            ci += 1
+        }
+
+        let x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n, n], mat_data)?
+        let col = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n, 1], col_data)?
+        let mark = bloodspark.storage.pool_mark(pool)
+
+        // --- 1. transpose_contig_512 (inner_stride = 512) ---
+        let inner_tr: u64 = 15
+        let t_view = bloodspark.tensor.tensor_transpose(x, 0, 1)?
+        let warm_tr = bloodspark.tensor.tensor_contiguous(mut pool, t_view)?
+        let chk_tr = checksum_slice(bloodspark.tensor.tensor_data_f32(pool, warm_tr)?)
+        bloodspark.storage.pool_reset(mut pool, mark)
+
+        let ts_tr = Vec.with_capacity<u64>(samples_n)
+        let sink: f32 = 0.0
+        let s1: u64 = 0
+        while s1 < samples_n {
+            let t0 = std.perf.now_ns()
+            let r: u64 = 0
+            while r < inner_tr {
+                let tv = bloodspark.tensor.tensor_transpose(x, 0, 1)?
+                let c = bloodspark.tensor.tensor_contiguous(mut pool, tv)?
+                let d = bloodspark.tensor.tensor_data_f32(pool, c)?
+                sink = (d[0] + d[total - 1]).black_box()
+                bloodspark.storage.pool_reset(mut pool, mark)
+                r += 1
+            }
+            ts_tr.push(std.perf.now_ns() - t0)
+            s1 += 1
+        }
+        let med_tr_us = median_ns(mut ts_tr).to_f64() / (inner_tr.to_f64() * 1000.0)
+
+        // --- 2. slice_contig_512 (step=2 rows -> inner_stride = 1 fast-path) ---
+        let inner_sl: u64 = 40
+        let sl_view = bloodspark.tensor.tensor_slice(x, 0, 0, n / 2, 2)?
+        let warm_sl = bloodspark.tensor.tensor_contiguous(mut pool, sl_view)?
+        let chk_sl = checksum_slice(bloodspark.tensor.tensor_data_f32(pool, warm_sl)?)
+        bloodspark.storage.pool_reset(mut pool, mark)
+
+        let ts_sl = Vec.with_capacity<u64>(samples_n)
+        let s2: u64 = 0
+        while s2 < samples_n {
+            let t0 = std.perf.now_ns()
+            let r: u64 = 0
+            while r < inner_sl {
+                let sv = bloodspark.tensor.tensor_slice(x, 0, 0, n / 2, 2)?
+                let c = bloodspark.tensor.tensor_contiguous(mut pool, sv)?
+                let d = bloodspark.tensor.tensor_data_f32(pool, c)?
+                sink = (d[0] + d[(total / 2) - 1]).black_box()
+                bloodspark.storage.pool_reset(mut pool, mark)
+                r += 1
+            }
+            ts_sl.push(std.perf.now_ns() - t0)
+            s2 += 1
+        }
+        let med_sl_us = median_ns(mut ts_sl).to_f64() / (inner_sl.to_f64() * 1000.0)
+
+        // --- 3. bcast_contig_512 (inner_stride = 0 splat fast-path) ---
+        let inner_bc: u64 = 40
+        let bc_view = bloodspark.tensor.tensor_broadcast_to(col, [n, n])?
+        let warm_bc = bloodspark.tensor.tensor_contiguous(mut pool, bc_view)?
+        let chk_bc = checksum_slice(bloodspark.tensor.tensor_data_f32(pool, warm_bc)?)
+        bloodspark.storage.pool_reset(mut pool, mark)
+
+        let ts_bc = Vec.with_capacity<u64>(samples_n)
+        let s3: u64 = 0
+        while s3 < samples_n {
+            let t0 = std.perf.now_ns()
+            let r: u64 = 0
+            while r < inner_bc {
+                let bv = bloodspark.tensor.tensor_broadcast_to(col, [n, n])?
+                let c = bloodspark.tensor.tensor_contiguous(mut pool, bv)?
+                let d = bloodspark.tensor.tensor_data_f32(pool, c)?
+                sink = (d[0] + d[total - 1]).black_box()
+                bloodspark.storage.pool_reset(mut pool, mark)
+                r += 1
+            }
+            ts_bc.push(std.perf.now_ns() - t0)
+            s3 += 1
+        }
+        let med_bc_us = median_ns(mut ts_bc).to_f64() / (inner_bc.to_f64() * 1000.0)
+        let _ = sink
+
+        std.sys.Stdio.write_out("{\"op\":\"transpose_contig_512\",\"shape\":\"512x512 f32\",\"regime\":\"memory/strided\",\"median_us\":$med_tr_us,\"checksum\":$chk_tr}\n")?
+        std.sys.Stdio.write_out("{\"op\":\"slice_contig_512\",\"shape\":\"256x512 f32\",\"regime\":\"memory/unit-stride\",\"median_us\":$med_sl_us,\"checksum\":$chk_sl}\n")?
+        std.sys.Stdio.write_out("{\"op\":\"bcast_contig_512\",\"shape\":\"512x512 f32\",\"regime\":\"memory/splat\",\"median_us\":$med_bc_us,\"checksum\":$chk_bc}\n")?
+        0
+    }
+}

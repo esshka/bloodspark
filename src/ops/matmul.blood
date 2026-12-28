@@ -1,7 +1,7 @@
 namespace bloodspark.ops.matmul
 
 // ---------------------------------------------------------------------------
-// S1.2.5: 2D and Batched N-D Matrix Multiplication (f32 + f64)
+// 2D and Batched N-D Matrix Multiplication (f32 + f64)
 //
 // Matches `torch.matmul` semantics for rank >= 2 tensors:
 //   - Inner contraction check: a.shape[a.rank - 1] == b.shape[b.rank - 2].
@@ -50,7 +50,7 @@ priv fn zero_slice_f64(mut slab: [f64], base: u64, len: u64) {
     }
 }
 
-// S2.7.3: BLIS B-panel packed + 6x16 AVX2 FMA f32 GEMM supporting all 4 transpose
+// BLIS B-panel packed + 6x16 AVX2 FMA f32 GEMM supporting all 4 transpose
 // combinations (`NN`, `NT`, `TN`, `TT`) with zero full-matrix transpose copies and
 // zero heap allocations (8 KB L1-resident stack `packed_b` buffer).
 // When `pc == 0`, accumulators initialize to 0.0 in registers (skipping zero-fill).
@@ -1001,7 +1001,7 @@ priv fn matmul_nd_ge2(
         }
     }
 
-    // S2.7.3: Zero-copy 2D transposed-contiguous fast-path for f32 (`NN`, `NT`, `TN`, `TT`).
+    // Zero-copy 2D transposed-contiguous fast-path for f32 (`NN`, `NT`, `TN`, `TT`).
     // Hits Linear forward (`x @ W^T`) and autograd MatMul backward (`dout @ B^T`, `A^T @ dout`)
     // without allocating or copying a contiguous transpose slab.
     if out_batch_rank == 0 && a.dtype == .F32 {

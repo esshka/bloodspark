@@ -1,10 +1,10 @@
 namespace bloodspark
 
 // ---------------------------------------------------------------------------
-// S2.5.3: Unified Root Public Surface (`bloodspark.*`)
+// Unified Root Public Surface (`bloodspark.*`)
 //
 // Because Blood 0.0.23 intentionally omits `use` / `pub use` imports (logged
-// upstream as `UPR10`), this root file provides zero-overhead type aliases and
+// in Blood 0.0.23), this root file provides zero-overhead type aliases and
 // forwarding entrypoints so callers can work directly against `bloodspark.*`
 // without memorizing 12 internal sub-namespaces.
 // ---------------------------------------------------------------------------
@@ -1420,7 +1420,7 @@ pub fn load_checkpoint(
 }
 
 // ---------------------------------------------------------------------------
-// S0.1.2 & S2.5.3 Tests: Smoke + Flat Root API End-to-End Verification
+// Smoke + Flat Root API End-to-End Verification
 // ---------------------------------------------------------------------------
 
 

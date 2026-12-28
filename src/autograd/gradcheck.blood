@@ -1,7 +1,7 @@
 namespace bloodspark.gradcheck
 
 // ---------------------------------------------------------------------------
-// S2.2.1 & S2.2.2: f64 Central Finite-Difference Differential Grad-Checker
+// f64 Central Finite-Difference Differential Grad-Checker
 //
 // Verifies analytic reverse-mode VJPs against central finite differences:
 //   g_num[i] = (L(x + eps * e_i) - L(x - eps * e_i)) / (2 * eps)
@@ -450,5 +450,5 @@ pub fn gradcheck_binary_f64(
 }
 
 // ===========================================================================
-// S2.2.1 & S2.2.2 Differential Grad-Check Property Suite (All 29 Arc 2 VJPs)
+// Differential Grad-Check Property Suite (All 29 VJPs)
 // ===========================================================================

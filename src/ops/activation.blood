@@ -1,7 +1,7 @@
 namespace bloodspark.ops.activation
 
 // ---------------------------------------------------------------------------
-// S1.2.4: CPU Backend Kernels & Tensor API for Activations + Softmax (f32/f64)
+// CPU Backend Kernels & Tensor API for Activations + Softmax (f32/f64)
 //
 // Blood-native design choices:
 //   - Direct slab execution (`mut pool.f32_slab` / `mut pool.f64_slab`):
@@ -43,7 +43,7 @@ priv fn scalar_silu_f64(x: f64) -> f64 {
     x * scalar_sigmoid_f64(x)
 }
 
-// S2.7.1: Branchless 8-wide SIMD sigmoid built on `simd_exp_f32x8`.
+// Branchless 8-wide SIMD sigmoid built on `simd_exp_f32x8`.
 // Overflow-free across all finite f32: for `x <= -88.73`, `exp(-x) == +inf` and
 // `1 / (1 + +inf) == 0.0`; for `x >= 88.03`, `exp(-x) == 0.0` and `1 / (1 + 0) == 1.0`.
 pub fn simd_sigmoid_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {

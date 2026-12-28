@@ -3,7 +3,7 @@ namespace bloodspark.ops.unary
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.2.2: pkg/verify proves exp(log(x)) ~= x and neg(neg(x)) == x" {
+test "pkg/verify proves exp(log(x)) ~= x and neg(neg(x)) == x" {
     let trials_done: u64 = 0
     verify.property(verify.TrialOptions { trials: 100, name: "unary_algebraic_laws" }) { mut t =>
         let rows = t.uint_span(1, 5)
@@ -79,7 +79,7 @@ test "S1.2.2: pkg/verify proves exp(log(x)) ~= x and neg(neg(x)) == x" {
     assert trials_done == 100
 }
 
-test "S1.2.2: contiguous unary and scalar ops (f32 + f64, odd tail lengths)" {
+test "contiguous unary and scalar ops (f32 + f64, odd tail lengths)" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
 
     // f32 odd length 11 (8 SIMD lanes + 3 scalar tail)
@@ -155,7 +155,7 @@ test "S1.2.2: contiguous unary and scalar ops (f32 + f64, odd tail lengths)" {
     }
 }
 
-test "S1.2.2: transposed, sliced (offset > 0), broadcast (stride 0), 0-D scalar, and empty tensors" {
+test "transposed, sliced (offset > 0), broadcast (stride 0), 0-D scalar, and empty tensors" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
 
     // 1. Transposed [2, 3] -> [3, 2] (inner_stride > 1)
@@ -230,7 +230,7 @@ test "S1.2.2: transposed, sliced (offset > 0), broadcast (stride 0), 0-D scalar,
     assert e64_add.layout.rank == 2 && e64_add.layout.numel == 0 && e64_add.layout.contiguous
 }
 
-test "S1.2.2: @budget(max_heap_allocs: 0) over 20 warmed pool steps and DtypeMismatch checks" {
+test "@budget(max_heap_allocs: 0) over 20 warmed pool steps and DtypeMismatch checks" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 256)
     let x32 = bloodspark.tensor.tensor_from_slice_f32(
         mut pool,
@@ -297,7 +297,7 @@ test "S1.2.2: @budget(max_heap_allocs: 0) over 20 warmed pool steps and DtypeMis
     assert before_err == after_err
 }
 
-test "S2.7.1: simd_exp_f32x8 accuracy (< 1e-6 rel) and overflow/underflow edges" {
+test "simd_exp_f32x8 accuracy (< 1e-6 rel) and overflow/underflow edges" {
     // 1. Dense sweep over [-87.0, 88.0] (1024 points) — verify rel err < 1e-6 (~1-2 ULP)
     let n: u64 = 1024
     let src: [f32; 1024] = [0.0; 1024]

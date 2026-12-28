@@ -3,7 +3,7 @@ namespace bloodspark.ops.activation
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.2.4 (T3): pkg/verify proves relu >= 0 and softmax probability simplex laws" {
+test "pkg/verify proves relu >= 0 and softmax probability simplex laws" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
     let mark = bloodspark.storage.pool_mark(pool)
     let trials_done: u64 = 0
@@ -108,7 +108,7 @@ test "S1.2.4 (T3): pkg/verify proves relu >= 0 and softmax probability simplex l
     assert trials_done == 100
 }
 
-test "S1.2.4 (T2): relu, sigmoid, tanh, silu on extreme/mixed f32 and f64 (contiguous + transposed)" {
+test "relu, sigmoid, tanh, silu on extreme/mixed f32 and f64 (contiguous + transposed)" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
 
     // 10 elements exercises both SIMD 8-wide/4-wide lanes and scalar tails
@@ -240,7 +240,7 @@ test "S1.2.4 (T2): relu, sigmoid, tanh, silu on extreme/mixed f32 and f64 (conti
     )
 }
 
-test "S1.2.4 (T2): softmax and log_softmax along axis=1, axis=0, SIMD wide rows, and extreme logits" {
+test "softmax and log_softmax along axis=1, axis=0, SIMD wide rows, and extreme logits" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
 
     // 2D [2, 4] f32
@@ -356,7 +356,7 @@ test "S1.2.4 (T2): softmax and log_softmax along axis=1, axis=0, SIMD wide rows,
     assert bad_axis == 2
 }
 
-test "S1.2.4 (T1): @budget(max_heap_allocs: 0) over 20 warmed pool steps" {
+test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
     let x32 = bloodspark.tensor.tensor_from_slice_f32(
         mut pool,

@@ -3,7 +3,7 @@ namespace bloodspark.layout
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S1.1.2: pkg/verify proves transpose involution & broadcast stride-0 across 200 trials" {
+test "pkg/verify proves transpose involution & broadcast stride-0 across 200 trials" {
     let trials_done: u64 = 0
     verify.property(verify.TrialOptions { trials: 200, name: "layout_view_laws" }) { mut t =>
         let d0 = t.uint_span(1, 6)
@@ -38,7 +38,7 @@ test "S1.1.2: pkg/verify proves transpose involution & broadcast stride-0 across
     let _ = dbg("pkg/verify layout_view_laws passed across $trials_done random 3D shapes")
 }
 
-test "S1.1.1: contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty shapes" {
+test "contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty shapes" {
     let ram: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
 
     // 2D [2, 3] -> strides [3, 1]
@@ -74,7 +74,7 @@ test "S1.1.1: contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty sh
     let _ = dbg("scalar numel=${scalar.numel} idx=$idx_s | empty numel=${empty.numel} contig=${empty.contiguous} | heap_allocs=$allocs_delta")
 }
 
-test "S1.1.1: typed fails catch RankOverflow and IndexOutOfBounds" {
+test "typed fails catch RankOverflow and IndexOutOfBounds" {
     let over: u64 = try {
         let _ = layout_contiguous([1, 1, 1, 1, 1, 1, 1, 1, 1])?
         0
@@ -96,7 +96,7 @@ test "S1.1.1: typed fails catch RankOverflow and IndexOutOfBounds" {
     let _ = dbg("typed_fails: rank_overflow_got=$over oob_axis=$oob_axis")
 }
 
-test "S1.1.2: zero-copy transpose, slice, broadcast_to, offset-preserving view, and typed fails" {
+test "zero-copy transpose, slice, broadcast_to, offset-preserving view, and typed fails" {
     let ram: Vec<f32> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
     let x = layout_contiguous([2, 3])?
 
@@ -158,7 +158,7 @@ test "S1.1.2: zero-copy transpose, slice, broadcast_to, offset-preserving view, 
     let _ = dbg("view_slice off=${row1_1d.offset} [0]->idx=$r1_0(${ram[r1_0]}) [2]->idx=$r1_2(${ram[r1_2]}) | heap_allocs=$allocs_delta")
 }
 
-test "S1.1.2: PyTorch golden oracle for permute, unsqueeze, squeeze, broadcast, and 4-op chain" {
+test "PyTorch golden oracle for permute, unsqueeze, squeeze, broadcast, and 4-op chain" {
     // Independent ground truth generated from PyTorch 2.16.0:
     //   x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
     let ram: Vec<f32> = Vec.with_capacity<f32>(24)

@@ -3,7 +3,7 @@ namespace bloodspark.autograd
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
-test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcendental graph" {
+test "pkg/verify finite-diff check on fan-out polynomial + transcendental graph" {
     let pool = bloodspark.storage.pool_with_capacity(64, 64, 4096)
     let mark = bloodspark.storage.pool_mark(pool)
     let tape = tape_with_capacity(64)
@@ -34,7 +34,7 @@ test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcen
     }
 }
 
-test "S2.1.1 (T2): PyTorch golden oracle for elemwise + broadcast + unary + scalar (f64 & f32)" {
+test "PyTorch golden oracle for elemwise + broadcast + unary + scalar (f64 & f32)" {
     let pool = bloodspark.storage.pool_new()
     let tape = tape_new()
 
@@ -136,10 +136,10 @@ test "S2.1.1 (T2): PyTorch golden oracle for elemwise + broadcast + unary + scal
         assert abs_diff_f32(gb32[m], exp_gb[m].to_f32()) < 1e-5
         m += 1
     }
-    let _ = dbg("S2.1.1 golden: loss=$loss_val max_f64_err=$max_err")
+    let _ = dbg("golden: loss=$loss_val max_f64_err=$max_err")
 }
 
-test "S2.1.1 (T1): Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0) and error guards" {
+test "Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0) and error guards" {
     let pool = bloodspark.storage.pool_with_capacity(64, 4096, 64)
     let tape = tape_with_capacity(64)
     let grads = grad_store_with_capacity(64)
@@ -188,10 +188,10 @@ test "S2.1.1 (T1): Zero-alloc warmed forward+backward+reset loop (@budget max_he
         bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
     }
     assert caught_non_scalar == true
-    let _ = dbg("S2.1.1 T1: 20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")
+    let _ = dbg("20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")
 }
 
-test "S2.5.1 (T1/T2/T3): tape_param leaf deduplication accumulates exact weight-tied gradients across repeated binds" {
+test "tape_param leaf deduplication accumulates exact weight-tied gradients across repeated binds" {
     let pool = bloodspark.storage.pool_new()
     let tape = tape_new()
 
