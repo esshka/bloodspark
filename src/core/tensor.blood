@@ -105,14 +105,13 @@ pub fn tensor_randn_f32(
     let r = std.bytes.Reader.new(raw)
     let seed = r.u64_le() ?? 0
     let rng = std.rand.seeded(seed)
-    let tmp = Vec.with_capacity<f32>(layout.numel)
+    let span = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
-        tmp.push(rng.normal_f32())
+        pool.f32_slab[span.base + i] = rng.normal_f32()
         i += 1
     }
-    let id = bloodspark.storage.pool_alloc_from_f32(mut pool, tmp)
-    Tensor { id, dtype: .F32, layout }
+    Tensor { id: span.id, dtype: .F32, layout }
 }
 
 pub fn tensor_randn_f64(
@@ -124,14 +123,13 @@ pub fn tensor_randn_f64(
     let r = std.bytes.Reader.new(raw)
     let seed = r.u64_le() ?? 0
     let rng = std.rand.seeded(seed)
-    let tmp = Vec.with_capacity<f64>(layout.numel)
+    let span = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
     let i: u64 = 0
     while i < layout.numel {
-        tmp.push(rng.normal())
+        pool.f64_slab[span.base + i] = rng.normal()
         i += 1
     }
-    let id = bloodspark.storage.pool_alloc_from_f64(mut pool, tmp)
-    Tensor { id, dtype: .F64, layout }
+    Tensor { id: span.id, dtype: .F64, layout }
 }
 
 pub fn tensor_get_f32(
