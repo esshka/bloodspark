@@ -35,7 +35,6 @@ test "pkg/verify proves transpose involution & broadcast stride-0 across 200 tri
         ok
     }
     assert trials_done == 200
-    let _ = dbg("pkg/verify layout_view_laws passed across $trials_done random 3D shapes")
 }
 
 test "contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty shapes" {
@@ -68,10 +67,6 @@ test "contiguous layout & flat_index on 2D, 3D, 0-D scalar, and empty shapes" {
     let b_idx = zero_alloc_lookup_check()?
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     assert b_idx == 23 && allocs_delta == 0
-
-    let _ = dbg("2D [2,3] strides=[${l2.strides[0]},${l2.strides[1]}] [1,2]->idx=$idx_12 val=${ram[idx_12]}")
-    let _ = dbg("3D [2,3,4] strides=[${l3.strides[0]},${l3.strides[1]},${l3.strides[2]}] [1,2,3]->idx=$idx_123")
-    let _ = dbg("scalar numel=${scalar.numel} idx=$idx_s | empty numel=${empty.numel} contig=${empty.contiguous} | heap_allocs=$allocs_delta")
 }
 
 test "typed fails catch RankOverflow and IndexOutOfBounds" {
@@ -92,8 +87,6 @@ test "typed fails catch RankOverflow and IndexOutOfBounds" {
         RankOverflow { .. } => 98
     }
     assert oob_axis == 0
-
-    let _ = dbg("typed_fails: rank_overflow_got=$over oob_axis=$oob_axis")
 }
 
 test "zero-copy transpose, slice, broadcast_to, offset-preserving view, and typed fails" {
@@ -151,11 +144,6 @@ test "zero-copy transpose, slice, broadcast_to, offset-preserving view, and type
     let sum_idx = zero_alloc_views_chain()?
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     assert sum_idx == 17 && allocs_delta == 0
-
-    let _ = dbg("transpose [3,2] strides=[${xt.strides[0]},${xt.strides[1]}] [2,1]->idx=$idx_t(${ram[idx_t]})")
-    let _ = dbg("slice [2,2] off=${xs.offset} strides=[${xs.strides[0]},${xs.strides[1]}] [1,0]->idx=$idx_s(${ram[idx_s]})")
-    let _ = dbg("bcast [3]->[2,3] strides=[${b.strides[0]},${b.strides[1]}] [0,2]->$b02 [1,2]->$b12")
-    let _ = dbg("view_slice off=${row1_1d.offset} [0]->idx=$r1_0(${ram[r1_0]}) [2]->idx=$r1_2(${ram[r1_2]}) | heap_allocs=$allocs_delta")
 }
 
 test "PyTorch golden oracle for permute, unsqueeze, squeeze, broadcast, and 4-op chain" {
@@ -239,8 +227,6 @@ test "PyTorch golden oracle for permute, unsqueeze, squeeze, broadcast, and 4-op
         AxisOutOfBounds { .. } => 99
     }
     assert bad_sq == 3
-
-    let _ = dbg("pytorch_oracle: permute_all_24=ok u_strides=[1,24,12,4] chain[1,1,2,2]=$c_v1 chain[0,1,0,1]=$c_v2 dup_perm=$dup_perm bad_sq_dim=$bad_sq")
 }
 
 test "layout_slice rejects u64-overflowing len*step and compute_numel_checked catches overflow" {

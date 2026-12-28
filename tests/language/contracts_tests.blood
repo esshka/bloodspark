@@ -52,7 +52,6 @@ test "refinement type Dim and requires/ensures contracts" {
     let r_pos = relu_f64(2.25)
     let q = safe_div_f64(10.0, 4.0)
 
-    dbg("contracts: numel_2d(4,8)=$n relu(-3.5)=$r_neg relu(2.25)=$r_pos div(10,4)=$q")
     assert n == 32
     assert r_neg == 0.0
     assert r_pos == 2.25
@@ -78,7 +77,6 @@ test "pkg/verify proves dot(a, b) == dot(b, a) across 200 random vectors" {
         checked_trials += 1
         abs_f64(ab - ba) < 1e-12
     }
-    dbg("pkg/verify dot_commutativity passed across $checked_trials trials")
     assert checked_trials == 200
 }
 
@@ -106,7 +104,6 @@ test "pkg/verify differential grad-check (passes valid VJP, catches buggy VJP)" 
     }
     broken.assert_violated()
 
-    dbg("pkg/verify gradcheck: trials=$trials_run max_err=$max_err buggy_mutant_caught=true")
     assert trials_run == 250
     assert max_err < 1e-6
 }

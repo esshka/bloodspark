@@ -130,8 +130,6 @@ test "PyTorch golden oracle for reductions, activations, softmax, and log_softma
         assert abs_diff_f32(gx32[j], exp_gx[j].to_f32()) < 1e-5
         j += 1
     }
-
-    let _ = dbg("golden: loss=$loss_val max_f64_err=$max_err")
 }
 
 test "Max, max_axis tie-splitting and mean_axis gradients" {

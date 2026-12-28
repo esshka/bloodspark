@@ -36,8 +36,6 @@ test "Tensor constructors (zeros, ones, full, from_slice in f32/f64) and typed f
         bloodspark.layout.IndexOutOfBounds { .. } => false
     }
     assert bad_dtype == true
-
-    let _ = dbg("tensor_ctors: m32[1,2]=${tensor_get_f32(pool, m32, [1, 2])?} m64[0,1]=${tensor_get_f64(pool, m64, [0, 1])?} scalar=${tensor_get_f32(pool, f32_t, [])?} bad_len=$bad_len bad_dtype=$bad_dtype")
 }
 
 test "tensor_randn is bit-identical per seed and matches N(0, 1) mean/variance over 4096 samples" {
@@ -74,8 +72,6 @@ test "tensor_randn is bit-identical per seed and matches N(0, 1) mean/variance o
     let abs_mean = if mean < 0.0 { -mean } else { mean }
     assert abs_mean < 0.08
     assert var > 0.85 && var < 1.15
-
-    let _ = dbg("randn_4096: seed42_bit_exact=true mean=$mean var=$var f64_sample0=${sd[0]}")
 }
 
 test "PyTorch golden oracle for chained views, contiguous (f32/f64), broadcast, and offset-preserving reshape" {
@@ -156,8 +152,6 @@ test "PyTorch golden oracle for chained views, contiguous (f32/f64), broadcast, 
     let row_skip_c = tensor_contiguous(mut pool, row_skip)?
     let rs_data = tensor_data_f32(pool, row_skip_c)?
     assert rs_data[0] == 0.0 && rs_data[3] == 3.0 && rs_data[4] == 8.0 && rs_data[7] == 11.0
-
-    let _ = dbg("_oracle: chained_16=exact bcast_f64_24=exact offset_zero_copy=true unit_inner_fastpath=exact")
 }
 
 test "zero-alloc views + warmed contiguous/reshape loop, unsqueeze/squeeze, and typed fails" {
@@ -214,8 +208,6 @@ test "zero-alloc views + warmed contiguous/reshape loop, unsqueeze/squeeze, and 
         bloodspark.storage.DtypeMismatch { .. } => false
     }
     assert bad_data == true
-
-    let _ = dbg("_budget: 25_steps_total=$total heap_allocs=$allocs_delta bad_reshape_zero_waste=true non_contig_caught=$bad_data")
 }
 
 test "QoL constructors (*_like, rand, arange, eye) and item_f32/f64 parity & error guards" {

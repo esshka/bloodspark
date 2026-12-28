@@ -97,7 +97,6 @@ test "typed fails { ShapeMismatch } catches mismatched dot inputs" {
         ShapeMismatch { left, right } => (left, right)
     }
 
-    dbg("dot_ok=$ok_val mismatch=(left=${caught.0}, right=${caught.1})")
     assert ok_val == 32.0
     assert caught.0 == 2 && caught.1 == 3
 }
@@ -106,10 +105,6 @@ test "needs { std.sys.Random } gives bit-identical seeded runs via provide" {
     let run_a = provide { SeededRandom(42) } { init_weights(4)? }
     let run_b = provide { SeededRandom(42) } { init_weights(4)? }
     let run_c = provide { SeededRandom(99) } { init_weights(4)? }
-
-    dbg("seed42_a=[${run_a[0]}, ${run_a[1]}, ${run_a[2]}, ${run_a[3]}]")
-    dbg("seed42_b=[${run_b[0]}, ${run_b[1]}, ${run_b[2]}, ${run_b[3]}]")
-    dbg("seed99_c=[${run_c[0]}, ${run_c[1]}, ${run_c[2]}, ${run_c[3]}]")
 
     let i: u64 = 0
     while i < 4 {
@@ -129,7 +124,6 @@ test "needs { std.sys.Fs } checkpoint save and reload round-trip" {
         save_weights(path, original)?
         let reloaded = load_weights(path)?
 
-        dbg("checkpoint_roundtrip: len=${reloaded.len()} vals=[${reloaded[0]}, ${reloaded[1]}, ${reloaded[2]}, ${reloaded[3]}]")
         assert reloaded.len() == original.len()
         let i: u64 = 0
         while i < original.len() {

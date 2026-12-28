@@ -133,8 +133,6 @@ test "PyTorch golden oracle for batched matmul + transpose + reshape + unsqueeze
         assert abs_diff_f32(gbias32[k32], exp_gbias[k32].to_f32()) < 1e-5
         k32 += 1
     }
-
-    let _ = dbg("golden: loss=$loss_val max_f64_err=$max_err")
 }
 
 test "var_broadcast_to gradient accumulation ([3] -> [2, 3]) in f64 & f32" {
@@ -396,5 +394,4 @@ test "PyTorch golden + 0-alloc + finite-diff check for 1D var_matmul, var_permut
         assert diff < 1e-8
         fi += 1
     }
-    let _ = dbg("permute+slice+1D-matmul: loss_ps=$lps_val max_ps_err=$max_ps_err max_fd=$max_fd")
 }

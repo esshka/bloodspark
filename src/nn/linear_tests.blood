@@ -366,7 +366,6 @@ test "Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, w
         }
     }
     let eps: f64 = 1e-6
-    let max_fd_err: f64 = 0.0
     let idx: u64 = 0
     while idx < 9 {
         let base_w = Vec.with_capacity<f64>(9)
@@ -393,13 +392,9 @@ test "Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, w
 
         let num_g = (lossp - lossm) / (2.0 * eps)
         let err = abs_diff_f64(gw_copy[idx], num_g)
-        if err > max_fd_err {
-            max_fd_err = err
-        }
         assert err < 1e-8
         idx += 1
     }
-    dbg("weight-tied 2-step no-bias Linear: leaf_used=${tape.leaf_used}, gw[0]=${gw_copy[0]}, max_fd_err=$max_fd_err")
 
     // `linear_eval` matches `linear_forward` bit-for-bit on 3D sequence input `[B=2, T=2, in=3]`
     let with_bias = provide { bloodspark.rng.SeededRandom(456) } {

@@ -81,7 +81,6 @@ test "Flat bloodspark.* surface + multi-param bloodspark.optim.AdamW/bloodspark.
     let logits_eval = linear_eval(mut pool2, l2_r, h_eval)?
     let preds = argmax_axis(pool2, logits_eval, 1)?
     assert preds.len() == 2
-    let _ = dbg("flat surface: first=$first_loss last=$last_loss step7=$loss_step7_resumed preds0=${preds[0]} preds1=${preds[1]}")
 }
 
 test "root API seam for pool_reset_checked, QoL constructors, item, var_detach, and gradcheck_fn_f64" {

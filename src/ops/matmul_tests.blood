@@ -65,7 +65,6 @@ test "pkg/verify proves matmul associativity (A @ B) @ C == A @ (B @ C)" {
         ok
     }
     assert trials_done == 50
-    let _ = dbg("pkg/verify matmul_associativity passed across $trials_done random 2D shapes")
 }
 
 test "1D matmul (dot, matrix-vec, vec-matrix, batched & strided) + pkg/verify" {
@@ -175,8 +174,6 @@ test "2D f32 & f64 matmul matches naive oracle on multiples of 16 and awkward sh
     assert d64_5 < 0.000000000001
     assert d64_1 < 0.000000000001
     assert d64_13 < 0.000000000001
-
-    let _ = dbg("2D f32 max_diff: 64x64=$d32_64 13x19x17=$d32_13 | f64 max_diff: 64x64=$d64_64 13x19x17=$d64_13")
 }
 
 test "non-contiguous transposed inputs (A.T @ B and A @ B.T) in f32 and f64" {
@@ -413,10 +410,9 @@ test "@budget(max_heap_allocs: 0) on warmed StoragePool for f32 and f64 matmul" 
     bloodspark.storage.pool_reset(mut pool, mark)
 
     let allocs_before = std.perf.heap_allocs()
-    let total = zero_alloc_matmul_loop(mut pool, a32, b32, a64, b64, mark, 20)?
+    let _ = zero_alloc_matmul_loop(mut pool, a32, b32, a64, b64, mark, 20)?
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     assert allocs_delta == 0
-    let _ = dbg("zero_alloc_matmul_loop: 20 steps total=$total heap_allocs=$allocs_delta")
 }
 
 test "6x16 BLIS B-pack GEMM + zero-copy NT/TN/TT parity across kc=128 & odd shapes" {

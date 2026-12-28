@@ -174,8 +174,6 @@ test "PyTorch golden oracle for mse_loss and cross_entropy_indices (f64 + f32)" 
         assert abs_diff_f32(g_ce32[m], exp_ce_grad[m].to_f32()) < 1e-5
         m += 1
     }
-
-    let _ = dbg("golden: mse=$mse64_val ce=$ce64_val")
 }
 
 test "Typed error guards and warmed zero-alloc @budget loop" {
@@ -272,8 +270,6 @@ test "Typed error guards and warmed zero-alloc @budget loop" {
         bloodspark.ops.reduce.EmptyReduction { .. } => false
     }
     assert caught_rank_soft == true
-
-    let _ = dbg("oob=$caught_oob len=$caught_len rank_idx=$caught_rank_idx rank_soft=$caught_rank_soft")
 }
 
 test "3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_indices PyTorch golden + 0-alloc" {

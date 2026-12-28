@@ -45,8 +45,6 @@ test "StoragePool O(1) mark/reset achieves 0 heap allocs across 50 steps & catch
         InvalidStorageId { .. } => false
     }
     assert caught_dtype == true
-
-    let _ = dbg("storage_pool: 50_steps_total=$total heap_allocs=$allocs_delta stale_caught=$caught_stale dtype_caught=$caught_dtype")
 }
 
 test "pool_reset rejects partial/out-of-order marks atomically and pool_reset_checked fails cleanly" {

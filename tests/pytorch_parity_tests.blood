@@ -139,8 +139,8 @@ test "Case 1: 4D chained view + broadcast add + silu + sum_axis + softmax/log_so
 
     let sm64_d = bloodspark.tensor.tensor_data_f64(pool, sm64)?
     let lsm64_d = bloodspark.tensor.tensor_data_f64(pool, lsm64)?
-    let max_sm64 = check_slice_f64(sm64_d, golden_sm, 1e-12)
-    let max_lsm64 = check_slice_f64(lsm64_d, golden_lsm, 1e-12)
+    let _ = check_slice_f64(sm64_d, golden_sm, 1e-12)
+    let _ = check_slice_f64(lsm64_d, golden_lsm, 1e-12)
 
     // f32 pipeline
     let a32_raw = gen_formula_f32(48, 17, 5, 29, 14.0, 0.1)
@@ -163,10 +163,8 @@ test "Case 1: 4D chained view + broadcast add + silu + sum_axis + softmax/log_so
 
     let sm32_d = bloodspark.tensor.tensor_data_f32(pool, sm32)?
     let lsm32_d = bloodspark.tensor.tensor_data_f32(pool, lsm32)?
-    let max_sm32 = check_slice_f32(sm32_d, golden_sm, 1e-5)
-    let max_lsm32 = check_slice_f32(lsm32_d, golden_lsm, 1e-5)
-
-    let _ = dbg("_case1: f64(sm=$max_sm64, lsm=$max_lsm64) f32(sm=$max_sm32, lsm=$max_lsm32)")
+    let _ = check_slice_f32(sm32_d, golden_sm, 1e-5)
+    let _ = check_slice_f32(lsm32_d, golden_lsm, 1e-5)
 }
 
 test "Case 2: Batched 3D matmul + transpose + bias + tanh + mean_axis + max_axis keepdim (f64 + f32)" {
@@ -221,8 +219,8 @@ test "Case 2: Batched 3D matmul + transpose + bias + tanh + mean_axis + max_axis
 
     let t64_d = bloodspark.tensor.tensor_data_f64(pool, t64)?
     let mx64_d = bloodspark.tensor.tensor_data_f64(pool, mx64)?
-    let max_t64 = check_slice_f64(t64_d, golden_t, 1e-12)
-    let max_mx64 = check_slice_f64(mx64_d, golden_mx, 1e-12)
+    let _ = check_slice_f64(t64_d, golden_t, 1e-12)
+    let _ = check_slice_f64(mx64_d, golden_mx, 1e-12)
 
     // f32 pipeline
     let x32_raw = gen_formula_f32(24, 13, 2, 23, 11.0, 0.12)
@@ -247,10 +245,8 @@ test "Case 2: Batched 3D matmul + transpose + bias + tanh + mean_axis + max_axis
 
     let t32_d = bloodspark.tensor.tensor_data_f32(pool, t32)?
     let mx32_d = bloodspark.tensor.tensor_data_f32(pool, mx32)?
-    let max_t32 = check_slice_f32(t32_d, golden_t, 1e-5)
-    let max_mx32 = check_slice_f32(mx32_d, golden_mx, 1e-5)
-
-    let _ = dbg("_case2: f64(t=$max_t64, mx=$max_mx64) f32(t=$max_t32, mx=$max_mx32)")
+    let _ = check_slice_f32(t32_d, golden_t, 1e-5)
+    let _ = check_slice_f32(mx32_d, golden_mx, 1e-5)
 }
 
 test "Case 3: Unary transcendental chain on strided step-2 slice (f64 + f32)" {
@@ -287,7 +283,7 @@ test "Case 3: Unary transcendental chain on strided step-2 slice (f64 + f32)" {
     assert out64.layout.shape[0] == 2 && out64.layout.shape[1] == 5
 
     let out64_d = bloodspark.tensor.tensor_data_f64(pool, out64)?
-    let max_64 = check_slice_f64(out64_d, golden_out, 1e-12)
+    let _ = check_slice_f64(out64_d, golden_out, 1e-12)
 
     // f32 pipeline
     let u32_raw = gen_formula_f32(15, 19, 4, 31, 15.0, 0.2)
@@ -307,9 +303,7 @@ test "Case 3: Unary transcendental chain on strided step-2 slice (f64 + f32)" {
     assert out32.layout.shape[0] == 2 && out32.layout.shape[1] == 5
 
     let out32_d = bloodspark.tensor.tensor_data_f32(pool, out32)?
-    let max_32 = check_slice_f32(out32_d, golden_out, 1e-5)
-
-    let _ = dbg("_case3: f64(out=$max_64) f32(out=$max_32)")
+    let _ = check_slice_f32(out32_d, golden_out, 1e-5)
 }
 
 test "Case 4: Extreme numerical stability for softmax/log_softmax (+/-1000) and sigmoid (+/-100) (f64 + f32)" {
@@ -357,9 +351,9 @@ test "Case 4: Extreme numerical stability for softmax/log_softmax (+/-1000) and 
     let sm64_d = bloodspark.tensor.tensor_data_f64(pool, sm64)?
     let lsm64_d = bloodspark.tensor.tensor_data_f64(pool, lsm64)?
     let sig64_d = bloodspark.tensor.tensor_data_f64(pool, sig64)?
-    let max_sm64 = check_slice_f64(sm64_d, golden_sm, 1e-12)
-    let max_lsm64 = check_slice_f64(lsm64_d, golden_lsm, 1e-12)
-    let max_sig64 = check_slice_f64(sig64_d, golden_sig, 1e-12)
+    let _ = check_slice_f64(sm64_d, golden_sm, 1e-12)
+    let _ = check_slice_f64(lsm64_d, golden_lsm, 1e-12)
+    let _ = check_slice_f64(sig64_d, golden_sig, 1e-12)
 
     // f32 extreme stability
     let ext32 = bloodspark.tensor.tensor_from_slice_f32(
@@ -379,9 +373,7 @@ test "Case 4: Extreme numerical stability for softmax/log_softmax (+/-1000) and 
     let sm32_d = bloodspark.tensor.tensor_data_f32(pool, sm32)?
     let lsm32_d = bloodspark.tensor.tensor_data_f32(pool, lsm32)?
     let sig32_d = bloodspark.tensor.tensor_data_f32(pool, sig32)?
-    let max_sm32 = check_slice_f32(sm32_d, golden_sm, 1e-5)
-    let max_lsm32 = check_slice_f32(lsm32_d, golden_lsm, 1e-5)
-    let max_sig32 = check_slice_f32(sig32_d, golden_sig, 1e-5)
-
-    let _ = dbg("_case4: f64(sm=$max_sm64, lsm=$max_lsm64, sig=$max_sig64) f32(sm=$max_sm32, lsm=$max_lsm32, sig=$max_sig32)")
+    let _ = check_slice_f32(sm32_d, golden_sm, 1e-5)
+    let _ = check_slice_f32(lsm32_d, golden_lsm, 1e-5)
+    let _ = check_slice_f32(sig32_d, golden_sig, 1e-5)
 }

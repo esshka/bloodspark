@@ -127,7 +127,6 @@ test "refinement Dim, needs Random, zero-alloc arena step, and needs Fs round-tr
         save_f32s(ckpt, w)?
         let reloaded = load_f32s(ckpt)?
 
-        dbg("seam: dim=64 first_loss=${losses.0} last_loss=${losses.1} allocs=$allocs_delta copies=$copies_delta reloaded_exact=${bit_eq_f32s(w, reloaded)}")
         assert losses.1 < losses.0
         assert allocs_delta == 0
         assert copies_delta == 0
@@ -152,6 +151,5 @@ test "pkg/verify proves end-to-end determinism & monotonic loss drop across 50 s
         checked += 1
         ok
     }
-    dbg("seam_verify: 50/50 random (seed, dim) pairs deterministic & loss-reducing (checked=$checked)")
     assert checked == 50
 }

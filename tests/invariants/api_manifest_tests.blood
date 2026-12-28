@@ -200,7 +200,6 @@ test "api manifest matches every pub fn in lib.blood with zero missing, stale, o
             let j = i + 1
             while j < entries.len() {
                 if entries[i].name == entries[j].name {
-                    dbg("DUPLICATE manifest entry: ${entries[i].name}")
                     assert false
                 }
                 j += 1
@@ -213,7 +212,6 @@ test "api manifest matches every pub fn in lib.blood with zero missing, stale, o
         let li: u64 = 0
         while li < lib_fns.len() {
             if !manifest_contains(entries, lib_fns[li]) {
-                dbg("MISSING from manifest.blood: ${lib_fns[li]}")
                 missing_count += 1
             }
             li += 1
@@ -224,7 +222,6 @@ test "api manifest matches every pub fn in lib.blood with zero missing, stale, o
         let mi: u64 = 0
         while mi < entries.len() {
             if !contains_str(lib_fns, entries[mi].name) {
-                dbg("STALE entry in manifest.blood (not in lib.blood): ${entries[mi].name}")
                 stale_count += 1
             }
             mi += 1
@@ -244,7 +241,6 @@ test "api manifest enforces autograd var_* symmetry for differentiable ops" {
         if entries[i].diff {
             let twin = "var_${entries[i].name}"
             if !manifest_contains(entries, twin) {
-                dbg("MISSING autograd twin in manifest.blood: ${twin}")
                 missing_var += 1
             }
         }
@@ -269,7 +265,6 @@ test "api manifest proves every registered test_file exists and wires its public
             }
             if check_public {
                 if !file_calls_public_export(raw, e.name) {
-                    dbg("UNWIRED public export: ${e.name} not called in ${e.test_file}")
                     unwired += 1
                 }
             }
@@ -282,23 +277,18 @@ test "api manifest proves every registered test_file exists and wires its public
 test "api manifest requires 100% public bloodspark.* test coverage (zero InternalUnit gaps)" {
     let entries = bloodspark.invariants.manifest.api_manifest()
     let internal_count: u64 = 0
-    let public_count: u64 = 0
-    let lifecycle_count: u64 = 0
-    let laws_count: u64 = 0
     let i: u64 = 0
     while i < entries.len() {
         let e = entries[i]
         match e.tier {
             .InternalUnit => {
-                dbg("PUBLIC COVERAGE GAP [.InternalUnit]: bloodspark.${e.name} (only tested internally in ${e.test_file})")
                 internal_count += 1
             },
-            .PublicUnit => { public_count += 1 },
-            .Lifecycle => { lifecycle_count += 1 },
-            .Laws => { laws_count += 1 },
+            .PublicUnit => {},
+            .Lifecycle => {},
+            .Laws => {},
         }
         i += 1
     }
-    dbg("API coverage summary: total=${entries.len()} lifecycle=${lifecycle_count} public_unit=${public_count} laws=${laws_count} internal_only_gaps=${internal_count}")
     assert internal_count == 0
 }

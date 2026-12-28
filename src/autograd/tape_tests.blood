@@ -136,7 +136,6 @@ test "PyTorch golden oracle for elemwise + broadcast + unary + scalar (f64 & f32
         assert abs_diff_f32(gb32[m], exp_gb[m].to_f32()) < 1e-5
         m += 1
     }
-    let _ = dbg("golden: loss=$loss_val max_f64_err=$max_err")
 }
 
 test "Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0) and error guards" {
@@ -188,7 +187,6 @@ test "Zero-alloc warmed forward+backward+reset loop (@budget max_heap_allocs: 0)
         bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
     }
     assert caught_non_scalar == true
-    let _ = dbg("20 zero-alloc steps bit-identical ga[0]=$ref_v non_scalar_guard=$caught_non_scalar")
 }
 
 test "tape_param leaf deduplication accumulates exact weight-tied gradients across repeated binds" {

@@ -251,7 +251,6 @@ test "Zero-alloc 2-layer MLP forward seam (f32 + f64, 25 steps, bit-exact weight
         m64 += 1
     }
 
-    let _ = dbg("mlp_25_steps_total=$total heap_allocs=$allocs_delta stale_caught=$caught_stale weights_bit_exact=true")
 }
 
 test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op parity" {
@@ -489,7 +488,6 @@ test "Deterministic golden oracle for 2-layer MLP, view+op pipeline, and full op
     assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [1])?, 0.5, 1e-12)
     assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, vmean_ax0, [2])?, 1.0, 1e-12)
 
-    let _ = dbg("mlp_loss64=$loss64_v mlp_loss32=$loss32_v ref_mean=$ref_mean view_silu_sum_ok=true")
 }
 
 test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
@@ -727,5 +725,4 @@ test "pkg/verify 100-trial cross-op stress on random 2D and 3D views" {
         ok
     }
     assert trials_done == 100
-    let _ = dbg("pkg/verify cross_op_view_laws passed across $trials_done random 2D+3D tensors")
 }

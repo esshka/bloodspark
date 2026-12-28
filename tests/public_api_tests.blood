@@ -338,7 +338,6 @@ test "PyTorch golden oracle for 2-step weight-tied permute + slice(step=2) + 3D@
     let eval_logits = weight_tied_seq_eval_f32(mut pool, x32, w_rec32, head32, g_vec32)?
     let preds = bloodspark.argmax_axis(pool, eval_logits, 2)?
     assert preds.len() == 4 && preds[0] == 0 && preds[1] == 0 && preds[2] == 0 && preds[3] == 0
-    let _ = dbg("PyTorch golden: l0=$l0_val l1=$l1_val l2=$l2_val")
 }
 
 test "25-step 0-alloc weight-tied sequence training -> MemFs checkpoint save/load -> bit-exact resume & eval" {
@@ -416,7 +415,6 @@ test "25-step 0-alloc weight-tied sequence training -> MemFs checkpoint save/loa
     }
     let preds = bloodspark.argmax_axis(pool2, eval_logits, 2)?
     assert preds.len() == 4
-    let _ = dbg("seam: first=$first_loss mid=$mid_loss step27_bit_exact=$res_27")
 }
 
 test "pkg/verify central finite-difference gradcheck on randomized weight-tied + permute + slice + 1D matmul + 3D CE" {

@@ -1,0 +1,113 @@
+namespace bloodspark.invariants.helpers
+
+// ---------------------------------------------------------------------------
+// Shared Test Float & Tensor Comparison Helpers
+// ---------------------------------------------------------------------------
+
+pub fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    let a_nan = a != a
+    let b_nan = b != b
+    if a_nan && b_nan {
+        return true
+    }
+    if a_nan || b_nan {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= tol
+}
+
+pub fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    let a_nan = a != a
+    let b_nan = b != b
+    if a_nan && b_nan {
+        return true
+    }
+    if a_nan || b_nan {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= tol
+}
+
+pub fn tensors_close_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+    tol: f32,
+) -> bool fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    if a.layout.rank != b.layout.rank {
+        return false
+    }
+    if a.layout.numel != b.layout.numel {
+        return false
+    }
+    let d: u64 = 0
+    while d < a.layout.rank {
+        if a.layout.shape[d] != b.layout.shape[d] {
+            return false
+        }
+        d += 1
+    }
+    let ca = bloodspark.contiguous(mut pool, a)?
+    let cb = bloodspark.contiguous(mut pool, b)?
+    let da = bloodspark.data_f32(pool, ca)?
+    let db = bloodspark.data_f32(pool, cb)?
+    let i: u64 = 0
+    while i < a.layout.numel {
+        if !approx_f32(da[i], db[i], tol) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn tensors_close_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+    tol: f64,
+) -> bool fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    if a.layout.rank != b.layout.rank {
+        return false
+    }
+    if a.layout.numel != b.layout.numel {
+        return false
+    }
+    let d: u64 = 0
+    while d < a.layout.rank {
+        if a.layout.shape[d] != b.layout.shape[d] {
+            return false
+        }
+        d += 1
+    }
+    let ca = bloodspark.contiguous(mut pool, a)?
+    let cb = bloodspark.contiguous(mut pool, b)?
+    let da = bloodspark.data_f64(pool, ca)?
+    let db = bloodspark.data_f64(pool, cb)?
+    let i: u64 = 0
+    while i < a.layout.numel {
+        if !approx_f64(da[i], db[i], tol) {
+            return false
+        }
+        i += 1
+    }
+    true
+}

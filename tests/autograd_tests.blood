@@ -489,7 +489,6 @@ test "Zero-alloc 25-step 2-layer MLP forward+backward+reset seam (f32 + f64, bit
         m += 1
     }
 
-    let _ = dbg("25 zero-alloc f32+f64 MLP steps allocs=$allocs_delta loss64=${ref64.loss} loss32=${ref32.loss} bit_exact=true")
 }
 
 test "PyTorch golden oracle for 2-layer SiLU + LogSoftmax MLP forward & backward (f64 + f32)" {
@@ -712,7 +711,6 @@ test "PyTorch golden oracle for 2-layer SiLU + LogSoftmax MLP forward & backward
         m32 += 1
     }
 
-    let _ = dbg("golden MLP loss64=$loss64_val max_f64_err=$max_err_64 max_f32_err=$max_err_32")
 }
 
 test "pkg/verify 50-trial cross-op autograd laws (linearity, chain rule, requires_grad=false isolation)" {
@@ -897,7 +895,6 @@ test "pkg/verify 50-trial cross-op autograd laws (linearity, chain rule, require
     }
 
     assert trials_done == 50
-    let _ = dbg("pkg/verify autograd laws (linearity, chain rule, requires_grad=false) passed across $trials_done trials")
 }
 
 test "Autograd typed error guards (NonScalarBackward, InvalidNodeId, MissingGrad)" {
@@ -1006,5 +1003,4 @@ test "Autograd typed error guards (NonScalarBackward, InvalidNodeId, MissingGrad
     assert std.f64.to_bits(a_check[5]) == std.f64.to_bits(2.5)
 
     bloodspark.storage.pool_reset(mut pool, step_mark)
-    let _ = dbg("NonScalarBackward=$caught_non_scalar InvalidNodeId=$caught_invalid_node MissingGrad=($caught_missing_unused,$caught_missing_const) post_error_loss=$loss_v")
 }

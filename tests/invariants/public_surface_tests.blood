@@ -8,18 +8,6 @@ namespace bloodspark.invariants.public_surface_tests
 // `var_*` ops, and nn/losses/SGD/checkpointing.
 // ---------------------------------------------------------------------------
 
-priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
-    let d = a - b
-    let ad = if d < 0.0 { 0.0 - d } else { d }
-    ad <= tol
-}
-
-priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
-    let d = a - b
-    let ad = if d < 0.0 { 0.0 - d } else { d }
-    ad <= tol
-}
-
 test "public bloodspark.* core constructors and views" {
     let pool = bloodspark.pool_new()
 
@@ -91,22 +79,22 @@ test "public bloodspark.* ops, scalars, reductions, and activations" {
     assert bloodspark.get_f64(pool, q, [1, 1])? == 4.0
     assert bloodspark.get_f64(pool, ng, [0, 1])? == -2.0
     assert bloodspark.get_f64(pool, ab, [0, 1])? == 2.0
-    assert approx_f64(bloodspark.get_f64(pool, sq, [1, 0])?, 3.0, 1e-12)
-    assert approx_f64(bloodspark.get_f64(pool, ex, [0])?, 1.0, 1e-12)
-    assert approx_f64(bloodspark.get_f64(pool, lg, [0])?, 0.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, sq, [1, 0])?, 3.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, ex, [0])?, 1.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, lg, [0])?, 0.0, 1e-12)
 
     let a32 = bloodspark.from_slice_f32(mut pool, [2], [2.0, -3.0])?
     let ms32 = bloodspark.mul_scalar_f32(mut pool, a32, 4.0)?
     let as64 = bloodspark.add_scalar_f64(mut pool, b, 10.0)?
     let ms64 = bloodspark.mul_scalar_f64(mut pool, b, 2.0)?
-    assert approx_f32(bloodspark.get_f32(pool, ms32, [0])?, 8.0, 1e-6)
+    assert bloodspark.invariants.helpers.approx_f32(bloodspark.get_f32(pool, ms32, [0])?, 8.0, 1e-6)
     assert bloodspark.get_f64(pool, as64, [0, 0])? == 11.0
     assert bloodspark.get_f64(pool, ms64, [1, 1])? == 8.0
 
     let mn = bloodspark.mean(mut pool, b)?
     let mx = bloodspark.max(mut pool, b)?
     let amx = bloodspark.argmax(pool, b)?
-    assert approx_f64(bloodspark.item_f64(pool, mn)?, 2.5, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.item_f64(pool, mn)?, 2.5, 1e-12)
     assert bloodspark.item_f64(pool, mx)? == 4.0
     assert amx == 3
 
@@ -114,7 +102,7 @@ test "public bloodspark.* ops, scalars, reductions, and activations" {
     let ma = bloodspark.mean_axis(mut pool, b, 1, false)?
     let mxa = bloodspark.max_axis(mut pool, b, 1, false)?
     assert bloodspark.get_f64(pool, sa, [0])? == 3.0
-    assert approx_f64(bloodspark.get_f64(pool, ma, [1])?, 3.5, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, ma, [1])?, 3.5, 1e-12)
     assert bloodspark.get_f64(pool, mxa, [0])? == 2.0
 
     let idx_buf: Vec<u64> = [0, 0]
@@ -126,7 +114,7 @@ test "public bloodspark.* ops, scalars, reductions, and activations" {
 
     let sm = bloodspark.softmax(mut pool, b, 1)?
     let lsm = bloodspark.log_softmax(mut pool, b, 1)?
-    assert approx_f64(bloodspark.get_f64(pool, sm, [0, 0])? + bloodspark.get_f64(pool, sm, [0, 1])?, 1.0, 1e-12)
+    assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, sm, [0, 0])? + bloodspark.get_f64(pool, sm, [0, 1])?, 1.0, 1e-12)
     assert bloodspark.get_f64(pool, lsm, [0, 0])? < 0.0
 }
 

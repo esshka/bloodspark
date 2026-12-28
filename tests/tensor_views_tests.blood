@@ -101,7 +101,7 @@ test "Multi-pool isolation, zero-alloc 30-step f32/f64 seam pipeline, and stale 
     assert bloodspark.tensor.tensor_get_f32(weights_pool, wt, [1, 0])? == 2.0
     assert bloodspark.tensor.tensor_get_f64(weights_pool, w64, [1])? == -20.25
 
-    let _ = dbg("30_steps_total=$total heap_allocs=$allocs_delta stale_f64_caught=$caught_stale weights_intact=true")
+    
 }
 
 test "Edge cases (0-D scalar broadcast, empty tensor transpose, seeded randn->transpose->contiguous)" {
@@ -141,7 +141,6 @@ test "Edge cases (0-D scalar broadcast, empty tensor transpose, seeded randn->tr
         j += 1
     }
 
-    let _ = dbg("scalar_bcast_6=exact empty_4x0=ok randn_transpose_bit_exact=true")
 }
 
 test "pkg/verify proves view == contiguous == reshape across 200 random 3D tensors (f32 + f64)" {
@@ -220,5 +219,4 @@ test "pkg/verify proves view == contiguous == reshape across 200 random 3D tenso
         ok
     }
     assert trials_done == 200
-    let _ = dbg("pkg/verify tensor_view_laws passed across $trials_done random 3D tensors (f32+f64)")
 }

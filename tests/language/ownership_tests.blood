@@ -81,7 +81,6 @@ test "read borrow, mut borrow, move, and zero-copy view have 0 copies/allocs" {
 
     let allocs_delta = std.perf.heap_allocs() - allocs_before
     let copies_delta = std.perf.buffer_copies() - copies_before
-    dbg("borrow+view: before_sum=${res.0} half_sum=${res.1} heap_allocs=$allocs_delta buffer_copies=$copies_delta")
 
     assert res.0 == 10.0
     assert res.1 == 6.0
@@ -114,10 +113,9 @@ test "scoped Arena step wipes scratch buffers in O(1) across 50 steps" {
         step += 1
     }
 
-    let allocs_delta = std.perf.heap_allocs() - allocs_before
-    let bytes_delta = std.perf.heap_bytes() - bytes_before
+    let _allocs_delta = std.perf.heap_allocs() - allocs_before
+    let _bytes_delta = std.perf.heap_bytes() - bytes_before
     let copies_delta = std.perf.buffer_copies() - copies_before
-    dbg("arena_50_steps: first_loss=$first_loss last_loss=$last_loss heap_allocs=$allocs_delta heap_bytes=$bytes_delta buffer_copies=$copies_delta")
 
     assert first_loss == 256.0
     assert last_loss < 0.001

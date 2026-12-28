@@ -86,7 +86,6 @@ test "pkg/verify commutativity and distributivity across 100 random shapes" {
         ok
     }
     assert trials_done == 100
-    let _ = dbg("pkg/verify elemwise_algebraic_laws passed across $trials_done random shapes")
 }
 
 test "contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 and 19)" {
@@ -156,7 +155,6 @@ test "contiguous f32 and f64 add/sub/mul/div with SIMD tail sizes (13 and 19)" {
         m += 1
     }
 
-    let _ = dbg("elemwise_contig: f32_len19=ok f64_len13=ok")
 }
 
 test "N-D broadcasting, 0-D scalar, empty, transposed, and offset slices (f32 + f64)" {
@@ -248,7 +246,6 @@ test "N-D broadcasting, 0-D scalar, empty, transposed, and offset slices (f32 + 
     let sl_sum = bloodspark.tensor.tensor_data_f64(pool, t_sl_sum)?
     assert sl_sum[0] == 7.0 && sl_sum[1] == 9.0 && sl_sum[2] == 16.0 && sl_sum[3] == 18.0
 
-    let _ = dbg("elemwise_broadcast: row+outer+col+scalar+empty+transpose+slice=ok")
 }
 
 test "typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageId)" {
@@ -290,8 +287,6 @@ test "typed fails (DtypeMismatch, BroadcastIncompatible, InvalidStorageId)" {
         bloodspark.layout.BroadcastIncompatible { .. } => false
     }
     assert caught_stale == true
-
-    let _ = dbg("elemwise_errors: dtype=$caught_dtype bcast=$caught_bcast stale=$caught_stale")
 }
 
 test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
@@ -314,6 +309,4 @@ test "@budget(max_heap_allocs: 0) over 20 warmed pool steps" {
     // Each step: d32 = ((2+3)+1)*2 = 12 (x2 -> 24), d64 = (10-2)/2 = 4 (x2 -> 8) => 32 per step
     assert allocs_delta == 0
     assert total == 20.0 * 32.0
-
-    let _ = dbg("elemwise_budget: 20_steps_total=$total heap_allocs=$allocs_delta")
 }
