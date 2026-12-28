@@ -1,0 +1,84 @@
+namespace bloodspark.optim
+
+// Extracted pkg/verify property tests so downstream .Git consumers
+// do not load test-only `verify` references (test_deps are not fetched).
+
+test "S2.3.3 (T3): pkg/verify SIMD-vs-scalar parity across arbitrary lengths and decoupled decay law" {
+    let trials_done: u64 = 0
+    verify.property(verify.TrialOptions { trials: 50, name: "s2_3_3_optim_simd_laws" }) { mut t =>
+        let n = t.uint_span(1, 65)
+        let ok = try {
+            let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+            let p_vals64 = Vec.with_capacity<f64>(n)
+            let g_vals64 = Vec.with_capacity<f64>(n)
+            let p_vals32 = Vec.with_capacity<f32>(n)
+            let g_vals32 = Vec.with_capacity<f32>(n)
+            let z_vals64 = Vec.with_capacity<f64>(n)
+
+            let i: u64 = 0
+            while i < n {
+                let u = t.uint_span(0, 2000)
+                let v = t.uint_span(0, 2000)
+                let pf = (u.to_f64() - 1000.0) * 0.005
+                let gf = (v.to_f64() - 1000.0) * 0.002
+                p_vals64.push(pf)
+                g_vals64.push(gf)
+                p_vals32.push(pf.to_f32())
+                g_vals32.push(gf.to_f32())
+                z_vals64.push(0.0)
+                i += 1
+            }
+
+            // 1. AdamW f64 vs f32 SIMD parity across arbitrary vector length (SIMD + tail)
+            let p64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], p_vals64)?
+            let g64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], g_vals64)?
+            let st64 = adamw_param_state_new(mut pool, p64)?
+
+            let p32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], p_vals32)?
+            let g32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], g_vals32)?
+            let st32 = adamw_param_state_new(mut pool, p32)?
+
+            let cfg = adamw_default(0.02)
+            adamw_step_param(mut pool, p64, g64, mut st64, cfg)?
+            adamw_step_param(mut pool, p64, g64, mut st64, cfg)?
+            adamw_step_param(mut pool, p32, g32, mut st32, cfg)?
+            adamw_step_param(mut pool, p32, g32, mut st32, cfg)?
+
+            // 2. Zero-grad AdamW decoupled weight decay law: p_new == p * (1 - lr * wd)^2
+            let pz = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], p_vals64)?
+            let gz = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], z_vals64)?
+            let stz = adamw_param_state_new(mut pool, pz)?
+            adamw_step_param(mut pool, pz, gz, mut stz, cfg)?
+            adamw_step_param(mut pool, pz, gz, mut stz, cfg)?
+
+            let d64 = bloodspark.tensor.tensor_data_f64(pool, p64)?
+            let d32 = bloodspark.tensor.tensor_data_f32(pool, p32)?
+            let dz = bloodspark.tensor.tensor_data_f64(pool, pz)?
+            let decay2 = (1.0 - cfg.lr * cfg.weight_decay) * (1.0 - cfg.lr * cfg.weight_decay)
+
+            let all_ok = true
+            let j: u64 = 0
+            while j < n {
+                if std.f32.abs(d32[j] - d64[j].to_f32()) > 1e-4 {
+                    all_ok = false
+                }
+                let exp_z = p_vals64[j] * decay2
+                if std.f64.abs(dz[j] - exp_z) > 1e-12 {
+                    all_ok = false
+                }
+                j += 1
+            }
+            all_ok
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+            ParamGradMismatch { .. } => false
+        }
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 50
+}

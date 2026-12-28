@@ -1,0 +1,39 @@
+namespace bloodspark.layout
+
+// Extracted pkg/verify property tests so downstream .Git consumers
+// do not load test-only `verify` references (test_deps are not fetched).
+
+test "S1.1.2: pkg/verify proves transpose involution & broadcast stride-0 across 200 trials" {
+    let trials_done: u64 = 0
+    verify.property(verify.TrialOptions { trials: 200, name: "layout_view_laws" }) { mut t =>
+        let d0 = t.uint_span(1, 6)
+        let d1 = t.uint_span(1, 6)
+        let d2 = t.uint_span(1, 6)
+        let ax0 = t.uint_span(0, 2)
+        let ax1 = t.uint_span(0, 2)
+
+        let ok = try {
+            let base = layout_contiguous([d0, d1, d2])?
+            let t1 = layout_transpose(base, ax0, ax1)?
+            let t2 = layout_transpose(t1, ax0, ax1)?
+            let inv_ok = t2 == base
+
+            let row = layout_contiguous([1, d2])?
+            let b = layout_broadcast_to(row, [d0, d2])?
+            let c = t.uint_span(0, d2 - 1)
+            let r_a = t.uint_span(0, d0 - 1)
+            let r_b = t.uint_span(0, d0 - 1)
+            let bcast_ok = layout_flat_index(b, [r_a, c])? == layout_flat_index(b, [r_b, c])?
+            inv_ok && bcast_ok
+        } catch {
+            RankOverflow { .. } => false
+            AxisOutOfBounds { .. } => false
+            BroadcastIncompatible { .. } => false
+            IndexOutOfBounds { .. } => false
+        }
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 200
+    let _ = dbg("pkg/verify layout_view_laws passed across $trials_done random 3D shapes")
+}

@@ -1035,55 +1035,6 @@ test "S2.3.1 (T1): Typed error guards and warmed zero-alloc @budget loop" {
     let _ = dbg("S2.3.1 T1: oob=$caught_oob len=$caught_len rank_idx=$caught_rank_idx rank_soft=$caught_rank_soft")
 }
 
-test "S2.3.1 (T3): pkg/verify shift-invariance and non-negativity of cross_entropy_indices" {
-    let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
-    let mark = bloodspark.storage.pool_mark(pool)
-    let tape = bloodspark.autograd.tape_with_capacity(128)
-
-    verify.property(verify.TrialOptions { trials: 60, name: "s2_3_1_ce_shift_nonneg" }) { mut t =>
-        let batch = t.uint_span(1, 5)
-        let classes = t.uint_span(1, 8)
-        let n = batch * classes
-        let shift: f64 = (t.uint_span(0, 200).to_f64() - 100.0) * 0.5
-
-        let raw: Vec<f64> = Vec.with_capacity<f64>(n)
-        let shifted: Vec<f64> = Vec.with_capacity<f64>(n)
-        let i: u64 = 0
-        while i < n {
-            let v: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
-            raw.push(v)
-            shifted.push(v + shift)
-            i += 1
-        }
-
-        let targets: Vec<u64> = Vec.with_capacity<u64>(batch)
-        let b: u64 = 0
-        while b < batch {
-            targets.push(t.uint_span(0, classes - 1))
-            b += 1
-        }
-
-        bloodspark.autograd.tape_reset(mut tape)
-        let t1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, classes], raw)?
-        let v1 = bloodspark.autograd.tape_const(mut tape, t1)
-        let loss1 = cross_entropy_indices(mut pool, mut tape, v1, targets)?
-        let val1 = bloodspark.tensor.tensor_get_f64(pool, loss1.tensor, [])?
-
-        bloodspark.autograd.tape_reset(mut tape)
-        let t2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [batch, classes], shifted)?
-        let v2 = bloodspark.autograd.tape_const(mut tape, t2)
-        let loss2 = cross_entropy_indices(mut pool, mut tape, v2, targets)?
-        let val2 = bloodspark.tensor.tensor_get_f64(pool, loss2.tensor, [])?
-
-        let ok = std.f64.is_finite(val1)
-            && std.f64.is_finite(val2)
-            && val1 >= 0.0
-            && val2 >= 0.0
-            && abs_diff_f64(val1, val2) < 1e-11
-        bloodspark.storage.pool_reset(mut pool, mark)
-        ok
-    }
-}
 
 test "S2.5.2 (T1/T2): 3D sequence [B, T, C] and 1D unbatched [C] cross_entropy_indices PyTorch golden + 0-alloc" {
     let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)

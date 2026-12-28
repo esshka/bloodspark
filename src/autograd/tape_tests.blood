@@ -1,0 +1,35 @@
+namespace bloodspark.autograd
+
+// Extracted pkg/verify property tests so downstream .Git consumers
+// do not load test-only `verify` references (test_deps are not fetched).
+
+test "S2.1.1 (T3): pkg/verify finite-diff check on fan-out polynomial + transcendental graph" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 64, 4096)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tape = tape_with_capacity(64)
+    let grads = grad_store_with_capacity(64)
+    let eps: f64 = 1e-6
+
+    verify.property(verify.TrialOptions { trials: 40, name: "s2_1_1_fanout_fd" }) { mut t =>
+        let x0 = (t.uint_span(0, 40).to_f64() - 20.0) * 0.1
+        let x1 = (t.uint_span(0, 40).to_f64() - 20.0) * 0.1
+
+        tape_reset(mut tape)
+        let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [x0, x1])?
+        let x = tape_param(mut tape, xt)
+        // f(x) = sum(x*x + exp(0.3*x)) -> df/dx_i = 2*x_i + 0.3*exp(0.3*x_i)
+        let sq = var_mul(mut pool, mut tape, x, x)?
+        let x03 = var_mul_scalar_f64(mut pool, mut tape, x, 0.3)?
+        let ex = var_exp(mut pool, mut tape, x03)?
+        let sum_in = var_add(mut pool, mut tape, sq, ex)?
+        let loss = var_sum(mut pool, mut tape, sum_in)?
+        tape_backward_into(mut pool, tape, loss, mut grads)?
+        let gx = bloodspark.tensor.tensor_data_f64(pool, grad_of(grads, x)?)?
+
+        let fd0 = (poly_exp_scalar(x0 + eps) - poly_exp_scalar(x0 - eps)) / (2.0 * eps)
+        let fd1 = (poly_exp_scalar(x1 + eps) - poly_exp_scalar(x1 - eps)) / (2.0 * eps)
+        let ok = abs_diff_f64(gx[0], fd0) < 1e-7 && abs_diff_f64(gx[1], fd1) < 1e-7
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
+}

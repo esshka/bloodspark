@@ -1,0 +1,73 @@
+namespace bloodspark.nn
+
+// Extracted pkg/verify property tests so downstream .Git consumers
+// do not load test-only `verify` references (test_deps are not fetched).
+
+test "S2.3.2 (T3): pkg/verify Linear shape, bound, and bias-gradient invariants across random dims" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 256, 8192)
+    let mark = bloodspark.storage.pool_mark(pool)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+
+    verify.property(verify.TrialOptions { trials: 30, name: "s2_3_2_linear_invariants" }) { mut t =>
+        let batch = t.uint_span(1, 6)
+        let in_f = t.uint_span(1, 10)
+        let out_f = t.uint_span(1, 10)
+        let seed = t.uint_span(1, 100000)
+
+        bloodspark.autograd.tape_reset(mut tape)
+        let layer = provide { TestSeededRandom(seed) } { linear_init_f64(mut pool, in_f, out_f)? }
+        let bound = 1.0 / std.f64.sqrt(in_f.to_f64())
+
+        // Verify all initialized weights/biases lie within [-bound, bound]
+        let ws = bloodspark.storage.pool_slice_f64(pool, layer.weight.id)?
+        let bs = bloodspark.storage.pool_slice_f64(pool, layer.bias.id)?
+        let ok = true
+        let i: u64 = 0
+        while i < ws.len() {
+            if ws[i] < -bound || ws[i] > bound {
+                ok = false
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < bs.len() {
+            if bs[j] < -bound || bs[j] > bound {
+                ok = false
+            }
+            j += 1
+        }
+
+        // Forward + backward with loss = sum(linear(X)):
+        // d(sum(X @ W + b)) / db_k must equal `batch` for every output feature k.
+        let x_t = bloodspark.tensor.tensor_ones_f64(mut pool, [batch, in_f])?
+        let lv = linear_bind(mut tape, layer)
+        let x = bloodspark.autograd.tape_param(mut tape, x_t)
+        let y = linear_forward(mut pool, mut tape, lv, x)?
+        let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+        bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+        let gw_raw = bloodspark.autograd.grad_of(grads, lv.w)?
+        let gb_raw = bloodspark.autograd.grad_of(grads, lv.b)?
+        let gb_t = bloodspark.tensor.tensor_contiguous(mut pool, gb_raw)?
+        let gb_d = bloodspark.tensor.tensor_data_f64(pool, gb_t)?
+
+        if y.tensor.layout.rank != 2 || y.tensor.layout.shape[0] != batch || y.tensor.layout.shape[1] != out_f {
+            ok = false
+        }
+        if gw_raw.layout.rank != 2 || gw_raw.layout.shape[0] != in_f || gw_raw.layout.shape[1] != out_f {
+            ok = false
+        }
+        let exp_gb_val = batch.to_f64()
+        let k: u64 = 0
+        while k < out_f {
+            if abs_diff_f64(gb_d[k], exp_gb_val) >= 1e-12 {
+                ok = false
+            }
+            k += 1
+        }
+
+        bloodspark.storage.pool_reset(mut pool, mark)
+        ok
+    }
+}
