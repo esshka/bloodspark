@@ -46,6 +46,16 @@ pub struct DtypeMismatch {
 }
 
 @derive(Copy, Eq, Show)
+pub struct InvalidStorageMark {
+    pub mark_entries: u64
+    pub pool_entries: u64
+    pub mark_f32: u64
+    pub pool_f32: u64
+    pub mark_f64: u64
+    pub pool_f64: u64
+}
+
+@derive(Copy, Eq, Show)
 priv struct StorageMeta {
     pub dtype: DType
     pub base: u64
@@ -102,19 +112,54 @@ pub fn pool_mark(pool: StoragePool) -> StorageMark {
     }
 }
 
-// O(1) bulk wipe of everything allocated after `mark`.
-// Increments `epoch` so any slot reused after reset gets a strictly newer generation.
+// O(1) atomic bulk wipe of everything allocated after `mark`.
+// Guards all three cursors together so an out-of-order or foreign mark can never
+// partially desync metadata from slabs, and increments `epoch` only when state rewinds.
 pub fn pool_reset(mut pool: StoragePool, mark: StorageMark) {
-    if mark.entries_used <= pool.entries_used {
+    if mark.entries_used <= pool.entries_used
+        && mark.f32_used <= pool.f32_used
+        && mark.f64_used <= pool.f64_used
+    {
+        let rewound = mark.entries_used < pool.entries_used
+            || mark.f32_used < pool.f32_used
+            || mark.f64_used < pool.f64_used
         pool.entries_used = mark.entries_used
-    }
-    if mark.f32_used <= pool.f32_used {
         pool.f32_used = mark.f32_used
-    }
-    if mark.f64_used <= pool.f64_used {
         pool.f64_used = mark.f64_used
+        if rewound {
+            pool.epoch += 1
+        }
     }
-    pool.epoch += 1
+}
+
+// Strict variant of `pool_reset` that fails with `InvalidStorageMark` if any cursor
+// in `mark` exceeds the pool's current high-water mark.
+pub fn pool_reset_checked(
+    mut pool: StoragePool,
+    mark: StorageMark,
+) fails { InvalidStorageMark } {
+    if mark.entries_used > pool.entries_used
+        || mark.f32_used > pool.f32_used
+        || mark.f64_used > pool.f64_used
+    {
+        fail InvalidStorageMark {
+            mark_entries: mark.entries_used,
+            pool_entries: pool.entries_used,
+            mark_f32: mark.f32_used,
+            pool_f32: pool.f32_used,
+            mark_f64: mark.f64_used,
+            pool_f64: pool.f64_used,
+        }
+    }
+    let rewound = mark.entries_used < pool.entries_used
+        || mark.f32_used < pool.f32_used
+        || mark.f64_used < pool.f64_used
+    pool.entries_used = mark.entries_used
+    pool.f32_used = mark.f32_used
+    pool.f64_used = mark.f64_used
+    if rewound {
+        pool.epoch += 1
+    }
 }
 
 priv fn push_entry(mut pool: StoragePool, dtype: DType, base: u64, len: u64) -> StorageId {

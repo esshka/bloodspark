@@ -33,6 +33,13 @@ pub fn pool_reset(mut pool: bloodspark.storage.StoragePool, mark: bloodspark.sto
     bloodspark.storage.pool_reset(mut pool, mark)
 }
 
+pub fn pool_reset_checked(
+    mut pool: bloodspark.storage.StoragePool,
+    mark: bloodspark.storage.StorageMark,
+) fails { bloodspark.storage.InvalidStorageMark } {
+    bloodspark.storage.pool_reset_checked(mut pool, mark)?
+}
+
 // ---------------------------------------------------------------------------
 // bloodspark.tensor.Tensor Constructors, Accessors & Zero-Copy Views
 // ---------------------------------------------------------------------------
