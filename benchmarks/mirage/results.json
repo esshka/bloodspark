@@ -1,0 +1,160 @@
+{
+  "pytorch": {
+    "1t": {
+      "skynet": {
+        "name": "SkyNet",
+        "elapsed_s": 16.438067809969652,
+        "ms_per_epoch": 273.96779683282756,
+        "samples_per_s": 2299540.337525216,
+        "val_mae": 0.0324346087872982,
+        "val_metric2": 26.330784832689808,
+        "metric2_name": "val_psnr_db"
+      },
+      "cloudnet": {
+        "name": "CloudNet",
+        "elapsed_s": 9.601039680012036,
+        "ms_per_epoch": 80.0086640001003,
+        "samples_per_s": 1249864.639657958,
+        "val_mae": 0.004633652977645397,
+        "val_metric2": 42.13708502886641,
+        "metric2_name": "val_psnr_db"
+      },
+      "terrainnet": {
+        "name": "TerrainNet",
+        "elapsed_s": 7.537164831010159,
+        "ms_per_epoch": 41.87313795005644,
+        "samples_per_s": 1271650.576164384,
+        "val_mae": 0.2537611424922943,
+        "val_metric2": 0.4775559604167938,
+        "metric2_name": "val_log_rmse"
+      }
+    },
+    "mt": {
+      "skynet": {
+        "name": "SkyNet",
+        "elapsed_s": 34.70314200501889,
+        "ms_per_epoch": 578.3857000836482,
+        "samples_per_s": 1089238.547752628,
+        "val_mae": 0.031163984909653664,
+        "val_metric2": 26.565947028395488,
+        "metric2_name": "val_psnr_db"
+      },
+      "cloudnet": {
+        "name": "CloudNet",
+        "elapsed_s": 15.20717876899289,
+        "ms_per_epoch": 126.72648974160741,
+        "samples_per_s": 789101.0017234585,
+        "val_mae": 0.004633654840290546,
+        "val_metric2": 42.13708451199448,
+        "metric2_name": "val_psnr_db"
+      },
+      "terrainnet": {
+        "name": "TerrainNet",
+        "elapsed_s": 12.117341652978212,
+        "ms_per_epoch": 67.31856473876785,
+        "samples_per_s": 790985.3724099855,
+        "val_mae": 0.25376108288764954,
+        "val_metric2": 0.4775559604167938,
+        "metric2_name": "val_log_rmse"
+      }
+    },
+    "1t_threads": 1,
+    "mt_threads": 16
+  },
+  "history": [
+    {
+      "tag": "g2.6-baseline",
+      "git_sha": "f0b9bfe+dirty",
+      "timestamp": "2026-12-28 04:24 UTC",
+      "runs": 1,
+      "verify": {
+        "skynet": {
+          "passed": true,
+          "steps": 10,
+          "loss_blood": 0.2105749398469925,
+          "loss_pytorch": 0.2105749398469925,
+          "loss_diff": 0.0,
+          "max_weight_diff": 7.450580596923828e-08,
+          "worst_tensor": "l2.weight",
+          "per_tensor_diff": {
+            "l1.weight": 5.960464477539063e-08,
+            "l1.bias": 2.9802322387695312e-08,
+            "l2.weight": 7.450580596923828e-08,
+            "l2.bias": 2.9802322387695312e-08,
+            "l3.weight": 2.9802322387695312e-08,
+            "l3.bias": 1.4901161193847656e-08
+          }
+        },
+        "cloudnet": {
+          "passed": true,
+          "steps": 10,
+          "loss_blood": 0.2846428155899048,
+          "loss_pytorch": 0.2846428453922272,
+          "loss_diff": 2.9802322387695312e-08,
+          "max_weight_diff": 5.960464477539063e-08,
+          "worst_tensor": "l2.bias",
+          "per_tensor_diff": {
+            "l1.weight": 2.9802322387695312e-08,
+            "l1.bias": 2.9802322387695312e-08,
+            "l2.weight": 2.9802322387695312e-08,
+            "l2.bias": 5.960464477539063e-08,
+            "l3.weight": 2.9802322387695312e-08,
+            "l3.bias": 0.0
+          }
+        },
+        "terrainnet": {
+          "passed": true,
+          "steps": 10,
+          "loss_blood": 0.23083047568798065,
+          "loss_pytorch": 0.23083046078681946,
+          "loss_diff": 1.4901161193847656e-08,
+          "max_weight_diff": 4.470348358154297e-08,
+          "worst_tensor": "l2.weight",
+          "per_tensor_diff": {
+            "l1.weight": 3.725290298461914e-08,
+            "l1.bias": 1.4901161193847656e-08,
+            "l2.weight": 4.470348358154297e-08,
+            "l2.bias": 7.450580596923828e-09,
+            "l3.weight": 1.4901161193847656e-08,
+            "l3.bias": 1.4901161193847656e-08
+          }
+        }
+      },
+      "blood": {
+        "skynet": {
+          "elapsed_s": 35.674610553,
+          "ms_per_epoch": 594.5768425499999,
+          "samples_per_s": 1059577.0889731904,
+          "val_mae": 0.02486230381975456,
+          "val_metric2": 28.4068222139197,
+          "allocs": 0,
+          "all_runs_s": [
+            35.674610553
+          ]
+        },
+        "cloudnet": {
+          "elapsed_s": 11.04937469,
+          "ms_per_epoch": 92.07812241666667,
+          "samples_per_s": 1086034.3084265522,
+          "val_mae": 0.004611545473735523,
+          "val_metric2": 42.20345702286093,
+          "allocs": 0,
+          "all_runs_s": [
+            11.04937469
+          ]
+        },
+        "terrainnet": {
+          "elapsed_s": 13.598786467,
+          "ms_per_epoch": 75.54881370555556,
+          "samples_per_s": 704815.832152297,
+          "val_mae": 0.25378867954810297,
+          "val_metric2": 0.47791747773792725,
+          "allocs": 0,
+          "all_runs_s": [
+            13.598786467
+          ]
+        }
+      }
+    }
+  ]
+}

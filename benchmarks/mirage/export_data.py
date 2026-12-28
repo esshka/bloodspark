@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-BLOODSPARK_ROOT = Path(__file__).resolve().parent.parent
+BLOODSPARK_ROOT = Path(__file__).resolve().parent.parent.parent
 MIRAGE_ROOT = BLOODSPARK_ROOT.parent / "mirage"
 OUT_DIR = BLOODSPARK_ROOT / "data" / "mirage"
 
