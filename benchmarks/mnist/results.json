@@ -1,0 +1,53 @@
+[
+  {
+    "engine": "bloodspark",
+    "threads": "1T",
+    "epochs": 5,
+    "elapsed_s": 5.205167,
+    "ms_per_epoch": 1041.033,
+    "test_acc_pct": 97.26,
+    "correct": 9726,
+    "total": 10000,
+    "heap_allocs_per_step": 0
+  },
+  {
+    "engine": "candle",
+    "threads": "1T",
+    "epochs": 5,
+    "elapsed_s": 8.70493,
+    "ms_per_epoch": 1740.986,
+    "test_acc_pct": 97.36,
+    "correct": 9736,
+    "total": 10000
+  },
+  {
+    "engine": "numpy",
+    "threads": "1T",
+    "epochs": 5,
+    "elapsed_s": 5.401184,
+    "ms_per_epoch": 1080.237,
+    "test_acc_pct": 97.46,
+    "correct": 9746,
+    "total": 10000
+  },
+  {
+    "engine": "pytorch_1t",
+    "threads": "1T",
+    "epochs": 5,
+    "elapsed_s": 6.892537,
+    "ms_per_epoch": 1378.507,
+    "test_acc_pct": 97.7,
+    "correct": 9770,
+    "total": 10000
+  },
+  {
+    "engine": "pytorch_default",
+    "threads": "16T",
+    "epochs": 5,
+    "elapsed_s": 34.611436,
+    "ms_per_epoch": 6922.287,
+    "test_acc_pct": 97.7,
+    "correct": 9770,
+    "total": 10000
+  }
+]
