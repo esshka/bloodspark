@@ -44,7 +44,8 @@ echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
 echo "Root     : $ROOT"
 echo ""
 
-echo "[1/5] blood check && blood lint ..."
+echo "[1/5] blood pkg fetch && blood check && blood lint ..."
+"$BLOOD" pkg fetch
 "$BLOOD" check
 "$BLOOD" lint
 
