@@ -83,3 +83,58 @@ test "Flat bloodspark.* surface + multi-param bloodspark.optim.AdamW/bloodspark.
     assert preds.len() == 2
     let _ = dbg("flat surface: first=$first_loss last=$last_loss step7=$loss_step7_resumed preds0=${preds[0]} preds1=${preds[1]}")
 }
+
+test "root API seam for pool_reset_checked, QoL constructors, item, var_detach, and gradcheck_fn_f64" {
+    let pool = pool_with_capacity(128, 2048, 4096)
+    let base = eye_f32(mut pool, 3)
+    let mark = pool_mark(pool)
+
+    let zl = zeros_like(mut pool, base)
+    let ol = ones_like(mut pool, base)
+    let fl = full_like(mut pool, base, 4.5)
+    assert get_f32(pool, zl, [0, 0])? == 0.0
+    assert get_f32(pool, ol, [1, 2])? == 1.0
+    assert get_f32(pool, fl, [2, 2])? == 4.5
+
+    let ar = arange_f64(mut pool, 0.0, 3.0, 1.0)?
+    let s = sum(mut pool, ar)?
+    assert item_f64(pool, s)? == 3.0
+
+    let u = provide { bloodspark.rng.SeededRandom(123) } { rand_f32(mut pool, [8])? }
+    let u_sum = sum(mut pool, u)?
+    let u_val = item_f32(pool, u_sum)?
+    assert u_val >= 0.0 && u_val < 8.0
+
+    let t_copy = tensor_clone(base)
+    assert t_copy.id == base.id
+
+    // Checked reset rewinds temporaries while keeping `base` alive
+    pool_reset_checked(mut pool, mark)?
+    assert get_f32(pool, base, [2, 2])? == 1.0
+
+    // Closure-based gradcheck through flat root API + tape_len
+    let tape = tape_with_capacity(64)
+    let grads = grad_store_with_capacity(64)
+    let x_data: [f64; 4] = [0.5, -0.75, 1.25, -0.25]
+    let rep = gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 2], x_data, gradcheck_default_config(), |mut p, mut t, x| {
+        let act = var_silu(mut p, mut t, x)?
+        let sq = var_mul(mut p, mut t, x, x)?
+        let combined = var_add(mut p, mut t, act, sq)?
+        var_sum(mut p, mut t, combined)?
+    })?
+    assert rep.passed == true
+    assert rep.max_abs_diff < 1e-8
+
+    // var_detach stops gradient propagation through the detached branch
+    tape_reset(mut tape)
+    let xv_t = from_slice_f64(mut pool, [2], [2.5, -3.0])?
+    let xv = tape_param(mut tape, xv_t)
+    let xv_det = var_detach(xv)
+    assert !xv_det.requires_grad
+    let dprod = var_mul(mut pool, mut tape, xv, xv_det)?
+    let dloss = var_sum(mut pool, mut tape, dprod)?
+    assert tape_len(tape) == 3
+    tape_backward_into(mut pool, tape, dloss, mut grads)?
+    let gxv = data_f64(pool, grad_of(grads, xv)?)?
+    assert gxv[0] == 2.5 && gxv[1] == -3.0
+}
