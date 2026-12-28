@@ -348,6 +348,9 @@ priv layer TestSeededRandom(seed: u64): std.sys.Random {
 
 
 
+// Zero-copy shallow handle copy (shares the exact same `StorageId` in `StoragePool`).
+// Unlike PyTorch's `x.clone()`, this does NOT allocate or copy buffer elements — it
+// duplicates the lightweight `{ id, dtype, layout }` descriptor because `Tensor` is non-`Copy`.
 pub fn tensor_clone(t: Tensor) -> Tensor {
     Tensor {
         id: t.id,

@@ -260,6 +260,7 @@ pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
     bloodspark.layout.layout_clone(l)
 }
 
+// Zero-copy shallow handle copy (shares the same `StorageId`; does NOT copy slab data).
 pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
     bloodspark.tensor.tensor_clone(t)
 }
