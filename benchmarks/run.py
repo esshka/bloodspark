@@ -102,7 +102,7 @@ GATE_TITLES = {
 
 
 def fmt_time(us: float, bold: bool = False, badge: str = "") -> str:
-    s = f"{us / 1000.0:.3f} ms" if us >= 1000.0 else f"{us:.2f} µs"
+    s = f"{us:,.2f} µs"
     if bold:
         s = f"**{s}**"
     if badge:
