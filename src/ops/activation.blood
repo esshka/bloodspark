@@ -43,6 +43,15 @@ priv fn scalar_silu_f64(x: f64) -> f64 {
     x * scalar_sigmoid_f64(x)
 }
 
+// S2.7.1: Branchless 8-wide SIMD sigmoid built on `simd_exp_f32x8`.
+// Overflow-free across all finite f32: for `x <= -88.73`, `exp(-x) == +inf` and
+// `1 / (1 + +inf) == 0.0`; for `x >= 88.03`, `exp(-x) == 0.0` and `1 / (1 + 0) == 1.0`.
+pub fn simd_sigmoid_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.neg(x))
+    std.simd.f32x8.div(one, std.simd.f32x8.add(one, e))
+}
+
 // ===========================================================================
 // CPU Kernels: ReLU (contiguous SIMD + strided fallback)
 // ===========================================================================
@@ -50,10 +59,20 @@ priv fn scalar_silu_f64(x: f64) -> f64 {
 pub fn cpu_relu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
     let zero = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    while i + 32 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        let v2 = std.simd.f32x8.load_slice(slab, src_off + i + 16)
+        let v3 = std.simd.f32x8.load_slice(slab, src_off + i + 24)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v0, zero), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v1, zero), mut slab, dst_off + i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v2, zero), mut slab, dst_off + i + 16)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v3, zero), mut slab, dst_off + i + 24)
+        i += 32
+    }
     while i + 8 <= n {
         let v = std.simd.f32x8.load_slice(slab, src_off + i)
-        let r = std.simd.f32x8.max(v, zero)
-        std.simd.f32x8.store_slice(r, mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v, zero), mut slab, dst_off + i)
         i += 8
     }
     while i < n {
@@ -215,6 +234,18 @@ pub fn cpu_relu_strided_f64(
 
 pub fn cpu_sigmoid_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
     let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        std.simd.f32x8.store_slice(simd_sigmoid_f32x8(v0), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(simd_sigmoid_f32x8(v1), mut slab, dst_off + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(simd_sigmoid_f32x8(v), mut slab, dst_off + i)
+        i += 8
+    }
     while i < n {
         slab[dst_off + i] = scalar_sigmoid_f32(slab[src_off + i])
         i += 1
@@ -519,6 +550,21 @@ pub fn cpu_tanh_strided_f64(
 
 pub fn cpu_silu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
     let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        let s0 = std.simd.f32x8.mul(v0, simd_sigmoid_f32x8(v0))
+        let s1 = std.simd.f32x8.mul(v1, simd_sigmoid_f32x8(v1))
+        std.simd.f32x8.store_slice(s0, mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(s1, mut slab, dst_off + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        let s = std.simd.f32x8.mul(v, simd_sigmoid_f32x8(v))
+        std.simd.f32x8.store_slice(s, mut slab, dst_off + i)
+        i += 8
+    }
     while i < n {
         slab[dst_off + i] = scalar_silu_f32(slab[src_off + i])
         i += 1
@@ -704,9 +750,18 @@ pub fn cpu_softmax_inner_f32(
             c += 1
         }
 
-        // Pass 2: exp(x - row_max) + sum
-        let sum: f32 = 0.0
+        // Pass 2: SIMD exp(x - row_max) + sum
+        let vmax_splat = std.simd.f32x8.splat(row_max)
+        let vsum = std.simd.f32x8.splat(0.0)
         let j: u64 = 0
+        while j + 8 <= cols {
+            let v = std.simd.f32x8.load_slice(slab, row_src + j)
+            let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(v, vmax_splat))
+            std.simd.f32x8.store_slice(e, mut slab, row_dst + j)
+            vsum = std.simd.f32x8.add(vsum, e)
+            j += 8
+        }
+        let sum: f32 = std.simd.f32x8.reduce_add(vsum)
         while j < cols {
             let e = std.f32.exp(slab[row_src + j] - row_max)
             slab[row_dst + j] = e
@@ -828,9 +883,17 @@ pub fn cpu_log_softmax_inner_f32(
             c += 1
         }
 
-        // Pass 2: sum exp(x - row_max)
-        let sum: f32 = 0.0
+        // Pass 2: SIMD sum exp(x - row_max)
+        let vmax_p2 = std.simd.f32x8.splat(row_max)
+        let vsum = std.simd.f32x8.splat(0.0)
         let j: u64 = 0
+        while j + 8 <= cols {
+            let v = std.simd.f32x8.load_slice(slab, row_src + j)
+            let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(v, vmax_p2))
+            vsum = std.simd.f32x8.add(vsum, e)
+            j += 8
+        }
+        let sum: f32 = std.simd.f32x8.reduce_add(vsum)
         while j < cols {
             sum += std.f32.exp(slab[row_src + j] - row_max)
             j += 1

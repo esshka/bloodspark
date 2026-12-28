@@ -597,7 +597,17 @@ priv fn vjp_silu_f32(
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
     let xb = x_span.base + xc.layout.offset
     let db = d_span.base + dc.layout.offset
+    let one = std.simd.f32x8.splat(1.0)
     let i: u64 = 0
+    while i + 8 <= n {
+        let xv = std.simd.f32x8.load_slice(pool.f32_slab, xb + i)
+        let dv = std.simd.f32x8.load_slice(pool.f32_slab, db + i)
+        let s = bloodspark.ops.activation.simd_sigmoid_f32x8(xv)
+        let inner = std.simd.f32x8.fma(xv, std.simd.f32x8.sub(one, s), one)
+        let grad = std.simd.f32x8.mul(dv, std.simd.f32x8.mul(s, inner))
+        std.simd.f32x8.store_slice(grad, mut pool.f32_slab, dst.base + i)
+        i += 8
+    }
     while i < n {
         let xv = pool.f32_slab[xb + i]
         let s = stable_sigmoid_f32(xv)
