@@ -134,6 +134,9 @@ flowchart LR
   G3_1 --> S3_1_2["S3.1.2: Pure-Blood MNIST MLP training, save & eval"]
   G3_1 --> S3_1_3["S3.1.3: [Test] G3.1 seam, deterministic replay & regression"]
   A3 --> G3_2["G3.2: [Bench] Suite vs NumPy, PyTorch, candle"]
+  G3_2 --> S3_2_1["S3.2.1: [Bench] Rust candle harness & 5-way micro/MLP"]
+  G3_2 --> S3_2_2["S3.2.2: [Bench] 4-way MNIST (Blood/PT/candle/NumPy)"]
+  G3_2 --> S3_2_3["S3.2.3: [Test] Final BENCHMARKS.md & repro gate"]
   A3 --> G3_3["G3.3: [Deploy] v0.1 Release (README, MIT, public)"]
   G3_3 --> MS4(["MS4: v0.1 Release Milestone + Sweep"])
   G3_3 -.-> N1["Next?: Conv2d & CIFAR-10 CNN"]
@@ -143,9 +146,9 @@ flowchart LR
   G3_3 -.-> N5["Next?: Lazy graph fusion & safetensors/GGUF"]
 
   %% ===== Status Classes =====
-  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,S2_7_4,G2_7,A2,MS3,U2_3_1,S3_1_1,S3_1_2,S3_1_3,G3_1 locked;
-  class A3,G3_2 active;
-  class G3_3 pending;
+  class A0,G0_1,S0_1_1,S0_1_2,S0_1_3,G0_2,S0_2_1,S0_2_2,S0_2_3,S0_2_4,G0_3,S0_3_1,S0_3_2,A1,G1_0,S1_1_1,S1_1_2,S1_1_3,S1_1_4,S1_1_4b,S1_1_5,G1_1,S1_2_1,S1_2_2,S1_2_3,S1_2_4,S1_2_5,S1_2_6,G1_2,S1_3_1,S1_3_2,S1_3_3,G1_3,MS1,G2_0,G2_1,S2_1_1,S2_1_2,S2_1_3,S2_1_4,G2_2,S2_2_1,S2_2_2,G2_3,S2_3_1,S2_3_2,S2_3_3,S2_3_4,G2_4,S2_4_1,S2_4_2,MS2,G2_5,S2_5_1,S2_5_2,S2_5_3,S2_5_4,G2_6,S2_6_1,S2_6_2,S2_6_3,S2_7_1,S2_7_2,S2_7_3,S2_7_4,G2_7,A2,MS3,U2_3_1,S3_1_1,S3_1_2,S3_1_3,G3_1,S3_2_1 locked;
+  class A3,G3_2,S3_2_2 active;
+  class S3_2_3,G3_3 pending;
   class MS4 milestone;
   class U1_1_4 blocked;
   class U1_1_4b,U1_1_4c,U1_2_1,U1_2_2,U1_2_3,U1_2_4,U1_2_5,U2_1_2,U2_1_3,U2_3_2,U2_3_3,U2_4_1,U2_5_2,UPR1,UPR2,UPR3,UPR4,UPR5,UPR6,UPR7,UPR8,UPR9,UPR10,N1,N2,N3,N4,N5 parked;
@@ -157,9 +160,9 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `U1_2_2` | `partial -> UPR3` | 8-wide `f32x8` poly `exp` cut `1,621 -> 512.85 µs` (`3.16×`, beats C/Rust); closing to PyTorch `92.6 µs` awaits in-reg bitcast | `UPR3` |
 | `U1_2_4` | `partial -> UPR3` | `4×` `relu` hit `38.24 µs` (🏆 #1); SIMD `softmax` cut `1,836 -> 627.8 µs` (`2.93×`, beats C/Rust/NumPy), remaining gap to PT `341.8 µs` is `exp` bitcast (`UPR3`) | `UPR3` |
-| `U1_2_1` | `partial -> UPR1` | `4×` unrolled `add_contig_262k` cut `135.6 -> 118.4 µs` (`1.15×`); remaining gap to C `71 µs` / PT `38 µs` suspected shared-slab aliasing/bounds checks (`UPR1`) or 1 MB cache-set conflict | `UPR1` |
+| `U1_2_1` | `partial -> UPR1` | `4×` unrolled `add_contig_262k` (`94.2 µs` vs `candle` `86.1 µs`, C `66.5 µs`, PT `73.5 µs`); remaining gap suspected shared-slab aliasing/bounds checks (`UPR1`) or 1 MB cache-set conflict | `UPR1` |
 | `U2_3_1` | `locked (S2.7.2)` | Fused gather-NLL `cross_entropy_indices` (0 one-hot slab, 1 tape node, 0-exp bwd) & 1-pass SIMD `mse_loss` (`mlp_train_b32_h64` `84.24 -> 80.14 µs` 🏆 #1) | `S2.7.2` |
-| `U1_2_5` | `deferred (post-v0.1)` | `6×16` FMA + L1 `B`-pack cut `matmul_512` `8,575 -> 4,455 µs` (`1.92×`, within 5% of PT MKL `4,250 µs`); closing last 5–7% needs `A`-panel packing + prefetch | `Arc 4` |
+| `U1_2_5` | `deferred (post-v0.1)` | `6×16` FMA + L1 `B`-pack cut `matmul_512` `8,575 -> 4,455 µs` (`1.92×`, within 5% of PT MKL `4,250 µs` and `9–13%` of `candle` `gemm`: `10.27` vs `8.89 µs` on `64`, `567` vs `513 µs` on `256`, `4,524` vs `4,039 µs` on `512`); closing gap needs `A`-panel packing + prefetch | `Arc 4` |
 | `U2_1_3` | `deferred (post-v0.1)` | Zero-copy `f32` `NT`/`TN` made `mlp_train_b32_h64` (`36.86 µs` 🏆 #1) & `mlp_train_b64_h128` (`176.87 µs` 🏆 #1); `mlp_bwd_b64_h128` (`311.7 µs` vs NP `141.5 µs`) still needs `f64` `NT`/`TN` + `U2_1_2` | `Arc 4` |
 | `U1_1_4` | `blocked (post-v0.1)` | Direct-slab `tensor_randn` (zero temp `Vec` via `pool_alloc_uninit`) | `UPR2` (`Vec.resize_uninit`) |
 | `U1_1_4b` | `deferred (post-v0.1)` | 2D cache-blocked tiled transpose fast-path in `contiguous()` — beat PyTorch `249 µs` | `Arc 4` |

@@ -8,6 +8,7 @@
 *.obj
 benchmarks/.venv/
 benchmarks/bin/
+benchmarks/candle/target/
 data/
 __pycache__/
 *.pyc
