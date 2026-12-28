@@ -108,7 +108,8 @@ pub fn simd_exp_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let buf: [u8; 32] = [0; 32]
     std.simd.i32x8.store(exp_bits, mut buf, 0)
     let pow2k = std.simd.f32x8.load(buf, 0)
-    std.simd.f32x8.mul(p, pow2k)
+    let res = std.simd.f32x8.mul(p, pow2k)
+    std.simd.f32x8.select(x == x, res, x)
 }
 
 pub fn cpu_exp_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, len: u64) {
