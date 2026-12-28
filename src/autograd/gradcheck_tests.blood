@@ -343,3 +343,21 @@ test "Mutant-VJP catch proof" {
         k += 1
     }
 }
+
+test "generic closure gradcheck_fn_f64 verifies arbitrary multi-op compositions" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 1024, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = default_config()
+    let x_data: [f64; 6] = [-1.2, -0.4, 0.3, 0.85, 1.4, -0.75]
+
+    let rep = gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 3], x_data, cfg, |mut p, mut t, x| {
+        let s = bloodspark.autograd.reduce_act.var_silu(mut p, mut t, x)?
+        let scaled = bloodspark.autograd.var_mul_scalar_f64(mut p, mut t, x, 0.25)?
+        let e = bloodspark.autograd.var_exp(mut p, mut t, scaled)?
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, s, e)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    })?
+    assert rep.passed == true
+    assert rep.max_abs_diff < 1e-8
+}
