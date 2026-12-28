@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""1:1 PyTorch oracle & baseline benchmark for Mirage's SkyNet, CloudNet, and TerrainNet.
+"""1:1 PyTorch oracle & baseline benchmark for Mirage v1 (SkyNet, CloudNet, TerrainNet).
 
-Imports the actual `SkyNet`, `CloudNet`, and `TerrainNet` classes directly from
-`../mirage/scripts/train_*.py`, shares bit-identical initial weights (`*_init.bspk`)
-with BloodSpark, and supports both:
+The Mirage v1 `SkyNet`, `CloudNet`, and `TerrainNet` architectures are frozen
+inline below so BloodSpark's benchmark is 100% self-contained and isolated from
+live edits in `../mirage`. Shares bit-identical initial weights (`*_init.bspk`)
+with BloodSpark and supports:
   - Lockstep exact-weight verification (`verify_model`, unshuffled N steps)
-  - Full training benchmark (`train_model`, matched initial weights & trajectory)
+  - Full training benchmark (`train_model`, matched initial weights)
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import math
 import struct
-import sys
 import time
-import types
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +22,74 @@ import torch
 import torch.nn as nn
 
 BLOODSPARK_ROOT = Path(__file__).resolve().parent.parent.parent
-MIRAGE_ROOT = BLOODSPARK_ROOT.parent / "mirage"
 DATA_DIR = BLOODSPARK_ROOT / "data" / "mirage"
+
+TERRAIN_OUTDOOR_COLS = (3, 4, 5, 8, 9, 11)
+TERRAIN_MAX_IRRAD = 4.0
+
+
+class SkyNet(nn.Module):
+    """Frozen Mirage v1 SkyNet: 6 -> 16 -> 16 -> 3 SiLU + Sigmoid MLP (435 params)."""
+
+    def __init__(self, hidden: int = 16) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(6, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 3),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class CloudNet(nn.Module):
+    """Frozen Mirage v1 CloudNet: 6 -> 12 -> 12 -> 3 SiLU + Sigmoid MLP (279 params)."""
+
+    def __init__(self, hidden: int = 12) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(6, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 3),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def gate_outdoor_features_torch(x: torch.Tensor) -> torch.Tensor:
+    sky = x[:, 7:8]
+    t = torch.clamp(sky / 0.05, 0.0, 1.0)
+    sky_gate = t * t * (3.0 - 2.0 * t)
+    out = x.clone()
+    out[:, list(TERRAIN_OUTDOOR_COLS)] = out[:, list(TERRAIN_OUTDOOR_COLS)] * sky_gate
+    return out
+
+
+class TerrainNet(nn.Module):
+    """Frozen Mirage v1 TerrainNet: 12 -> 24 -> 24 -> 3 SiLU + 4*sigmoid^2 MLP (987 params)."""
+
+    def __init__(self, h1: int = 24, h2: int = 24) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(12, h1),
+            nn.SiLU(),
+            nn.Linear(h1, h2),
+            nn.SiLU(),
+            nn.Linear(h2, 3),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xg = gate_outdoor_features_torch(x)
+        u = torch.sigmoid(self.net(xg))
+        return TERRAIN_MAX_IRRAD * (u * u)
 
 MODEL_KEYS = ("skynet", "cloudnet", "terrainnet")
 MODEL_DISPLAY = {
@@ -97,22 +161,6 @@ def write_bspk(path: Path, tensors: dict[str, np.ndarray]) -> None:
     tmp.replace(path)
 
 
-def _import_mirage(script: str, mod_name: str):
-    if "PIL" not in sys.modules:
-        pil = types.ModuleType("PIL")
-        pil.Image = types.SimpleNamespace()
-        pil.ImageDraw = types.SimpleNamespace()
-        pil.ImageFont = types.SimpleNamespace()
-        sys.modules["PIL"] = pil
-    path = MIRAGE_ROOT / "scripts" / script
-    scripts_dir = str(path.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _get_linear_layers(model: nn.Module) -> list[nn.Linear]:
@@ -142,19 +190,18 @@ def load_mlp_weights(model: nn.Module, path: Path) -> None:
 
 
 def ensure_init_weights(data_dir: Path = DATA_DIR, force: bool = False) -> None:
-    """Create deterministic PyTorch seed=42 initial checkpoints for all 3 Mirage models."""
+    """Create deterministic PyTorch seed=42 initial checkpoints for all 3 Mirage v1 models."""
     specs = [
-        ("skynet", "train_skynet.py", "mirage_skynet", lambda m: m.SkyNet(hidden=16)),
-        ("cloudnet", "train_cloudnet.py", "mirage_cloudnet", lambda m: m.CloudNet(hidden=12)),
-        ("terrainnet", "train_terrainnet.py", "mirage_terrainnet", lambda m: m.TerrainNet(h1=24, h2=24)),
+        ("skynet", lambda: SkyNet(hidden=16)),
+        ("cloudnet", lambda: CloudNet(hidden=12)),
+        ("terrainnet", lambda: TerrainNet(h1=24, h2=24)),
     ]
-    for key, script, mod_name, ctor in specs:
+    for key, ctor in specs:
         out_path = data_dir / f"{key}_init.bspk"
         if out_path.exists() and not force:
             continue
-        mod = _import_mirage(script, mod_name)
         torch.manual_seed(42)
-        model = ctor(mod)
+        model = ctor()
         write_bspk(out_path, dump_mlp_weights(model))
 
 
@@ -164,21 +211,18 @@ def psnr_from_mse(mse: float) -> float:
 
 def _build_model_and_data(model_key: str, data_dir: Path = DATA_DIR):
     if model_key == "skynet":
-        mod = _import_mirage("train_skynet.py", "mirage_skynet")
         d = read_bspk(data_dir / "skynet.bspk")
-        model = mod.SkyNet(hidden=16)
+        model = SkyNet(hidden=16)
         load_mlp_weights(model, data_dir / "skynet_init.bspk")
         return model, d
     if model_key == "cloudnet":
-        mod = _import_mirage("train_cloudnet.py", "mirage_cloudnet")
         d = read_bspk(data_dir / "cloudnet.bspk")
-        model = mod.CloudNet(hidden=12)
+        model = CloudNet(hidden=12)
         load_mlp_weights(model, data_dir / "cloudnet_init.bspk")
         return model, d
     if model_key == "terrainnet":
-        mod = _import_mirage("train_terrainnet.py", "mirage_terrainnet")
         d = read_bspk(data_dir / "terrainnet.bspk")
-        model = mod.TerrainNet(h1=24, h2=24)
+        model = TerrainNet(h1=24, h2=24)
         load_mlp_weights(model, data_dir / "terrainnet_init.bspk")
         return model, d
     raise ValueError(f"unknown model: {model_key}")

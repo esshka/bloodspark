@@ -12,14 +12,6 @@ namespace mirage_bench
 // Every warmed training step is compiler-enforced at `@budget(max_heap_allocs: 0)`.
 // ---------------------------------------------------------------------------
 
-priv fn clone_t(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
-    bloodspark.tensor.Tensor {
-        id: t.id,
-        dtype: t.dtype,
-        layout: bloodspark.autograd.layout_clone(t.layout),
-    }
-}
-
 priv fn load_init_mlp(
     mut pool: bloodspark.storage.StoragePool,
     path: str,
@@ -133,8 +125,6 @@ priv fn eval_mae_psnr(
 ) -> (f64, f64) fails {
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.layout.NonContiguousView,
     bloodspark.ops.matmul.MatmulShapeMismatch,
@@ -198,8 +188,6 @@ priv fn eval_terrainnet(
 ) -> (f64, f64) fails {
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
-    bloodspark.layout.RankOverflow,
-    bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.layout.NonContiguousView,
     bloodspark.ops.matmul.MatmulShapeMismatch,
@@ -246,7 +234,6 @@ priv fn skynet_step(
 ) -> f64 fails {
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -296,7 +283,6 @@ priv fn cloudnet_step(
     bloodspark.losses.InvalidLossDelta,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -353,7 +339,6 @@ priv fn terrainnet_step(
     bloodspark.losses.InvalidLossDelta,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -412,7 +397,6 @@ priv fn bench_skynet(data_dir: str, is_verify: bool, verify_steps: u64) needs { 
     bloodspark.io.PayloadOverflow,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -428,7 +412,7 @@ priv fn bench_skynet(data_dir: str, is_verify: bool, verify_steps: u64) needs { 
 } {
     let pool = bloodspark.pool_with_capacity(512, 16_000_000, 64)
     let tape = bloodspark.tape_with_capacity(256)
-    let grads = bloodspark.grad_store_new()
+    let grads = bloodspark.grad_store_with_capacity(128)
     let ckpt = bloodspark.load_checkpoint(mut pool, "${data_dir}/skynet.bspk")?
     let xt = bloodspark.checkpoint_get_tensor(ckpt, "X_train")?
     let yt = bloodspark.checkpoint_get_tensor(ckpt, "Y_train")?
@@ -459,12 +443,6 @@ priv fn bench_skynet(data_dir: str, is_verify: bool, verify_steps: u64) needs { 
     while idx < n_train {
         perm.push(idx)
         idx += 1
-    }
-    let g_warm: u64 = 0
-    while g_warm < 128 {
-        grads.grads.push(clone_t(bx_full))
-        grads.present.push(false)
-        g_warm += 1
     }
 
     if is_verify {
@@ -533,7 +511,6 @@ priv fn bench_cloudnet(data_dir: str, is_verify: bool, verify_steps: u64) needs 
     bloodspark.losses.InvalidLossDelta,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -549,7 +526,7 @@ priv fn bench_cloudnet(data_dir: str, is_verify: bool, verify_steps: u64) needs 
 } {
     let pool = bloodspark.pool_with_capacity(512, 8_000_000, 64)
     let tape = bloodspark.tape_with_capacity(256)
-    let grads = bloodspark.grad_store_new()
+    let grads = bloodspark.grad_store_with_capacity(128)
     let ckpt = bloodspark.load_checkpoint(mut pool, "${data_dir}/cloudnet.bspk")?
     let xt = bloodspark.checkpoint_get_tensor(ckpt, "X_train")?
     let yt = bloodspark.checkpoint_get_tensor(ckpt, "Y_train")?
@@ -584,12 +561,6 @@ priv fn bench_cloudnet(data_dir: str, is_verify: bool, verify_steps: u64) needs 
     while idx < n_train {
         perm.push(idx)
         idx += 1
-    }
-    let g_warm: u64 = 0
-    while g_warm < 128 {
-        grads.grads.push(clone_t(bx_full))
-        grads.present.push(false)
-        g_warm += 1
     }
 
     if is_verify {
@@ -662,7 +633,6 @@ priv fn bench_terrainnet(data_dir: str, is_verify: bool, verify_steps: u64) need
     bloodspark.losses.InvalidLossDelta,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
-    bloodspark.autograd.MissingGrad,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
     bloodspark.layout.RankOverflow,
@@ -678,7 +648,7 @@ priv fn bench_terrainnet(data_dir: str, is_verify: bool, verify_steps: u64) need
 } {
     let pool = bloodspark.pool_with_capacity(512, 8_000_000, 64)
     let tape = bloodspark.tape_with_capacity(256)
-    let grads = bloodspark.grad_store_new()
+    let grads = bloodspark.grad_store_with_capacity(128)
     let ckpt = bloodspark.load_checkpoint(mut pool, "${data_dir}/terrainnet.bspk")?
     let xt = bloodspark.checkpoint_get_tensor(ckpt, "X_train")?
     let yt = bloodspark.checkpoint_get_tensor(ckpt, "Y_train")?
@@ -712,12 +682,6 @@ priv fn bench_terrainnet(data_dir: str, is_verify: bool, verify_steps: u64) need
     while idx < n_train {
         perm.push(idx)
         idx += 1
-    }
-    let g_warm: u64 = 0
-    while g_warm < 128 {
-        grads.grads.push(clone_t(bx_full))
-        grads.present.push(false)
-        g_warm += 1
     }
 
     if is_verify {
@@ -776,7 +740,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let model = if args.len() > 1 { args[1] } else { "all" }
     let data_dir = if args.len() > 2 { args[2] } else { "data/mirage" }
     let verify_steps: u64 = if args.len() > 3 {
-        try { std.num.parse_u64(args[3])? } catch { _ => 10 }
+        try {
+            std.num.parse_u64(args[3])?
+        } catch {
+            std.Malformed => 10,
+            std.Overflow => 10,
+        }
     } else {
         10
     }

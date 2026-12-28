@@ -1,0 +1,320 @@
+namespace bloodspark.mirage_seam_tests
+
+// ---------------------------------------------------------------------------
+// S2.6.3: Gate 2.6 Mirage Checkpoint & Parity Seam Suite (T1–T4)
+//
+// Permanent regression proofs covering all three Mirage neural-shader loss &
+// architecture seams through the root `bloodspark.*` public surface:
+//   - T1: Compiler-enforced `@budget(max_heap_allocs: 0)` CloudNet training
+//         step using `grad_store_with_capacity` (zero dummy-push warmup).
+//   - T3: `f64` central finite-difference gradcheck (`< 1e-7`) on both
+//         CloudNet's broadcasted weighted `SmoothL1 + MSE` loss and
+//         TerrainNet's `4*sigmoid^2 -> log1p(4*x) -> Huber + 0.15*MSE` loss.
+//   - T4: Full `BSPK` checkpoint encode -> decode -> `checkpoint_get_linear`
+//         round-trip into a fresh `StoragePool` with bit-exact (`0.0` diff)
+//         `linear_eval` inference.
+// ---------------------------------------------------------------------------
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cloudnet_train_step_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    l3: bloodspark.nn.Linear,
+    bx: bloodspark.tensor.Tensor,
+    by: bloodspark.tensor.Tensor,
+    bw: bloodspark.tensor.Tensor,
+    step_mark: bloodspark.storage.StorageMark,
+) -> f64 fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let lv1 = bloodspark.linear_bind(mut tape, l1)
+    let lv2 = bloodspark.linear_bind(mut tape, l2)
+    let lv3 = bloodspark.linear_bind(mut tape, l3)
+    let x = bloodspark.tape_const(mut tape, bx)
+    let y = bloodspark.tape_const(mut tape, by)
+    let w = bloodspark.tape_const(mut tape, bw)
+    let z1 = bloodspark.linear_forward(mut pool, mut tape, lv1, x)?
+    let a1 = bloodspark.var_silu(mut pool, mut tape, z1)?
+    let z2 = bloodspark.linear_forward(mut pool, mut tape, lv2, a1)?
+    let a2 = bloodspark.var_silu(mut pool, mut tape, z2)?
+    let z3 = bloodspark.linear_forward(mut pool, mut tape, lv3, a2)?
+    let pred = bloodspark.var_sigmoid(mut pool, mut tape, z3)?
+    let diff = bloodspark.var_sub(mut pool, mut tape, pred, y)?
+    let mse_per = bloodspark.var_mul(mut pool, mut tape, diff, diff)?
+    let sl1_per = bloodspark.smooth_l1_loss_elementwise(mut pool, mut tape, pred, y, 0.015)?
+    let half_sl1 = bloodspark.var_mul_scalar_f32(mut pool, mut tape, sl1_per, 0.5)?
+    let half_mse = bloodspark.var_mul_scalar_f32(mut pool, mut tape, mse_per, 0.5)?
+    let comb = bloodspark.var_add(mut pool, mut tape, half_sl1, half_mse)?
+    let weighted = bloodspark.var_mul(mut pool, mut tape, comb, w)?
+    let loss = bloodspark.var_mean(mut pool, mut tape, weighted)?
+    let span = bloodspark.storage.pool_resolve_f32(pool, loss.tensor.id)?
+    let loss_val = pool.f32_slab[span.base + loss.tensor.layout.offset].to_f64()
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, step_mark)
+    loss_val
+}
+
+priv fn eval_cloudnet_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    l1: bloodspark.nn.Linear,
+    l2: bloodspark.nn.Linear,
+    l3: bloodspark.nn.Linear,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let h1 = bloodspark.silu(mut pool, bloodspark.linear_eval(mut pool, l1, x)?)?
+    let h2 = bloodspark.silu(mut pool, bloodspark.linear_eval(mut pool, l2, h1)?)?
+    bloodspark.sigmoid(mut pool, bloodspark.linear_eval(mut pool, l3, h2)?)?
+}
+
+test "s2_6_3_mirage_cloudnet_zero_alloc_and_checkpoint_seam" {
+    let pool = bloodspark.pool_with_capacity(256, 262_144, 64)
+    let tape = bloodspark.tape_with_capacity(256)
+    let grads = bloodspark.grad_store_with_capacity(128)
+
+    let (l1, l2, l3) = provide { bloodspark.rng.SeededRandom(42) } {
+        let a = bloodspark.linear_init_f32(mut pool, 6, 12)?
+        let b = bloodspark.linear_init_f32(mut pool, 12, 12)?
+        let c = bloodspark.linear_init_f32(mut pool, 12, 3)?
+        (a, b, c)
+    }
+
+    let cfg = bloodspark.optim.AdamWConfig {
+        lr: 1.0e-2,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1.0e-8,
+        weight_decay: 1.0e-5,
+    }
+    let opt = bloodspark.adamw_new(cfg)
+    bloodspark.adamw_add_linear(mut pool, mut opt, l1)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, l2)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, l3)?
+
+    let bx = bloodspark.from_slice_f32(mut pool, [4, 6], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6,
+        -0.3, 0.5, 0.2, -0.1, 0.4, -0.2,
+        0.7, 0.1, -0.4, 0.2, 0.3, 0.5,
+        -0.6, -0.3, 0.8, 0.1, -0.2, 0.4,
+    ])?
+    let by = bloodspark.from_slice_f32(mut pool, [4, 3], [
+        0.20, 0.30, 0.40,
+        0.50, 0.10, 0.60,
+        0.15, 0.45, 0.25,
+        0.70, 0.35, 0.20,
+    ])?
+    let bw = bloodspark.from_slice_f32(mut pool, [4, 1], [1.0, 1.5, 1.25, 1.5])?
+    let step_mark = bloodspark.pool_mark(pool)
+
+    let loss0 = cloudnet_train_step_f32(mut pool, mut tape, mut grads, mut opt, l1, l2, l3, bx, by, bw, step_mark)?
+    let last_loss = loss0
+    let s: u64 = 0
+    while s < 8 {
+        last_loss = cloudnet_train_step_f32(mut pool, mut tape, mut grads, mut opt, l1, l2, l3, bx, by, bw, step_mark)?
+        s += 1
+    }
+    assert last_loss < loss0
+
+    // Reference inference before checkpoint round-trip
+    let pred_before = eval_cloudnet_f32(mut pool, l1, l2, l3, bx)?
+    let before_s = bloodspark.data_f32(pool, pred_before)?
+
+    // Encode -> decode BSPK checkpoint into a brand new StoragePool
+    let ckpt_out = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_linear(mut ckpt_out, "l1", l1)
+    bloodspark.io.checkpoint_add_linear(mut ckpt_out, "l2", l2)
+    bloodspark.io.checkpoint_add_linear(mut ckpt_out, "l3", l3)
+    let encoded = bloodspark.io.encode_checkpoint(pool, ckpt_out)?
+
+    let pool2 = bloodspark.pool_with_capacity(128, 65_536, 64)
+    let ckpt_in = bloodspark.io.decode_checkpoint(mut pool2, encoded)?
+    let r1 = bloodspark.io.checkpoint_get_linear(ckpt_in, "l1")?
+    let r2 = bloodspark.io.checkpoint_get_linear(ckpt_in, "l2")?
+    let r3 = bloodspark.io.checkpoint_get_linear(ckpt_in, "l3")?
+    let bx2 = bloodspark.from_slice_f32(mut pool2, [4, 6], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6,
+        -0.3, 0.5, 0.2, -0.1, 0.4, -0.2,
+        0.7, 0.1, -0.4, 0.2, 0.3, 0.5,
+        -0.6, -0.3, 0.8, 0.1, -0.2, 0.4,
+    ])?
+    let pred_after = eval_cloudnet_f32(mut pool2, r1, r2, r3, bx2)?
+    let after_s = bloodspark.data_f32(pool2, pred_after)?
+    assert before_s.len() == after_s.len()
+    let i: u64 = 0
+    while i < before_s.len() {
+        assert before_s[i] == after_s[i]
+        i += 1
+    }
+}
+
+priv fn cloudnet_loss_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    z: bloodspark.autograd.Var,
+    y: bloodspark.autograd.Var,
+    w: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    let pred = bloodspark.var_sigmoid(mut pool, mut tape, z)?
+    let diff = bloodspark.var_sub(mut pool, mut tape, pred, y)?
+    let mse_per = bloodspark.var_mul(mut pool, mut tape, diff, diff)?
+    let sl1_per = bloodspark.smooth_l1_loss_elementwise(mut pool, mut tape, pred, y, 0.015)?
+    let half_sl1 = bloodspark.var_mul_scalar_f64(mut pool, mut tape, sl1_per, 0.5)?
+    let half_mse = bloodspark.var_mul_scalar_f64(mut pool, mut tape, mse_per, 0.5)?
+    let comb = bloodspark.var_add(mut pool, mut tape, half_sl1, half_mse)?
+    let weighted = bloodspark.var_mul(mut pool, mut tape, comb, w)?
+    bloodspark.var_mean(mut pool, mut tape, weighted)?
+}
+
+priv fn terrainnet_loss_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    z: bloodspark.autograd.Var,
+    y: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.losses.InvalidLossDelta,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.ops.reduce.EmptyReduction,
+} {
+    let u = bloodspark.var_sigmoid(mut pool, mut tape, z)?
+    let u2 = bloodspark.var_mul(mut pool, mut tape, u, u)?
+    let pred = bloodspark.var_mul_scalar_f64(mut pool, mut tape, u2, 4.0)?
+    let p4 = bloodspark.var_mul_scalar_f64(mut pool, mut tape, pred, 4.0)?
+    let p4_1 = bloodspark.var_add_scalar_f64(mut pool, mut tape, p4, 1.0)?
+    let lp = bloodspark.var_log(mut pool, mut tape, p4_1)?
+    let t4 = bloodspark.var_mul_scalar_f64(mut pool, mut tape, y, 4.0)?
+    let t4_1 = bloodspark.var_add_scalar_f64(mut pool, mut tape, t4, 1.0)?
+    let lt = bloodspark.var_log(mut pool, mut tape, t4_1)?
+    let h_loss = bloodspark.huber_loss(mut pool, mut tape, lp, lt, 0.15)?
+    let m_loss = bloodspark.mse_loss(mut pool, mut tape, pred, y)?
+    let m_scaled = bloodspark.var_mul_scalar_f64(mut pool, mut tape, m_loss, 0.15)?
+    bloodspark.var_add(mut pool, mut tape, h_loss, m_scaled)?
+}
+
+test "s2_6_3_mirage_cloudnet_and_terrainnet_f64_gradcheck" {
+    let pool = bloodspark.pool_with_capacity(256, 64, 65_536)
+    let z_t = bloodspark.from_slice_f64(mut pool, [2, 3], [0.25, -0.60, 0.85, -0.15, 0.40, -0.90])?
+    let y_t = bloodspark.from_slice_f64(mut pool, [2, 3], [0.20, 0.35, 0.72, 0.48, 0.62, 0.18])?
+    let w_t = bloodspark.from_slice_f64(mut pool, [2, 1], [1.0, 1.5])?
+    let mark = bloodspark.pool_mark(pool)
+    let eps: f64 = 1.0e-6
+
+    // 1. CloudNet weighted SmoothL1 + MSE gradcheck
+    let tape = bloodspark.tape_with_capacity(128)
+    let z_v = bloodspark.tape_param(mut tape, z_t)
+    let y_v = bloodspark.tape_const(mut tape, y_t)
+    let w_v = bloodspark.tape_const(mut tape, w_t)
+    let loss_c = cloudnet_loss_f64(mut pool, mut tape, z_v, y_v, w_v)?
+    let grads_c = bloodspark.tape_backward(mut pool, tape, loss_c)?
+    let dz_c = bloodspark.autograd.grad_of(grads_c, z_v)?
+    let dz_c_s = bloodspark.data_f64(pool, dz_c)?
+    let analytic_c = Vec.with_capacity<f64>(6)
+    let k: u64 = 0
+    while k < 6 {
+        analytic_c.push(dz_c_s[k])
+        k += 1
+    }
+    bloodspark.pool_reset(mut pool, mark)
+
+    let z_span = bloodspark.storage.pool_resolve_f64(pool, z_t.id)?
+    let i: u64 = 0
+    while i < 6 {
+        let orig = pool.f64_slab[z_span.base + i]
+        pool.f64_slab[z_span.base + i] = orig + eps
+        bloodspark.tape_reset(mut tape)
+        let zp_c = bloodspark.tape_const(mut tape, z_t)
+        let yp_c = bloodspark.tape_const(mut tape, y_t)
+        let wp_c = bloodspark.tape_const(mut tape, w_t)
+        let lp_v = cloudnet_loss_f64(mut pool, mut tape, zp_c, yp_c, wp_c)?
+        let lp_s = bloodspark.data_f64(pool, lp_v.tensor)?[0]
+        bloodspark.pool_reset(mut pool, mark)
+
+        pool.f64_slab[z_span.base + i] = orig - eps
+        bloodspark.tape_reset(mut tape)
+        let zm_c = bloodspark.tape_const(mut tape, z_t)
+        let ym_c = bloodspark.tape_const(mut tape, y_t)
+        let wm_c = bloodspark.tape_const(mut tape, w_t)
+        let lm_v = cloudnet_loss_f64(mut pool, mut tape, zm_c, ym_c, wm_c)?
+        let lm_s = bloodspark.data_f64(pool, lm_v.tensor)?[0]
+        bloodspark.pool_reset(mut pool, mark)
+        pool.f64_slab[z_span.base + i] = orig
+
+        let fd = (lp_s - lm_s) / (2.0 * eps)
+        assert abs_f64(analytic_c[i] - fd) < 1.0e-7
+        i += 1
+    }
+
+    // 2. TerrainNet 4*sigmoid^2 + log1p(4*x) Huber + 0.15*MSE gradcheck
+    bloodspark.tape_reset(mut tape)
+    let z_v2 = bloodspark.tape_param(mut tape, z_t)
+    let y_v2 = bloodspark.tape_const(mut tape, y_t)
+    let loss_t = terrainnet_loss_f64(mut pool, mut tape, z_v2, y_v2)?
+    let grads_t = bloodspark.tape_backward(mut pool, tape, loss_t)?
+    let dz_t = bloodspark.autograd.grad_of(grads_t, z_v2)?
+    let dz_t_s = bloodspark.data_f64(pool, dz_t)?
+    let analytic_t = Vec.with_capacity<f64>(6)
+    let k2: u64 = 0
+    while k2 < 6 {
+        analytic_t.push(dz_t_s[k2])
+        k2 += 1
+    }
+    bloodspark.pool_reset(mut pool, mark)
+
+    let j: u64 = 0
+    while j < 6 {
+        let orig = pool.f64_slab[z_span.base + j]
+        pool.f64_slab[z_span.base + j] = orig + eps
+        bloodspark.tape_reset(mut tape)
+        let zp_t = bloodspark.tape_const(mut tape, z_t)
+        let yp_t = bloodspark.tape_const(mut tape, y_t)
+        let lp_v = terrainnet_loss_f64(mut pool, mut tape, zp_t, yp_t)?
+        let lp_s = bloodspark.data_f64(pool, lp_v.tensor)?[0]
+        bloodspark.pool_reset(mut pool, mark)
+
+        pool.f64_slab[z_span.base + j] = orig - eps
+        bloodspark.tape_reset(mut tape)
+        let zm_t = bloodspark.tape_const(mut tape, z_t)
+        let ym_t = bloodspark.tape_const(mut tape, y_t)
+        let lm_v = terrainnet_loss_f64(mut pool, mut tape, zm_t, ym_t)?
+        let lm_s = bloodspark.data_f64(pool, lm_v.tensor)?[0]
+        bloodspark.pool_reset(mut pool, mark)
+        pool.f64_slab[z_span.base + j] = orig
+
+        let fd = (lp_s - lm_s) / (2.0 * eps)
+        assert abs_f64(analytic_t[j] - fd) < 1.0e-7
+        j += 1
+    }
+}
