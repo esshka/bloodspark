@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Deterministic release & Blood-toolchain verification gate for BloodSpark.
+#
+# Runs the same 5 checks locally, in CI, and during Blood compiler upgrades:
+#   [1/5] blood check + blood lint (0 findings)
+#   [2/5] blood test --release (full T1-T4 suite)
+#   [3/5] runnable example smoke (examples/regression.blood)
+#   [4/5] external consumer smoke test (fresh temp Blood package depending on bloodspark)
+#   [5/5] public repo hygiene & private-leak guard
+#
+# Optional flags:
+#   --with-bench    Also run parity-gated G2.3 MLP training micro-benchmark
+#   --skip-hygiene  Skip check [5/5] (for pre-untrack local runs only)
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BLOOD="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
+if [ ! -x "$BLOOD" ]; then
+  BLOOD="$(command -v blood)"
+fi
+
+WITH_BENCH=0
+SKIP_HYGIENE=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-bench) WITH_BENCH=1 ;;
+    --skip-hygiene) SKIP_HYGIENE=1 ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown flag: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+cd "$ROOT"
+
+echo "=== BloodSpark Deterministic Release Gate ==="
+echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
+echo "Root     : $ROOT"
+echo ""
+
+echo "[1/5] blood check && blood lint ..."
+"$BLOOD" check
+"$BLOOD" lint
+
+echo ""
+echo "[2/5] blood test --release ..."
+"$BLOOD" test --release
+
+echo ""
+echo "[3/5] Runnable example smoke (bloodspark_examples.regression.main) ..."
+"$BLOOD" run bloodspark_examples.regression.main --release >/dev/null
+echo "ok: regression example converged & replayed bit-exact"
+
+echo ""
+echo "[4/5] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+HEAD_REV="$(git rev-parse HEAD)"
+
+cat > "$TMP_DIR/package.blood" <<EOF
+Package {
+    name: "bloodspark_consumer_smoke"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodspark", source: .Git { url: "file://$ROOT", rev: "$HEAD_REV" }, caps: [.Fs, .Random] }
+    ]
+}
+EOF
+
+cat > "$TMP_DIR/main.blood" <<'EOF'
+namespace bloodspark_consumer_smoke
+
+@budget(max_heap_allocs: 0)
+priv fn one_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.Linear,
+    x_t: bloodspark.tensor.Tensor,
+    y_t: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let x = bloodspark.tape_const(mut tape, x_t)
+    let y = bloodspark.tape_const(mut tape, y_t)
+    let lv = bloodspark.linear_bind(mut tape, layer)
+    let pred = bloodspark.linear_forward(mut pool, mut tape, lv, x)?
+    let loss = bloodspark.mse_loss(mut pool, mut tape, pred, y)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, mark)
+    val
+}
+
+test "external consumer smoke: flat bloodspark.* API + 0-alloc step" {
+    assert bloodspark.version() == "0.1.0"
+    let pool = bloodspark.pool_with_capacity(64, 4096, 256)
+    let tape = bloodspark.tape_with_capacity(32)
+    let grads = bloodspark.grad_store_with_capacity(32)
+    let layer = provide { bloodspark.rng.SeededRandom(7) } {
+        bloodspark.linear_init_f32(mut pool, 2, 1)?
+    }
+    let opt = bloodspark.adamw_new(bloodspark.adamw_default(0.05))
+    bloodspark.adamw_add_linear(mut pool, mut opt, layer)?
+    let x = bloodspark.from_slice_f32(mut pool, [2, 2], [1.0, 2.0, -1.0, 0.5])?
+    let y = bloodspark.from_slice_f32(mut pool, [2, 1], [3.0, -0.5])?
+    let mark = bloodspark.pool_mark(pool)
+    let l0 = one_step(mut pool, mut tape, mut grads, mut opt, layer, x, y, mark)?
+    let l1 = one_step(mut pool, mut tape, mut grads, mut opt, layer, x, y, mark)?
+    assert l1 < l0
+}
+EOF
+
+(cd "$TMP_DIR" && "$BLOOD" pkg lock && "$BLOOD" check && "$BLOOD" test --release)
+echo "ok: external consumer fetched via .Git, compiled & passed"
+
+echo ""
+if [ "$SKIP_HYGIENE" -eq 1 ]; then
+  echo "[5/5] Public hygiene check skipped (--skip-hygiene)"
+else
+  echo "[5/5] Public repo hygiene & private-leak guard ..."
+  BAD=0
+  for f in AGENTS.md BLUEPRINT.md BLUEPRINT.html SCRATCHPAD.md; do
+    if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+      echo "ERROR: local-only file is still tracked in git: $f" >&2
+      BAD=1
+    fi
+  done
+  if git grep -En '/home/[a-zA-Z0-9._-]+/(dev|Users|Documents)' -- ':!scripts/verify_release.sh' >/dev/null 2>&1; then
+    echo "ERROR: private local path found in tracked files:" >&2
+    git grep -En '/home/[a-zA-Z0-9._-]+/(dev|Users|Documents)' -- ':!scripts/verify_release.sh' >&2
+    BAD=1
+  fi
+  if [ "$BAD" -ne 0 ]; then
+    exit 1
+  fi
+  echo "ok: zero local-only files or private paths tracked"
+fi
+
+if [ "$WITH_BENCH" -eq 1 ]; then
+  echo ""
+  echo "[bonus] Running parity-gated G2.3 MLP training benchmark ..."
+  "$ROOT/benchmarks/.venv/bin/python" "$ROOT/benchmarks/run.py" --gate G2.3
+fi
+
+echo ""
+echo "=== ALL RELEASE CHECKS PASSED ==="
