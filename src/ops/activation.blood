@@ -316,8 +316,41 @@ pub fn cpu_sigmoid_strided_f64(
 // CPU Kernels: Tanh (contiguous + strided)
 // ---------------------------------------------------------------------------
 
+// 8-wide `tanh(x) = x * P(x^2) / Q(x^2)`, at most 6 ulp from `std.f32.tanh` (checked on every `f32`).
+//
+// `P` and `Q` are a minimax fit on `[0, 9.02]`. Their constant terms are 1, so small and signed-zero inputs
+// return unchanged. `tanh` rounds to 1 above 9.011, so larger inputs clamp. The last clamp keeps `|y| <= 1`,
+// which `vjp_tanh` needs for `1 - y^2 >= 0`.
+pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let xc = std.simd.f32x8.clamp(x, -9.02, 9.02)
+    let t = std.simd.f32x8.mul(xc, xc)
+    let p = std.simd.f32x8.fma(t, std.simd.f32x8.splat(1.3384206631883444e-8), std.simd.f32x8.splat(2.0635763576137833e-5))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(3.4974543377757072e-3))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(1.338268518447876e-1))
+    let p = std.simd.f32x8.fma(t, p, one)
+    let q = std.simd.f32x8.fma(t, std.simd.f32x8.splat(7.790215477143647e-7), std.simd.f32x8.splat(3.2885116524994373e-4))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(2.5884348899126053e-2))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(4.6716004610061646e-1))
+    let q = std.simd.f32x8.fma(t, q, one)
+    let y = std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(xc, p), q), -1.0, 1.0)
+    std.simd.f32x8.select(x == x, y, x)
+}
+
 pub fn cpu_tanh_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
     let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(v0), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(v1), mut slab, dst_off + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(v), mut slab, dst_off + i)
+        i += 8
+    }
     while i < n {
         slab[dst_off + i] = std.f32.tanh(slab[src_off + i])
         i += 1

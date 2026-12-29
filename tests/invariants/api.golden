@@ -419,6 +419,7 @@ src/ops/activation.blood :: pub fn cpu_tanh_strided_f64( mut slab: [f64], src_ba
 src/ops/activation.blood :: pub fn scalar_sigmoid_f32(x: f32) -> f32
 src/ops/activation.blood :: pub fn scalar_sigmoid_f64(x: f64) -> f64
 src/ops/activation.blood :: pub fn simd_sigmoid_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
+src/ops/activation.blood :: pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
 src/ops/activation.blood :: pub fn tensor_log_softmax( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, axis: u64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, }
 src/ops/activation.blood :: pub fn tensor_relu( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/ops/activation.blood :: pub fn tensor_sigmoid( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
