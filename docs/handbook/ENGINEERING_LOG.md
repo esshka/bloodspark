@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-29 — `f32` `tanh`: Late Saturation & Layout-Independent Results
+- `simd_tanh_f32x8` returned `1` for some inputs just below `9.011`, where `std.f32.tanh` is still below `1`, so `1 - y^2` in `vjp_tanh` became `0` too early. It now returns `±1` only where `std.f32.tanh` also rounds to `±1` (checked on every `f32` from `0` to `10.5`; the error stays at most `6 ulp`).
+- Scalar tails and strided `f32` views now use the same kernel through `scalar_tanh_f32`, so one value gives the same bits in every layout. A transposed `256x128` view went from `196 µs` to `91 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
+- Made `simd_tanh_f32x8` private and refreshed `tests/invariants/api.golden` (`484 pub fns`).
+
 ### 2026-12-29 — SIMD `f32` `tanh` Kernel
 - Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Non-unit-stride views, scalar tails, and `f64` still use the `std` functions (unit-inner-stride rows route through `cpu_tanh_contig_f32`).
 - `tanh` on `256x128` `f32` went from `222 µs` to `18 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
