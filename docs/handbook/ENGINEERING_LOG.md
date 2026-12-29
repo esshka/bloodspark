@@ -7,10 +7,9 @@
 ## Log
 
 ### 2026-12-29 — SIMD `f32` `tanh` Kernel
-- Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Strided views, scalar tails, and `f64` still use the `std` functions.
-- `tanh` on `256x128` `f32` went from `222 µs` to `18 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
-- The error is at most `6 ulp` against `std.f32.tanh` over all finite `f32` inputs. The kernel is odd, keeps `|y| <= 1` so that `1 - y^2` in `vjp_tanh` stays non-negative, and preserves `NaN`, `±inf`, and `±0.0`.
-- Refreshed `tests/invariants/api.golden` (`485 pub fns`).
+- Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`. All `f32` `tanh` paths use it: contiguous data, scalar tails, and strided views, so the result does not depend on the layout. `f64` still uses `std.f64.tanh`.
+- `tanh` on `256x128` `f32` went from `186 µs` to `22 µs`, and on its transposed view from `196 µs` to `91 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
+- The error is at most `6 ulp` against `std.f32.tanh` over all finite `f32` inputs. The result is `±1` only where `std.f32.tanh` also rounds to `±1`, so the gradient `1 - y^2` does not vanish early. The kernel is odd and preserves `NaN`, `±inf`, and `±0.0`.
 
 ### 2026-12-29 — BloodSpark Sourcery Review Configuration & Governance CI Hardening
 - Added `.sourcery.yaml` (verified v1 schema: `ignore` list for generated/auto-managed files, `rule_settings`, and `github` config) and `SOURCERY.md` encoding BloodSpark's domain review-rule packs (core/memory invariants, external `.Git` consumer hygiene, numerical/testing, formal spec sync, governance/packaging/Release-Please changelog, and benchmarks/scripts).
