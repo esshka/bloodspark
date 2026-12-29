@@ -3,6 +3,13 @@
 All notable changes to **BloodSpark** are documented in this file.
 This project follows pre-`1.0` [Semantic Versioning](https://semver.org/) (`0.MINOR.PATCH`).
 
+## [0.1.3](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.2...v0.1.3) (2026-12-29)
+
+
+### Features
+
+* **formal:** add op-laws, Z3 layout proofs, Quint models & fix generational bugs ([#15](https://github.com/gl00mt1t4n/bloodspark/issues/15)) ([5b9b324](https://github.com/gl00mt1t4n/bloodspark/commit/5b9b3240c20dcee715500122717a4f92572374f7))
+
 ## [0.1.2](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.1...v0.1.2) (2026-12-29)
 
 
