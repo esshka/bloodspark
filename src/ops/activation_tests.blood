@@ -500,3 +500,67 @@ test "relu propagates NaN on contiguous SIMD/tail and strided f32 and f64" {
     assert bloodspark.tensor.tensor_get_f64(pool, rt64, [0, 0])? == 0.0
     assert bloodspark.tensor.tensor_get_f64(pool, rt64, [2, 0])? == 3.0
 }
+
+test "simd_tanh_f32x8 accuracy (< 1e-6 rel), oddness, |y| <= 1, and edge inputs" {
+    // 1. Dense sweep over [-10, 10] (4096 points)
+    let src: [f32; 8] = [0.0; 8]
+    let dst: [f32; 8] = [0.0; 8]
+    let neg: [f32; 8] = [0.0; 8]
+    let max_rel: f32 = 0.0
+    let odd = true
+    let bounded = true
+    let i: u64 = 0
+    while i < 4096 {
+        let j: u64 = 0
+        while j < 8 {
+            src[j] = -10.0 + ((i + j).to_f32() / 4095.0) * 20.0
+            j += 1
+        }
+        let v = std.simd.f32x8.load_slice(src, 0)
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(v), mut dst, 0)
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(std.simd.f32x8.neg(v)), mut neg, 0)
+        let k: u64 = 0
+        while k < 8 {
+            let want = std.f32.tanh(src[k])
+            let rel = std.f32.abs(dst[k] - want) / std.f32.max(std.f32.abs(want), 1.0e-37)
+            max_rel = std.f32.max(max_rel, rel)
+            odd = odd && neg[k] == -dst[k]
+            bounded = bounded && std.f32.abs(dst[k]) <= 1.0
+            k += 1
+        }
+        i += 8
+    }
+    assert max_rel < 1.0e-6
+    assert odd
+    assert bounded
+
+    // 2. Saturation, infinities, NaN, signed zero, and a subnormal
+    let tiny = std.f32.from_bits(1)
+    let edges: [f32; 8] = [-1000.0, 9.02, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN, -0.0, 0.0, tiny]
+    std.simd.f32x8.store_slice(simd_tanh_f32x8(std.simd.f32x8.load_slice(edges, 0)), mut dst, 0)
+    assert dst[0] == -1.0 && dst[1] == 1.0 && dst[2] == 1.0 && dst[3] == -1.0
+    assert std.f32.is_nan(dst[4])
+    assert dst[5].to_bits() == edges[5].to_bits() && dst[6].to_bits() == 0
+    assert dst[7] == tiny
+}
+
+test "cpu_tanh_contig_f32 covers the 16-wide, 8-wide, and scalar parts and writes only its range" {
+    let len: u64 = 0
+    while len <= 40 {
+        let slab: [f32; 128] = [7.0; 128]
+        let i: u64 = 0
+        while i < len {
+            slab[3 + i] = (i.to_f32() - 15.0) * 0.37
+            i += 1
+        }
+        cpu_tanh_contig_f32(mut slab, 3, 67, len)
+        let ok = slab[66] == 7.0 && slab[67 + len] == 7.0
+        let j: u64 = 0
+        while j < len {
+            ok = ok && approx_f32(slab[67 + j], std.f32.tanh(slab[3 + j]), 1e-6)
+            j += 1
+        }
+        assert ok
+        len += 1
+    }
+}

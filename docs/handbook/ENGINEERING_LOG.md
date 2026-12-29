@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2026-12-29 — SIMD `f32` `tanh` Kernel
+- Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Strided views, scalar tails, and `f64` still use the `std` functions.
+- `tanh` on `256x128` `f32` went from `222 µs` to `18 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
+- The error is at most `6 ulp` against `std.f32.tanh` over all finite `f32` inputs. The kernel is odd, keeps `|y| <= 1` so that `1 - y^2` in `vjp_tanh` stays non-negative, and preserves `NaN`, `±inf`, and `±0.0`.
+- Refreshed `tests/invariants/api.golden` (`485 pub fns`).
+
 ### 2026-12-29 — BloodSpark Sourcery Review Configuration & Governance CI Hardening
 - Added `.sourcery.yaml` (verified v1 schema: `ignore` list for generated/auto-managed files, `rule_settings`, and `github` config) and `SOURCERY.md` encoding BloodSpark's domain review-rule packs (core/memory invariants, external `.Git` consumer hygiene, numerical/testing, formal spec sync, governance/packaging/Release-Please changelog, and benchmarks/scripts).
 - Added `scripts/check_toolchain_sync.py` and wired it into `scripts/verify_release.sh` step `[6/7]` alongside `scripts/check_version_sync.py`; tightened step `[7/7]` private-path guard to catch any `/home/<user>/` or `/Users/<user>/` paths in tracked files without flagging generic doc placeholders like `/home/...`.
