@@ -1,12 +1,12 @@
 # Roadmap & Current Limitations
 
-BloodSpark `v0.1.0` is a single-threaded CPU tensor and MLP library written in pure Blood. It demonstrates arena-allocated `@budget(max_heap_allocs: 0)` training loops, explicit `needs` / `fails` effects, and `std.simd` AVX2 kernels on dense workloads — not feature parity with mature deep learning frameworks.
+BloodSpark `v0.1.2` is a pre-`1.0` single-threaded CPU tensor and MLP library written in pure Blood. It demonstrates arena-allocated `@budget(max_heap_allocs: 0)` training loops, explicit `needs` / `fails` effects, and `std.simd` AVX2 kernels on dense workloads — not feature parity with mature deep learning frameworks.
 
-This document outlines what `v0.1.0` implements, what it does not support yet, where other engines outperform it today, and planned milestones.
+This document outlines what `v0.1.2` implements, what it does not support yet, where other engines outperform it today, and planned milestones.
 
 ---
 
-## 1. Implemented in `v0.1.0`
+## 1. Implemented in `v0.1.2`
 
 | Area | Scope |
 | :--- | :--- |
@@ -45,14 +45,17 @@ Every micro-benchmark where BloodSpark trails C, Rust, `candle`, NumPy, or PyTor
 
 ## 4. Planned Milestones
 
-### `v0.2` — Kernel Closure & Vision (`Conv2d`)
+For the full CI-verified PyTorch surface ledger (exact `SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED` status and missing kwargs), see [`docs/COVERAGE.md`](./COVERAGE.md).
+
+### `v0.2` — Attention, Transformers, Multi-Core CPU & `safetensors`
+- Normalization (`RMSNorm`, `LayerNorm`), `GELU`, `Embedding`, causal masking (`triu`/`tril`/`masked_fill`), `cat`, `clip_grad_norm`, composable `MultiHeadAttention`, and Pre-Norm `TransformerBlock`.
+- End-to-end pure-Blood proofs: Vision Transformer (ViT) on MNIST and Tiny Character GPT.
+- `Storage` / `DType` / `Device` seam, multi-core CPU backend dispatch via Blood task pools, and native `safetensors` reader/writer.
+
+### `v0.3` — Vision (`Conv2d`), Kernel Closure & Low Precision
+- `Conv1d`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `BatchNorm2d`, `Dropout`, `pad`, `RoPE` / `GQA`, and a pure-Blood CIFAR-10 CNN example.
 - Full BLIS `A`-panel packing, `f64` transposed GEMM fast paths, cache-blocked 2D transpose, fused `Linear` GEMM + bias epilogue, and 1-pass `vjp_softmax`.
-- `cat`, `stack`, `pad`, `Conv2d`, `MaxPool2d`, `BatchNorm2d`, `Dropout`, and a pure-Blood CIFAR-10 CNN example.
+- Low-precision & integer dtypes (`f16` / `bf16` / `int8` / `int64` / `bool`).
 
-### `v0.3` — Sequence Models & `safetensors`
-- `Embedding`, `LayerNorm`, `RMSNorm`, `GELU`, causal masking, and tiled CPU scaled dot-product attention.
-- Small GPT-style language model example and a native `safetensors` reader/writer.
-
-### `v0.4` — Multi-Core CPU, GPU & Low Precision
-- Parallel CPU execution via Blood's structured task pools behind the compute backend boundary.
-- Experimental GPU backend via Blood's `pkg/gpu` and `f16` / `bf16` / `int8` storage support.
+### `v0.4` — GPU Backend & Graph Fusion
+- Experimental GPU backend via Blood's `pkg/gpu`, `GGUF`/`ONNX` interop, and lazy operator fusion.

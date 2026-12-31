@@ -577,7 +577,8 @@ test "cpu_tanh_contig_f32 covers the 16-wide, 8-wide, and scalar parts and write
         let ok = slab[66] == 7.0 && slab[67 + len] == 7.0
         let j: u64 = 0
         while j < len {
-            ok = ok && slab[67 + j] == scalar_tanh_f32(slab[3 + j])
+            let want = std.simd.f32x8.lane(simd_tanh_f32x8(std.simd.f32x8.splat(slab[3 + j])), 0)
+            ok = ok && slab[67 + j] == want
             j += 1
         }
         assert ok
@@ -615,4 +616,421 @@ test "f32 tanh gives the same bits for contiguous, transposed, stepped, and row-
         }
         r += 1
     }
+}
+
+test "softmax and log_softmax propagate NaN from SIMD lane 0, middle lane, and scalar tail (f32 cols=10, 16)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // Rows 0..2 each hold one NaN (lane 0, middle lane, scalar tail or last lane); row 3 is finite.
+    let x10 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 10],
+        [
+            std.f32.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+            0.0, 1.0, 2.0, 3.0, std.f32.NAN, 5.0, 6.0, 7.0, 8.0, 9.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, std.f32.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+        ],
+    )?
+    let sm10 = tensor_softmax(mut pool, x10, 1)?
+    let lsm10 = tensor_log_softmax(mut pool, x10, 1)?
+    let s10 = bloodspark.tensor.tensor_data_f32(pool, sm10)?
+    let l10 = bloodspark.tensor.tensor_data_f32(pool, lsm10)?
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 10 {
+            if r < 3 {
+                assert s10[r * 10 + c] != s10[r * 10 + c]
+                assert l10[r * 10 + c] != l10[r * 10 + c]
+            } else {
+                assert s10[r * 10 + c] - s10[r * 10 + c] == 0.0
+                assert l10[r * 10 + c] - l10[r * 10 + c] == 0.0
+            }
+            c += 1
+        }
+        r += 1
+    }
+
+    let x16 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 16],
+        [
+            std.f32.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, std.f32.NAN, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, std.f32.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        ],
+    )?
+    let sm16 = tensor_softmax(mut pool, x16, 1)?
+    let lsm16 = tensor_log_softmax(mut pool, x16, 1)?
+    let s16 = bloodspark.tensor.tensor_data_f32(pool, sm16)?
+    let l16 = bloodspark.tensor.tensor_data_f32(pool, lsm16)?
+    let r16: u64 = 0
+    while r16 < 4 {
+        let c: u64 = 0
+        while c < 16 {
+            if r16 < 3 {
+                assert s16[r16 * 16 + c] != s16[r16 * 16 + c]
+                assert l16[r16 * 16 + c] != l16[r16 * 16 + c]
+            } else {
+                assert s16[r16 * 16 + c] - s16[r16 * 16 + c] == 0.0
+                assert l16[r16 * 16 + c] - l16[r16 * 16 + c] == 0.0
+            }
+            c += 1
+        }
+        r16 += 1
+    }
+}
+
+test "softmax and log_softmax propagate NaN from SIMD lane 0, middle lane, and scalar tail (f64 cols=6, 8)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    let x6 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 6],
+        [
+            std.f64.NAN, 1.0, 2.0, 3.0, 4.0, 5.0,
+            0.0, 1.0, std.f64.NAN, 3.0, 4.0, 5.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, std.f64.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+        ],
+    )?
+    let sm6 = tensor_softmax(mut pool, x6, 1)?
+    let lsm6 = tensor_log_softmax(mut pool, x6, 1)?
+    let s6 = bloodspark.tensor.tensor_data_f64(pool, sm6)?
+    let l6 = bloodspark.tensor.tensor_data_f64(pool, lsm6)?
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 6 {
+            if r < 3 {
+                assert s6[r * 6 + c] != s6[r * 6 + c]
+                assert l6[r * 6 + c] != l6[r * 6 + c]
+            } else {
+                assert s6[r * 6 + c] - s6[r * 6 + c] == 0.0
+                assert l6[r * 6 + c] - l6[r * 6 + c] == 0.0
+            }
+            c += 1
+        }
+        r += 1
+    }
+
+    let x8 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 8],
+        [
+            std.f64.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+            0.0, 1.0, std.f64.NAN, 3.0, 4.0, 5.0, 6.0, 7.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f64.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+        ],
+    )?
+    let sm8 = tensor_softmax(mut pool, x8, 1)?
+    let lsm8 = tensor_log_softmax(mut pool, x8, 1)?
+    let s8 = bloodspark.tensor.tensor_data_f64(pool, sm8)?
+    let l8 = bloodspark.tensor.tensor_data_f64(pool, lsm8)?
+    let r8: u64 = 0
+    while r8 < 4 {
+        let c: u64 = 0
+        while c < 8 {
+            if r8 < 3 {
+                assert s8[r8 * 8 + c] != s8[r8 * 8 + c]
+                assert l8[r8 * 8 + c] != l8[r8 * 8 + c]
+            } else {
+                assert s8[r8 * 8 + c] - s8[r8 * 8 + c] == 0.0
+                assert l8[r8 * 8 + c] - l8[r8 * 8 + c] == 0.0
+            }
+            c += 1
+        }
+        r8 += 1
+    }
+}
+
+test "softmax and log_softmax axis=0 strided propagate NaN down only the poisoned column (f32, f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // [4, 3]: NaN at (row 2, col 1). Axis-0 reduction poisons column 1 only.
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 3],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f32.NAN, 8.0, 9.0, 10.0, 11.0],
+    )?
+    let sm32 = tensor_softmax(mut pool, x32, 0)?
+    let lsm32 = tensor_log_softmax(mut pool, x32, 0)?
+    let s32 = bloodspark.tensor.tensor_data_f32(pool, sm32)?
+    let l32 = bloodspark.tensor.tensor_data_f32(pool, lsm32)?
+    let r: u64 = 0
+    while r < 4 {
+        assert s32[r * 3 + 1] != s32[r * 3 + 1]
+        assert l32[r * 3 + 1] != l32[r * 3 + 1]
+        assert s32[r * 3] - s32[r * 3] == 0.0
+        assert s32[r * 3 + 2] - s32[r * 3 + 2] == 0.0
+        assert l32[r * 3] - l32[r * 3] == 0.0
+        assert l32[r * 3 + 2] - l32[r * 3 + 2] == 0.0
+        r += 1
+    }
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 3],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f64.NAN, 8.0, 9.0, 10.0, 11.0],
+    )?
+    let sm64 = tensor_softmax(mut pool, x64, 0)?
+    let lsm64 = tensor_log_softmax(mut pool, x64, 0)?
+    let s64 = bloodspark.tensor.tensor_data_f64(pool, sm64)?
+    let l64 = bloodspark.tensor.tensor_data_f64(pool, lsm64)?
+    let q: u64 = 0
+    while q < 4 {
+        assert s64[q * 3 + 1] != s64[q * 3 + 1]
+        assert l64[q * 3 + 1] != l64[q * 3 + 1]
+        assert s64[q * 3] - s64[q * 3] == 0.0
+        assert s64[q * 3 + 2] - s64[q * 3 + 2] == 0.0
+        assert l64[q * 3] - l64[q * 3] == 0.0
+        assert l64[q * 3 + 2] - l64[q * 3 + 2] == 0.0
+        q += 1
+    }
+}
+
+test "erf_f64 matches reference across regions and edge inputs" {
+    assert approx_f64(erf_f64(0.3), 0.3286267594591274, 1e-15)
+    assert approx_f64(erf_f64(0.5), 0.5204998778130465, 1e-15)
+    assert approx_f64(erf_f64(0.9), 0.7969082124228322, 1e-15)
+    assert approx_f64(erf_f64(-1.5), -0.9661051464753108, 1e-15)
+    assert approx_f64(erf_f64(2.0), 0.9953222650189527, 1e-15)
+    assert approx_f64(erf_f64(5.0), 0.9999999999984626, 1e-15)
+    assert approx_f64(erf_f64(-4.5), -0.9999999998033839, 1e-15)
+    assert erf_f64(std.f64.INFINITY) == 1.0
+    assert erf_f64(std.f64.NEG_INFINITY) == -1.0
+    assert erf_f64(0.0) == 0.0
+    assert 1.0 / erf_f64(-0.0) == std.f64.NEG_INFINITY
+    assert erf_f64(std.f64.NAN) != erf_f64(std.f64.NAN)
+}
+
+test "erf_f64 agrees with the std.f64.erf builtin on a dense sweep" {
+    let worst: f64 = 0.0
+    let i: u64 = 0
+    while i <= 12000 {
+        let x = -6.0 + i.to_f64() * 0.001
+        let err = std.f64.abs(erf_f64(x) - std.f64.erf(x))
+        if err > worst {
+            worst = err
+        }
+        i += 1
+    }
+    assert worst < 1e-15
+}
+
+test "erf_f32 and simd_erf_f32x8 stay within 1e-6 of the f64 reference, including lanes and tails" {
+    let worst_scalar: f32 = 0.0
+    let worst_simd: f32 = 0.0
+    let i: u64 = 0
+    while i <= 4000 {
+        let x: f32 = -10.0 + i.to_f32() * 0.005
+        let e = std.f32.abs(erf_f32(x) - std.f64.erf(x.to_f64()).to_f32())
+        if e > worst_scalar {
+            worst_scalar = e
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j <= 4000 {
+        let base = -10.0 + j.to_f32() * 0.005
+        let lanes = std.simd.f32x8.from_array([base, base + 0.001, base + 0.002, base + 0.003, base + 0.004, base + 0.005, base + 0.006, base + 0.007])
+        let out = std.simd.f32x8.to_array(simd_erf_f32x8(lanes))
+        let k: u64 = 0
+        while k < 8 {
+            let e = std.f32.abs(out[k] - std.f64.erf(std.simd.f32x8.lane(lanes, k).to_f64()).to_f32())
+            if e > worst_simd {
+                worst_simd = e
+            }
+            k += 1
+        }
+        j += 1
+    }
+    assert worst_scalar < 1e-6
+    assert worst_simd < 1e-6
+}
+
+test "gelu and gelu_tanh match PyTorch reference values on f32 and f64, including 17-element SIMD+tail" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [1, 4],
+        [1.0, -1.0, 2.0, 0.5],
+    )?
+    let g32 = tensor_gelu(mut pool, x32)?
+    let t32 = tensor_gelu_tanh(mut pool, x32)?
+    let gd = bloodspark.tensor.tensor_data_f32(pool, g32)?
+    let td = bloodspark.tensor.tensor_data_f32(pool, t32)?
+    assert approx_f32(gd[0], 0.8413447460685429, 1e-6)
+    assert approx_f32(gd[1], -0.15865525393145707, 1e-6)
+    assert approx_f32(gd[2], 1.9544997361036416, 1e-6)
+    assert approx_f32(gd[3], 0.34573123063700656, 1e-6)
+    assert approx_f32(td[0], 0.8411919906082768, 1e-6)
+    assert approx_f32(td[1], -0.1588080093917233, 1e-6)
+    assert approx_f32(td[2], 1.954597694087775, 1e-6)
+    assert approx_f32(td[3], 0.34571400982514394, 1e-6)
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [1, 3],
+        [1.0, -1.0, 2.0],
+    )?
+    let g64 = tensor_gelu(mut pool, x64)?
+    let t64 = tensor_gelu_tanh(mut pool, x64)?
+    let gd64 = bloodspark.tensor.tensor_data_f64(pool, g64)?
+    let td64 = bloodspark.tensor.tensor_data_f64(pool, t64)?
+    assert approx_f64(gd64[0], 0.8413447460685429, 1e-15)
+    assert approx_f64(gd64[1], -0.15865525393145707, 1e-15)
+    assert approx_f64(gd64[2], 1.9544997361036416, 1e-15)
+    assert approx_f64(td64[0], 0.8411919906082768, 1e-15)
+    assert approx_f64(td64[1], -0.1588080093917233, 1e-15)
+    assert approx_f64(td64[2], 1.954597694087775, 1e-15)
+}
+
+test "gelu and gelu_tanh over 17 f32 elements match the std.f64.erf/tanh oracle (SIMD 16-wide + 8-wide + scalar tail)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let vals: [f32; 17] = [
+        -6.0, -3.0, -2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 9.5,
+    ]
+    let x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [17], vals)?
+    let g = tensor_gelu(mut pool, x)?
+    let t = tensor_gelu_tanh(mut pool, x)?
+    let gd = bloodspark.tensor.tensor_data_f32(pool, g)?
+    let td = bloodspark.tensor.tensor_data_f32(pool, t)?
+    let i: u64 = 0
+    while i < 17 {
+        let v = vals[i].to_f64()
+        let ref_g = 0.5 * v * (1.0 + std.f64.erf(v * 0.7071067811865476))
+        let ref_t = 0.5 * v * (1.0 + std.f64.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+        assert approx_f32(gd[i], ref_g.to_f32(), 1e-5)
+        assert approx_f32(td[i], ref_t.to_f32(), 1e-5)
+        i += 1
+    }
+}
+
+test "gelu and gelu_tanh on transposed 2D (non-contiguous) f32 and f64 match the contiguous result" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3],
+        [-2.0, -0.5, 0.0, 0.5, 1.0, 3.0],
+    )?
+    let xt32 = bloodspark.tensor.tensor_transpose(x32, 0, 1)?
+    let xc32 = bloodspark.tensor.tensor_contiguous(mut pool, xt32)?
+    let gt = tensor_gelu(mut pool, xt32)?
+    let gc = tensor_gelu(mut pool, xc32)?
+    let tt = tensor_gelu_tanh(mut pool, xt32)?
+    let tc = tensor_gelu_tanh(mut pool, xc32)?
+    let gd_t = bloodspark.tensor.tensor_data_f32(pool, gt)?
+    let gd_c = bloodspark.tensor.tensor_data_f32(pool, gc)?
+    let td_t = bloodspark.tensor.tensor_data_f32(pool, tt)?
+    let td_c = bloodspark.tensor.tensor_data_f32(pool, tc)?
+    let i: u64 = 0
+    while i < 6 {
+        assert approx_f32(gd_t[i], gd_c[i], 1e-6)
+        assert approx_f32(td_t[i], td_c[i], 1e-6)
+        i += 1
+    }
+    // xt32 is [3, 2]: element [r, c] = x32[c, r]
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, gt, [2, 0])?, 0.0, 1e-7)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, gt, [0, 1])?, 0.34573123, 1e-6)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, gt, [1, 0])?, -0.15426877, 1e-6)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, gt, [2, 1])?, 2.9959502, 1e-5)
+    assert approx_f32(bloodspark.tensor.tensor_get_f32(pool, tt, [1, 0])?, -0.15428600, 1e-6)
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 2],
+        [-1.0, 2.0, 0.5, -3.0],
+    )?
+    let xt64 = bloodspark.tensor.tensor_transpose(x64, 0, 1)?
+    let gt64 = tensor_gelu(mut pool, xt64)?
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, gt64, [0, 1])?, 0.34573123063700656, 1e-15)
+    assert approx_f64(bloodspark.tensor.tensor_get_f64(pool, gt64, [1, 0])?, 1.9544997361036416, 1e-15)
+}
+
+test "gelu and gelu_tanh handle +/-Inf, NaN, signed zero, and empty tensors" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let vals: [f32; 8] = [
+        std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN, 0.0, -0.0, 1.0, -1.0, 2.0,
+    ]
+    let x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [8], vals)?
+    let tg = tensor_gelu(mut pool, x)?
+    let tt = tensor_gelu_tanh(mut pool, x)?
+    let g = bloodspark.tensor.tensor_data_f32(pool, tg)?
+    let t = bloodspark.tensor.tensor_data_f32(pool, tt)?
+    assert g[0] == std.f32.INFINITY
+    assert g[1] == 0.0
+    assert g[2] != g[2]
+    assert g[3] == 0.0
+    assert g[4] == 0.0
+    assert t[0] == std.f32.INFINITY
+    assert t[1] == 0.0
+    assert t[2] != t[2]
+    assert t[3] == 0.0
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [3],
+        [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN],
+    )?
+    let tg64 = tensor_gelu(mut pool, x64)?
+    let tt64 = tensor_gelu_tanh(mut pool, x64)?
+    let g64 = bloodspark.tensor.tensor_data_f64(pool, tg64)?
+    let t64 = bloodspark.tensor.tensor_data_f64(pool, tt64)?
+    assert g64[0] == std.f64.INFINITY
+    assert g64[1] == 0.0
+    assert g64[2] != g64[2]
+    assert t64[0] == std.f64.INFINITY
+    assert t64[1] == 0.0
+    assert t64[2] != t64[2]
+
+    let empty = bloodspark.tensor.tensor_from_slice_f32(mut pool, [0], [])?
+    assert bloodspark.tensor.tensor_data_f32(pool, tensor_gelu(mut pool, empty)?)?.len() == 0
+    assert bloodspark.tensor.tensor_data_f32(pool, tensor_gelu_tanh(mut pool, empty)?)?.len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_gelu_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    mark: bloodspark.storage.StorageMark,
+    x: bloodspark.tensor.Tensor,
+    steps: u64,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    let acc: f64 = 0.0
+    let s: u64 = 0
+    while s < steps {
+        let a = tensor_gelu(mut pool, x)?
+        let b = tensor_gelu_tanh(mut pool, x)?
+        acc += bloodspark.tensor.tensor_data_f32(pool, a)?[0].to_f64() + bloodspark.tensor.tensor_data_f32(pool, b)?[0].to_f64()
+        bloodspark.storage.pool_reset(mut pool, mark)
+        s += 1
+    }
+    acc
+}
+
+test "@budget(max_heap_allocs: 0) on warmed-pool gelu and gelu_tanh over 20 steps" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+    let x = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 9],
+        [
+            -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, -0.5, 0.5, 1.5,
+            -1.5, 2.5, -2.5, 0.25, -0.25, 4.0, -4.0, 0.1, -0.1,
+        ],
+    )?
+    let mark = bloodspark.storage.pool_mark(pool)
+    let _ = zero_alloc_gelu_loop(mut pool, mark, x, 1)?
+
+    let allocs_before = std.perf.heap_allocs()
+    let total = zero_alloc_gelu_loop(mut pool, mark, x, 20)?
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0
+    assert std.f64.is_finite(total)
 }

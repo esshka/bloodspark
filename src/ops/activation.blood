@@ -326,7 +326,7 @@ const TANH_MAX_F32: f32 = 0.99999994
 // `P` and `Q` are a minimax fit on `[0, 9.02]`. Their constant terms are 1, so small and signed-zero inputs
 // return unchanged. The result is 1 only where `std.f32.tanh` also rounds to 1. Below that, it stays under 1,
 // so `1 - y^2` in `vjp_tanh` keeps a positive gradient.
-priv fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let one = std.simd.f32x8.splat(1.0)
     let sat = std.simd.f32x8.splat(TANH_SAT_F32)
     let xc = std.simd.f32x8.clamp(x, -TANH_SAT_F32, TANH_SAT_F32)
@@ -590,6 +590,459 @@ pub fn cpu_silu_strided_f64(
 }
 
 // ---------------------------------------------------------------------------
+// GELU: erf (scalar Cody CALERF, 8-wide Abramowitz-Stegun 7.1.26), exact and tanh forms
+// ---------------------------------------------------------------------------
+
+// Cody's CALERF rational Chebyshev erf. Regions: |x| <= 0.46875 is erf directly; above that erfc comes
+// from a rational fit times `exp(-ysq^2) * exp(-del)`, with `ysq = trunc(16|x|)/16` so `exp` never sees
+// the rounding error of `x^2`. Max abs error 2.2e-16 on f64 (checked against libm over [-7, 7]).
+priv fn erf_small_f64(x: f64) -> f64 {
+    let ysq = x * x
+    let n = 1.85777706184603153e-1 * ysq
+    let d = ysq
+    n = (n + 3.16112374387056560) * ysq
+    d = (d + 2.36012909523441209e1) * ysq
+    n = (n + 1.13864154151050156e2) * ysq
+    d = (d + 2.44024637934444173e2) * ysq
+    n = (n + 3.77485237685302021e2) * ysq
+    d = (d + 1.28261652607737228e3) * ysq
+    x * (n + 3.20937758913846947e3) / (d + 2.84423683343917062e3)
+}
+
+// erfc(ax) * exp(ax^2) for 0.46875 < ax <= 4
+priv fn erfc_mid_ratio_f64(ax: f64) -> f64 {
+    let n = 2.15311535474403846e-8 * ax
+    let d = ax
+    n = (n + 5.64188496988670089e-1) * ax
+    d = (d + 1.57449261107098347e1) * ax
+    n = (n + 8.88314979438837594) * ax
+    d = (d + 1.17693950891312499e2) * ax
+    n = (n + 6.61191906371416295e1) * ax
+    d = (d + 5.37181101862009858e2) * ax
+    n = (n + 2.98635138197400131e2) * ax
+    d = (d + 1.62138957456669019e3) * ax
+    n = (n + 8.81952221241769090e2) * ax
+    d = (d + 3.29079923573345963e3) * ax
+    n = (n + 1.71204761263407058e3) * ax
+    d = (d + 4.36261909014324716e3) * ax
+    n = (n + 2.05107837782607147e3) * ax
+    d = (d + 3.43936767414372164e3) * ax
+    (n + 1.23033935479799725e3) / (d + 1.23033935480374942e3)
+}
+
+// erfc(ax) * exp(ax^2) for ax > 4, in the variable y = 1/ax^2
+priv fn erfc_tail_ratio_f64(ax: f64) -> f64 {
+    let y = 1.0 / (ax * ax)
+    let n = 1.63153871373020978e-2 * y
+    let d = y
+    n = (n + 3.05326634961232344e-1) * y
+    d = (d + 2.56852019228982242) * y
+    n = (n + 3.60344899949804439e-1) * y
+    d = (d + 1.87295284992346725) * y
+    n = (n + 1.25781726111229246e-1) * y
+    d = (d + 5.27905102951428412e-1) * y
+    n = (n + 1.60837851487422766e-2) * y
+    d = (d + 6.05183413124413191e-2) * y
+    let r = y * (n + 6.58749161529837803e-4) / (d + 2.33520497626869185e-3)
+    (5.6418958354775628695e-1 - r) / ax
+}
+
+// erfc(ax) for ax > 0.46875; saturates to 0 past 6 (erfc(6) ~ 2e-17 is below f64 resolution near 1)
+priv fn erfc_pos_f64(ax: f64) -> f64 {
+    if ax > 6.0 {
+        0.0
+    } else {
+        let r = if ax <= 4.0 { erfc_mid_ratio_f64(ax) } else { erfc_tail_ratio_f64(ax) }
+        let ysq = (ax * 16.0).to_u64().to_f64() / 16.0
+        let del = (ax - ysq) * (ax + ysq)
+        std.f64.exp(-ysq * ysq) * std.f64.exp(-del) * r
+    }
+}
+
+// NaN: every comparison is false, so NaN flows through the division into the result.
+// +/-Inf: `ax > 6` gives erfc = 0, so erf = +/-1. Signed zero: the small branch multiplies by x.
+pub fn erf_f64(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax <= 0.46875 {
+        erf_small_f64(x)
+    } else {
+        let s = 1.0 - erfc_pos_f64(ax)
+        if x < 0.0 { -s } else { s }
+    }
+}
+
+pub fn erf_f32(x: f32) -> f32 {
+    erf_f64(x.to_f64()).to_f32()
+}
+
+// `0.5 x (1 + erf(x / sqrt 2))` gives `-Inf * 0 = NaN` at `-Inf`, so `-Inf` is special-cased to 0.0.
+priv fn scalar_gelu_f64(x: f64) -> f64 {
+    if x == std.f64.NEG_INFINITY {
+        0.0
+    } else {
+        0.5 * x * (1.0 + erf_f64(x * 0.7071067811865476))
+    }
+}
+
+priv fn scalar_gelu_f32(x: f32) -> f32 {
+    scalar_gelu_f64(x.to_f64()).to_f32()
+}
+
+priv fn scalar_gelu_tanh_f64(x: f64) -> f64 {
+    if x == std.f64.NEG_INFINITY {
+        0.0
+    } else {
+        0.5 * x * (1.0 + std.f64.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+    }
+}
+
+priv fn scalar_gelu_tanh_f32(x: f32) -> f32 {
+    scalar_gelu_tanh_f64(x.to_f64()).to_f32()
+}
+
+// 8-wide pure-FMA rational minimax `erf(z) = z * P(z^2) / Q(z^2)` on `[-4.0, 4.0]` (zero `exp` calls).
+// All numerator and denominator coefficients are strictly positive (no cancellation); max abs error is
+// `3.6e-7` across all `f32` (`gelu` max abs error `1.4e-6`), and `erf(4.0)` rounds to `1.0` in `f32`.
+// `z == z` select propagates `NaN` cleanly while clamping `+/-Inf` to `+/-1.0`.
+pub fn simd_erf_f32x8(z: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let zc = std.simd.f32x8.clamp(z, -4.0, 4.0)
+    let t = std.simd.f32x8.mul(zc, zc)
+    let p = std.simd.f32x8.fma(t, std.simd.f32x8.splat(1.974933638848597e-6), std.simd.f32x8.splat(2.880414540413767e-4))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(4.003412555903196e-3))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(5.3466733545064926e-2))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(1.9624267518520355e-1))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(1.128378987312317))
+    let q = std.simd.f32x8.fma(t, std.simd.f32x8.splat(3.7481975596165285e-5), std.simd.f32x8.splat(1.2163143837824464e-3))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(1.5443935059010983e-2))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(1.1647389829158783e-1))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(5.072466731071472e-1))
+    let q = std.simd.f32x8.fma(t, q, one)
+    let y = std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(zc, p), q), -1.0, 1.0)
+    std.simd.f32x8.select(z == z, y, z)
+}
+
+// Exact GELU `0.5 x (1 + erf(x / sqrt 2))`. The mask keeps `-Inf -> 0.0` (see `scalar_gelu_f64`).
+pub fn simd_gelu_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let e = simd_erf_f32x8(std.simd.f32x8.mul(x, std.simd.f32x8.splat(0.7071067811865476)))
+    let y = std.simd.f32x8.mul(std.simd.f32x8.mul(std.simd.f32x8.splat(0.5), x), std.simd.f32x8.add(one, e))
+    std.simd.f32x8.select(x == std.simd.f32x8.splat(std.f32.NEG_INFINITY), std.simd.f32x8.splat(0.0), y)
+}
+
+// Tanh-approximate GELU `0.5 x (1 + tanh(sqrt(2/pi) x (1 + 0.044715 x^2)))`. `x^3` is never formed.
+// `simd_tanh_f32x8` clamps its input, so `x = +Inf` gives `tanh = 1` and `y = +Inf`, not NaN.
+pub fn simd_gelu_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let x2 = std.simd.f32x8.mul(x, x)
+    let inner = std.simd.f32x8.mul(
+        std.simd.f32x8.splat(0.7978845608028654),
+        std.simd.f32x8.mul(x, std.simd.f32x8.fma(std.simd.f32x8.splat(0.044715), x2, one)),
+    )
+    let t = simd_tanh_f32x8(inner)
+    let y = std.simd.f32x8.mul(std.simd.f32x8.mul(std.simd.f32x8.splat(0.5), x), std.simd.f32x8.add(one, t))
+    std.simd.f32x8.select(x == std.simd.f32x8.splat(std.f32.NEG_INFINITY), std.simd.f32x8.splat(0.0), y)
+}
+
+// ---------------------------------------------------------------------------
+// CPU Kernels: GELU (contiguous + strided), exact and tanh forms
+// ---------------------------------------------------------------------------
+
+pub fn cpu_gelu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        std.simd.f32x8.store_slice(simd_gelu_f32x8(v0), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(simd_gelu_f32x8(v1), mut slab, dst_off + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(simd_gelu_f32x8(v), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < n {
+        slab[dst_off + i] = scalar_gelu_f32(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_gelu_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        slab[dst_off + i] = scalar_gelu_f64(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_gelu_strided_f32(
+    mut slab: [f32],
+    src_base: u64,
+    layout: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if layout.numel == 0 {
+        return
+    }
+    if layout.rank == 0 {
+        slab[dst_base] = scalar_gelu_f32(slab[src_base + layout.offset])
+        return
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
+
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
+        if inner_stride == 1 {
+            cpu_gelu_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
+        } else if inner_stride == 0 {
+            let v = scalar_gelu_f32(slab[src_base + src_off])
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = scalar_gelu_f32(slab[s_pos])
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
+    }
+}
+
+pub fn cpu_gelu_strided_f64(
+    mut slab: [f64],
+    src_base: u64,
+    layout: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if layout.numel == 0 {
+        return
+    }
+    if layout.rank == 0 {
+        slab[dst_base] = scalar_gelu_f64(slab[src_base + layout.offset])
+        return
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
+
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
+        if inner_stride == 1 {
+            cpu_gelu_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
+        } else if inner_stride == 0 {
+            let v = scalar_gelu_f64(slab[src_base + src_off])
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = scalar_gelu_f64(slab[s_pos])
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
+    }
+}
+
+pub fn cpu_gelu_tanh_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src_off + i + 8)
+        std.simd.f32x8.store_slice(simd_gelu_tanh_f32x8(v0), mut slab, dst_off + i)
+        std.simd.f32x8.store_slice(simd_gelu_tanh_f32x8(v1), mut slab, dst_off + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src_off + i)
+        std.simd.f32x8.store_slice(simd_gelu_tanh_f32x8(v), mut slab, dst_off + i)
+        i += 8
+    }
+    while i < n {
+        slab[dst_off + i] = scalar_gelu_tanh_f32(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_gelu_tanh_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        slab[dst_off + i] = scalar_gelu_tanh_f64(slab[src_off + i])
+        i += 1
+    }
+}
+
+pub fn cpu_gelu_tanh_strided_f32(
+    mut slab: [f32],
+    src_base: u64,
+    layout: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if layout.numel == 0 {
+        return
+    }
+    if layout.rank == 0 {
+        slab[dst_base] = scalar_gelu_tanh_f32(slab[src_base + layout.offset])
+        return
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
+
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
+        if inner_stride == 1 {
+            cpu_gelu_tanh_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
+        } else if inner_stride == 0 {
+            let v = scalar_gelu_tanh_f32(slab[src_base + src_off])
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = scalar_gelu_tanh_f32(slab[s_pos])
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
+    }
+}
+
+pub fn cpu_gelu_tanh_strided_f64(
+    mut slab: [f64],
+    src_base: u64,
+    layout: bloodspark.layout.Layout,
+    dst_base: u64,
+) {
+    if layout.numel == 0 {
+        return
+    }
+    if layout.rank == 0 {
+        slab[dst_base] = scalar_gelu_tanh_f64(slab[src_base + layout.offset])
+        return
+    }
+
+    let last = layout.rank - 1
+    let inner_len = layout.shape[last]
+    let inner_stride = layout.strides[last]
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
+
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
+        if inner_stride == 1 {
+            cpu_gelu_tanh_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
+        } else if inner_stride == 0 {
+            let v = scalar_gelu_tanh_f64(slab[src_base + src_off])
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = v
+                j += 1
+            }
+        } else {
+            let s_pos = src_base + src_off
+            let j: u64 = 0
+            while j < inner_len {
+                slab[dst_pos + j] = scalar_gelu_tanh_f64(slab[s_pos])
+                s_pos += inner_stride
+                j += 1
+            }
+        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NaN-propagating max helpers (mirror reduce.blood semantics): a NaN operand
+// wins over any finite value so softmax/log_softmax row max cannot swallow NaN.
+
+priv fn max_nan_f32(a: f32, b: f32) -> f32 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn max_nan_f64(a: f64, b: f64) -> f64 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn simd_max_nan_f32x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let m = std.simd.f32x8.max(a, b)
+    let with_b_nan = std.simd.f32x8.select(b == b, m, b)
+    std.simd.f32x8.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_max_nan_f64x4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let m = std.simd.f64x4.max(a, b)
+    let with_b_nan = std.simd.f64x4.select(b == b, m, b)
+    std.simd.f64x4.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_reduce_max_nan_f32x8(v: simd<f32, 8>) -> f32 {
+    let lanes: [f32; 8] = [0.0; 8]
+    std.simd.f32x8.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 8 {
+        best = max_nan_f32(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
+priv fn simd_reduce_max_nan_f64x4(v: simd<f64, 4>) -> f64 {
+    let lanes: [f64; 4] = [0.0; 4]
+    std.simd.f64x4.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 4 {
+        best = max_nan_f64(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
 // CPU Kernels: Numerically Stable Softmax & Log-Softmax
 //   - Innermost contiguous fast-path: 3-pass SIMD (`reduce_max`, `exp`, `mul`/`sub`)
 //   - General strided fallback: arbitrary axis and arbitrary strides
@@ -607,7 +1060,7 @@ pub fn cpu_softmax_inner_f32(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f32x8.reduce_max
+        // Pass 1: NaN-propagating row max with f32x8 lanes
         let row_max: f32 = std.f32.NEG_INFINITY
         let c: u64 = 0
         if cols >= 8 {
@@ -615,16 +1068,13 @@ pub fn cpu_softmax_inner_f32(
             c = 8
             while c + 8 <= cols {
                 let v = std.simd.f32x8.load_slice(slab, row_src + c)
-                vmax = std.simd.f32x8.max(vmax, v)
+                vmax = simd_max_nan_f32x8(vmax, v)
                 c += 8
             }
-            row_max = std.simd.f32x8.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f32x8(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -678,7 +1128,7 @@ pub fn cpu_softmax_inner_f64(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f64x4.reduce_max
+        // Pass 1: NaN-propagating row max with f64x4 lanes
         let row_max: f64 = std.f64.NEG_INFINITY
         let c: u64 = 0
         if cols >= 4 {
@@ -686,16 +1136,13 @@ pub fn cpu_softmax_inner_f64(
             c = 4
             while c + 4 <= cols {
                 let v = std.simd.f64x4.load_slice(slab, row_src + c)
-                vmax = std.simd.f64x4.max(vmax, v)
+                vmax = simd_max_nan_f64x4(vmax, v)
                 c += 4
             }
-            row_max = std.simd.f64x4.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f64x4(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -740,7 +1187,7 @@ pub fn cpu_log_softmax_inner_f32(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f32x8.reduce_max
+        // Pass 1: NaN-propagating row max with f32x8 lanes
         let row_max: f32 = std.f32.NEG_INFINITY
         let c: u64 = 0
         if cols >= 8 {
@@ -748,16 +1195,13 @@ pub fn cpu_log_softmax_inner_f32(
             c = 8
             while c + 8 <= cols {
                 let v = std.simd.f32x8.load_slice(slab, row_src + c)
-                vmax = std.simd.f32x8.max(vmax, v)
+                vmax = simd_max_nan_f32x8(vmax, v)
                 c += 8
             }
-            row_max = std.simd.f32x8.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f32x8(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -810,7 +1254,7 @@ pub fn cpu_log_softmax_inner_f64(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f64x4.reduce_max
+        // Pass 1: NaN-propagating row max with f64x4 lanes
         let row_max: f64 = std.f64.NEG_INFINITY
         let c: u64 = 0
         if cols >= 4 {
@@ -818,16 +1262,13 @@ pub fn cpu_log_softmax_inner_f64(
             c = 4
             while c + 4 <= cols {
                 let v = std.simd.f64x4.load_slice(slab, row_src + c)
-                vmax = std.simd.f64x4.max(vmax, v)
+                vmax = simd_max_nan_f64x4(vmax, v)
                 c += 4
             }
-            row_max = std.simd.f64x4.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f64x4(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -885,9 +1326,7 @@ pub fn cpu_softmax_strided_f32(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -967,9 +1406,7 @@ pub fn cpu_softmax_strided_f64(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1049,9 +1486,7 @@ pub fn cpu_log_softmax_strided_f32(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1129,9 +1564,7 @@ pub fn cpu_log_softmax_strided_f64(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1325,6 +1758,82 @@ pub fn tensor_silu(
                     cpu_silu_contig_f64(mut pool.f64_slab, src.base + x.layout.offset, dst.base, out_layout.numel)
                 } else {
                     cpu_silu_strided_f64(mut pool.f64_slab, src.base, x.layout, dst.base)
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Tensor API: GELU (exact and tanh approximation)
+// ---------------------------------------------------------------------------
+
+pub fn tensor_gelu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    match x.dtype {
+        .F32 => {
+            let src = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+            if out_layout.numel > 0 {
+                if x.layout.contiguous {
+                    cpu_gelu_contig_f32(mut pool.f32_slab, src.base + x.layout.offset, dst.base, out_layout.numel)
+                } else {
+                    cpu_gelu_strided_f32(mut pool.f32_slab, src.base, x.layout, dst.base)
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let src = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+            if out_layout.numel > 0 {
+                if x.layout.contiguous {
+                    cpu_gelu_contig_f64(mut pool.f64_slab, src.base + x.layout.offset, dst.base, out_layout.numel)
+                } else {
+                    cpu_gelu_strided_f64(mut pool.f64_slab, src.base, x.layout, dst.base)
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+pub fn tensor_gelu_tanh(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    match x.dtype {
+        .F32 => {
+            let src = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+            if out_layout.numel > 0 {
+                if x.layout.contiguous {
+                    cpu_gelu_tanh_contig_f32(mut pool.f32_slab, src.base + x.layout.offset, dst.base, out_layout.numel)
+                } else {
+                    cpu_gelu_tanh_strided_f32(mut pool.f32_slab, src.base, x.layout, dst.base)
+                }
+            }
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let src = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+            if out_layout.numel > 0 {
+                if x.layout.contiguous {
+                    cpu_gelu_tanh_contig_f64(mut pool.f64_slab, src.base + x.layout.offset, dst.base, out_layout.numel)
+                } else {
+                    cpu_gelu_tanh_strided_f64(mut pool.f64_slab, src.base, x.layout, dst.base)
                 }
             }
             bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }

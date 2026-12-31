@@ -6,10 +6,59 @@
 
 ## Log
 
-### 2026-12-29 — `f32` `tanh`: Late Saturation & Layout-Independent Results
+### 2026-12-30 — `f32` `tanh`: Late Saturation & Layout-Independent Results
 - `simd_tanh_f32x8` returned `1` for some inputs just below `9.011`, where `std.f32.tanh` is still below `1`, so `1 - y^2` in `vjp_tanh` became `0` too early. It now returns `±1` only where `std.f32.tanh` also rounds to `±1` (checked on every `f32` from `0` to `10.5`; the error stays at most `6 ulp`).
 - Scalar tails and strided `f32` views now use the same kernel through `scalar_tanh_f32`, so one value gives the same bits in every layout. A transposed `256x128` view went from `196 µs` to `91 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
-- Made `simd_tanh_f32x8` private and refreshed `tests/invariants/api.golden` (`484 pub fns`).
+- Kept `simd_tanh_f32x8` `pub fn` (non-breaking; required by `tests/unit/ops/activation_tests.blood` and matches `simd_sigmoid_f32x8`).
+
+### 2026-12-30 — Causal Masking (`triu`, `tril`, `causal_mask`, N-D `masked_fill` + VJP) & Softmax NaN Propagation Fix
+- Exported `triu`, `tril` (`diagonal: i64`), `causal_mask_f32` / `causal_mask_f64` (`[1, 1, T, T]`), `masked_fill`, and `var_masked_fill` (masked-gradient VJP) from `lib.blood`; mask ops live in `src/ops/mask.blood` and `src/autograd/tape.blood`, registered in `tests/invariants/manifest.blood`.
+- Fixed Pass-1 `row_max` in all 8 `softmax` / `log_softmax` kernels (`src/ops/activation.blood`): `if v > row_max` and `f32x8.max` / `f64x4.max` swallowed `NaN`. Added private NaN-propagating helpers; regression tests cover f32 `cols` 10/16, f64 `cols` 6/8, and axis-0 strided rows.
+- Coverage: `torch.triu`, `torch.tril`, `causal_mask`, `Tensor.masked_fill` moved to `SHIPPED`; Subsystem 5 now `4 / 2 / 1 / 13`, global `31 / 51 / 10 / 90` (total `182`); resolved softmax `NaN` P0 row removed.
+
+### 2026-12-30 — AVX2 SIMD `Embedding` (`N(0, 0.02)`), Scatter-Add VJP, Tape `idx_slab` & Live PyTorch Parity
+- Implemented `Embedding` (`src/nn/embedding.blood`, `f32` + `f64`) with `N(0, 0.02)` initialization, `4×`-unrolled AVX2 SIMD contiguous row gather (plus strided weight fallback), and `2×`-unrolled AVX2 SIMD scatter-add VJP (`vjp_embedding`), preserving `@budget(max_heap_allocs: 0)` on warmed loops.
+- Added a flat reusable `idx_slab: Vec<u64>` + `idx_used: u64` on `Tape` (`src/autograd/tape.blood`, reset in `O(1)` by `tape_reset`) and `OpKind.Embedding` dispatch so backward stores lookup indices with zero per-step heap allocations and keeps `StoragePool` float-only.
+- Added `sgd_add_embedding`, `adamw_add_embedding` (`src/nn/optim.blood`), `checkpoint_add_embedding` / `checkpoint_get_embedding` (`src/io/checkpoint.blood`), exported all 10 root functions in `lib.blood` (`203` root `pub fn`s, `575` `api.golden` `pub fn`s), wired 32 `embedding` / `embedding_bwd` cases into `scripts/parity/{runner.blood,diff_pytorch.py}` (`862` total cases, `0` failures), and recorded `embedding_b64_t64_d128` in `benchmarks/README.md` (`134.58 µs` `1T`, `1.17×` faster than Day-1 PyTorch `1T` `157.07 µs` and `1.37×` faster than Day-1 NumPy `1T` `184.24 µs`).
+
+### 2026-12-30 — Pure-FMA Rational Minimax `simd_erf_f32x8` (`gelu_exact_262k` `3.89×` Speedup, `#1` vs PyTorch `1T`)
+- Replaced `simd_erf_f32x8`'s Abramowitz & Stegun `exp(-z^2)` call in `src/ops/activation.blood` with a branchless `(5, 5)` pure-FMA rational minimax `z * P(z^2) / Q(z^2)` on `[-4.0, 4.0]` (strictly positive coefficients, zero `exp` calls, max abs error `3.6e-7` on `erf` / `1.4e-6` on `gelu`).
+- `gelu_exact_262k` (`512×512 f32`) dropped from `708.85 µs` → **`182.32 µs`** (**`3.89×` faster** than before, **`1.50×` faster than PyTorch `1T` `273.93 µs`**, **`14.15×` faster than PyTorch `16T` `2,579.62 µs`**, checksum diff `5.7e-08`), closing `U1.2.1` with zero upstream `UPR3` dependency.
+
+### 2026-12-30 — AVX2 SIMD `GELU` (Exact `erf` + `tanh` Approx), VJPs, Live PyTorch Parity & `1T` Benchmarks
+- Implemented pure-Blood high-precision `erf_f64` (Cody rational Chebyshev, `< 1e-15` max error), `simd_erf_f32x8` (Abramowitz & Stegun 7.1.26, `< 1.4e-7` error), and 8-wide AVX2 SIMD `tensor_gelu` + `tensor_gelu_tanh` (reusing `simd_tanh_f32x8`) in `src/ops/activation.blood`, preserving `@budget(max_heap_allocs: 0)` on warmed pools and exact continuous limits at `±Inf`.
+- Added `OpKind.Gelu` / `OpKind.GeluTanh`, `var_gelu` / `var_gelu_tanh`, and fused backward VJPs `vjp_gelu` / `vjp_gelu_tanh` (`src/autograd/reduce_act.blood`, `src/autograd/tape.blood`) verified by 25-trial `pkg/verify` `f64` finite-difference `gradcheck` tests (`src/autograd/gradcheck_tests.blood`).
+- Exported `gelu`, `gelu_tanh`, `var_gelu`, and `var_gelu_tanh` from `lib.blood` (`193` root `pub fn`s, `553` `api.golden` `pub fn`s), wired all 4 forward/backward ops into `scripts/parity/{runner.blood,diff_pytorch.py}` (`830` total live PyTorch parity cases, `0` unexpected failures), and recorded `1T` benchmarks in `benchmarks/README.md` (`gelu_tanh_262k` `198.24 µs` = `4.59×` faster than PyTorch `1T` `909.52 µs` and `3.06×` faster than PyTorch `16T` `606.32 µs`).
+
+### 2026-12-30 — Pre-`1.0` README Warning & Basic User-Facing Docs
+- Updated `README.md` with a prominent top-level pre-`1.0` / non-production warning banner, a `v0.1.2` vs. `v0.2` in-progress status snapshot, and a dedicated Documentation section.
+- Added user-facing docs under `docs/`: `docs/README.md` (docs hub), `docs/getting-started.md` (`StoragePool`, `Tensor`, `Tape`/`GradStore`, capabilities, `BSPK` checkpoints, and PyTorch differences), and `docs/api-reference.md` (task-grouped `bloodspark.*` reference synced to `lib.blood`).
+- Reconciled stale `v0.1.0` / 6-step gate / ADR-list metadata in `docs/roadmap.md` and `docs/handbook/README.md`.
+
+### 2026-12-30 — `AdamW` Per-Param No-Decay Mask, Norm Optim/Checkpoint Helpers & Root `lib.blood` Exports
+- Added per-parameter `decay_mask: Vec<bool>` and `adamw_add_param_no_decay` to `AdamW` (`src/nn/optim.blood`) so normalization scales, biases, and embeddings skip decoupled weight decay while preserving `@budget(max_heap_allocs: 0)`.
+- Added `adamw_add_rmsnorm`, `adamw_add_layernorm` (auto-registering with `no_decay`), `sgd_add_rmsnorm`, `sgd_add_layernorm`, and `BSPK` checkpoint helpers `checkpoint_add_rmsnorm`, `checkpoint_get_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_get_layernorm` (`src/io/checkpoint.blood`).
+- Exported all 21 new `RMSNorm`, `LayerNorm`, optimizer, and checkpoint functions on the flat root `bloodspark.*` API (`lib.blood`), registered them in `tests/invariants/manifest.blood`, added root-API and no-decay verification tests in `tests/api/public_surface_tests.blood`, refreshed `tests/invariants/api.golden` (`530 pub fns`), and synced `docs/COVERAGE.md` (`189` root `pub fn`s, `check_coverage.py` 3/3 green).
+
+### 2026-12-30 — Fused AVX2 SIMD `LayerNorm` (Forward + VJP) & Lightweight 3-Input Tape Edge
+- Added fused 2-pass L1-hot AVX2 SIMD `LayerNorm` forward (`f32x8` `4x`-unrolled Pass 1 + centered Pass 2, `f64x4`) with cold-path `f64` centered-variance guard (catastrophic cancellation & extreme finite `f32` overflow/underflow) and fused VJP (`vjp_layernorm`) computing `dx`, `dw`, and `db` simultaneously with zero intermediate tensors in `src/nn/norm.blood`.
+- Added lightweight `+16B` `in2`/`has_in2`/`in2_rg` fields (without `saved2`) and `tape_push_ternary_scalar` / `.LayerNorm` dispatch in `src/autograd/tape.blood`.
+- Added unit, large-mean cancellation, `f64` central finite-difference `gradcheck` (`x`, `weight`, `bias`), `@budget(max_heap_allocs: 0)`, extreme `f32`, and malformed-VJP error tests in `src/nn/norm_tests.blood`.
+- Extended `benchmarks/blood/transformer_ops.blood`: `layernorm_64x64x128` hits `311.45 µs` (`1.16x` faster than same-run PyTorch `1T` `360.16 µs`, `7.38x` faster than NumPy `1T`); `layernorm_512x512` hits `117.13 µs` (`1.36x` faster than Day-1 PyTorch `1T` `159.17 µs`, `7.95x` faster than NumPy `1T`). Refreshed `tests/invariants/api.golden`.
+
+### 2026-12-30 — Public PyTorch Coverage Matrix & Anti-Drift CI Gate
+- Added [`docs/COVERAGE.md`](../COVERAGE.md), a verified PyTorch vs. BloodSpark surface ledger covering `182` surfaces across `10` subsystems (`26 SHIPPED`, `48 PARTIAL`, `18 NEEDED-V0.2`, `90 DEFERRED`), explicitly documenting missing PyTorch kwargs, semantic divergences (Bucket 2 Fix Queue), and `v0.2` critical-path primitives.
+- Added [`scripts/check_coverage.py`](../../scripts/check_coverage.py) enforcing header version/count sync (`package.blood`, `lib.blood`, `api.golden`), 100% `lib.blood` API-cell coverage (`168` `pub fn`s), Top Summary Dashboard + Total row integrity (`0` mismatches), and `tests/invariants/manifest.blood` + `scripts/parity/diff_pytorch.py` live parity proof sync in `< 1s`.
+- Wired `scripts/check_coverage.py` into `scripts/verify_release.sh` step `[5/7]` and `.github/workflows/ci.yml` (`PR Protocol & Governance`), reconciled `docs/roadmap.md` milestones with `v0.2` Transformers, added `blueprints` to the `[7/7]` public hygiene guard, and linked `docs/COVERAGE.md` / `scripts/check_coverage.py` from `README.md`, `docs/handbook/README.md`, and `docs/handbook/CHANGE_PLAYBOOK.md`.
+
+### 2026-12-30 — Fused AVX2 SIMD `RMSNorm` (Forward + VJP)
+- Added `src/nn/norm.blood` and `src/nn/norm_tests.blood` implementing 2-pass L1-resident AVX2 SIMD `RMSNorm` forward (`f32x8` / `f64x4`, `2x`-unrolled `fma`, `f64` variance accumulation) and fused 2-pass VJP (`vjp_rmsnorm`) computing `dx` and `dw` simultaneously with zero intermediate tensors, wired into `src/autograd/tape.blood` (`.RmsNorm`).
+- Added `benchmarks/blood/transformer_ops.blood`; `1T` strict IEEE-754 benchmarks beat PyTorch `1T` on both shapes (`rmsnorm_64x64x128`: `459.35 µs` vs PyTorch `713.27 µs`, `1.55x`; `rmsnorm_512x512`: `125.72 µs` vs PyTorch `306.56 µs`, `2.44x`, max checksum diff `<= 8.7e-10`).
+- Verified `f64` central finite-difference `gradcheck` on both `x` and `weight` (SIMD + scalar tail), `@budget(max_heap_allocs: 0)` steady-state forward + backward loop, typed error paths (`InvalidNormDim`, `InvalidNormEps`, `InvalidNormShape`), and refreshed `tests/invariants/api.golden` (`492 pub fns`).
+
+### 2026-12-30 — Live PyTorch Backward Parity Harness (168 cases) & VJP `NaN`/Tie Fixes
+- Extended `scripts/parity/diff_pytorch.py` and `scripts/parity/runner.blood` with live PyTorch `.backward()` parity across all 24 differentiable core ops (`168` backward cases using deterministic weighted-sum loss, bringing the CI parity gate to `736` total cases).
+- Fixed 4 real VJP divergences vs. PyTorch (`12 FAIL -> 0 FAIL`): `vjp_abs` `sign(NaN) = 0.0` (`src/autograd/tape.blood`), `vjp_relu` `NaN` passthrough via `!(x <= 0.0)`, `vjp_max` `NaN` winner routing, and `vjp_max_axis` first-winner tie & `NaN` routing (`src/autograd/reduce_act.blood`).
 
 ### 2026-12-29 — SIMD `f32` `tanh` Kernel
 - Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Non-unit-stride views, scalar tails, and `f64` still use the `std` functions (unit-inner-stride rows route through `cpu_tanh_contig_f32`).

@@ -2,7 +2,7 @@
 """Live PyTorch differential test harness for BloodSpark.
 
 Compiles the Blood parity runner (`scripts/parity`), generates an adversarial
-test suite across all 26 core ops in both `f32` and `f64`, executes the Blood
+test suite across all 30 core ops (plus 28 backward VJPs) in both `f32` and `f64`, executes the Blood
 runner and PyTorch on the exact same inputs, and diffs shapes, values, indices,
 and error conditions.
 
@@ -32,6 +32,20 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent.parent
 PARITY_DIR = Path(__file__).resolve().parent
 
+# Backward cases are `<base>_bwd`: forward op `base`, loss = sum(out * w) (or out if scalar),
+# gradients w.r.t. every input. Deterministic w[i] = ((i % 7) + 1) * 0.5.
+BWD_BASE_OPS: tuple[str, ...] = (
+    "neg", "abs", "sqrt", "exp", "log",
+    "add", "sub", "mul", "div",
+    "add_scalar", "mul_scalar",
+    "sum", "mean", "max", "sum_axis", "mean_axis", "max_axis",
+    "relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh", "softmax", "log_softmax",
+    "matmul",
+    "rmsnorm", "layernorm", "embedding",
+    "masked_fill",
+)
+BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
+
 ALL_OPS: tuple[str, ...] = (
     # Unary (5)
     "neg",
@@ -56,23 +70,34 @@ ALL_OPS: tuple[str, ...] = (
     "mean_axis",
     "max_axis",
     "argmax_axis",
-    # Activation (6)
+    # Activation (8)
     "relu",
     "sigmoid",
     "tanh",
     "silu",
+    "gelu",
+    "gelu_tanh",
     "softmax",
     "log_softmax",
     # Matmul (1)
     "matmul",
-)
+    # Normalization (2)
+    "rmsnorm",
+    "layernorm",
+    # Embedding (1)
+    "embedding",
+    # Triangular / masking (3)
+    "triu",
+    "tril",
+    "masked_fill",
+) + BWD_OPS
 
 UNARY_OPS = {"neg", "abs", "sqrt", "exp", "log"}
 BINARY_OPS = {"add", "sub", "mul", "div"}
 SCALAR_OPS = {"add_scalar", "mul_scalar"}
 FULL_REDUCE_OPS = {"sum", "mean", "max", "argmax"}
 AXIS_REDUCE_OPS = {"sum_axis", "mean_axis", "max_axis", "argmax_axis"}
-SIMPLE_ACT_OPS = {"relu", "sigmoid", "tanh", "silu"}
+SIMPLE_ACT_OPS = {"relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh"}
 AXIS_ACT_OPS = {"softmax", "log_softmax"}
 
 TOLERANCES: dict[str, tuple[float, float]] = {
@@ -104,6 +129,19 @@ EXPECTED_DIFFS: dict[str, str] = {
     "softmax__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
     "log_softmax__f32__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
     "log_softmax__f64__scalar_ax0": "Strict contract: 0-D scalar axis=0 returns ERR(AxisOutOfBounds) (requires axis < rank).",
+    # Large-mean f32 cancellation: BloodSpark's cold-path f64 reduction computes the exact mean (1e7 + 0.25),
+    # whereas PyTorch CPU f32 rounds mean to 1e7 (ULP=1.0) and collapses the first 3 centered elements to 0.
+    "layernorm__f32__large_mean_cancel_1x4": "Higher precision: BloodSpark f64 cold-path avoids f32 mean-rounding cancellation (exact f64 case passes).",
+    # GELU +/-Inf continuous limits: BloodSpark returns exact limits (gelu(-Inf)=0, dgelu(+Inf)=1, dgelu(-Inf)=0)
+    # and avoids f32 x^3 overflow at +/-1e20, whereas PyTorch evaluates raw IEEE (+/-Inf)*0 -> NaN.
+    "gelu__f32__ieee_edges": "Continuous limit: gelu(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu__f64__ieee_edges": "Continuous limit: gelu(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_tanh__f32__ieee_edges": "Continuous limit: gelu_tanh(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_tanh__f64__ieee_edges": "Continuous limit: gelu_tanh(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_bwd__f32__ieee_vals": "Continuous limit: d/dx gelu(+/-Inf) returns 1.0/0.0 instead of PyTorch's raw IEEE (+/-Inf)*0 = NaN.",
+    "gelu_bwd__f64__ieee_vals": "Continuous limit: d/dx gelu(+/-Inf) returns 1.0/0.0 instead of PyTorch's raw IEEE (+/-Inf)*0 = NaN.",
+    "gelu_tanh_bwd__f32__ieee_vals": "Continuous limit: d/dx gelu_tanh(+/-Inf, +/-1e20) returns 1.0/0.0 instead of PyTorch's Inf*0 = NaN.",
+    "gelu_tanh_bwd__f64__ieee_vals": "Continuous limit: d/dx gelu_tanh(+/-Inf) returns 1.0/0.0 instead of PyTorch's Inf*0 = NaN.",
 }
 
 NAN = float("nan")
@@ -131,6 +169,11 @@ class RunResult:
     indices: list[int] | None = None
     is_scalar_idx: bool = False
     error: str | None = None
+    # OK_GRAD only: grad w.r.t. the second and optional third input (None for unary/binary ops).
+    shape_b: list[int] | None = None
+    vals_b: list[float] | None = None
+    shape_c: list[int] | None = None
+    vals_c: list[float] | None = None
 
     def summary(self) -> str:
         if self.kind == "OK":
@@ -147,6 +190,14 @@ class RunResult:
             if len(self.indices) > 12:
                 preview += f", ... ({len(self.indices)} total)"
             return f"OK_IDX len={len(self.indices)} vals=[{preview}]"
+        if self.kind == "OK_GRAD":
+            assert self.shape is not None and self.vals is not None
+            out = f"OK_GRAD grad_a shape={self.shape} vals={len(self.vals)}"
+            if self.shape_b is not None:
+                out += f" grad_b shape={self.shape_b} vals={len(self.vals_b or [])}"
+            if self.shape_c is not None:
+                out += f" grad_c shape={self.shape_c} vals={len(self.vals_c or [])}"
+            return out
         if self.kind == "ERR":
             return f"ERR({self.error})"
         return f"MISSING({self.error})"
@@ -183,6 +234,12 @@ def fmt_vals(vals: list[float] | None) -> str:
     return ",".join(fmt_float(v) for v in vals)
 
 
+def fmt_index_vals(vals: list[float] | None) -> str:
+    if vals is None or len(vals) == 0:
+        return "EMPTY"
+    return ",".join(str(int(v)) for v in vals)
+
+
 def serialize_case(c: TestCase) -> str:
     assert "|" not in c.id, f"case id contains '|': {c.id}"
     return "|".join(
@@ -193,7 +250,7 @@ def serialize_case(c: TestCase) -> str:
             fmt_shape(c.shape_a),
             fmt_vals(c.vals_a),
             fmt_shape(c.shape_b),
-            fmt_vals(c.vals_b),
+            fmt_index_vals(c.vals_b) if c.op.startswith("embedding") else fmt_vals(c.vals_b),
             c.param,
         ]
     )
@@ -209,6 +266,12 @@ def parse_float_token(tok: str) -> float:
     if low in ("-inf", "-infinity"):
         return NINF
     return float(t)
+
+
+def parse_tensor_fields(shape_str: str, vals_str: str) -> tuple[list[int], list[float]]:
+    shape = [] if shape_str == "SCALAR" else [int(d) for d in shape_str.split(",")]
+    vals = [] if vals_str == "EMPTY" else [parse_float_token(x) for x in vals_str.split(",")]
+    return shape, vals
 
 
 def parse_output_file(path: Path) -> dict[str, RunResult]:
@@ -231,6 +294,29 @@ def parse_output_file(path: Path) -> dict[str, RunResult]:
             shape = [] if shape_str == "SCALAR" else [int(d) for d in shape_str.split(",")]
             vals = [] if vals_str == "EMPTY" else [parse_float_token(x) for x in vals_str.split(",")]
             results[cid] = RunResult(kind="OK", shape=shape, vals=vals)
+        elif status == "OK_GRAD":
+            if len(parts) not in (6, 8):
+                raise ValueError(f"{path}:{lineno}: expected 6 or 8 fields for OK_GRAD, got {len(parts)}: {raw!r}")
+            shape_a, vals_a = parse_tensor_fields(parts[2], parts[3])
+            if parts[4] == "-" and parts[5] == "-":
+                results[cid] = RunResult(kind="OK_GRAD", shape=shape_a, vals=vals_a)
+            elif len(parts) == 6:
+                shape_b, vals_b = parse_tensor_fields(parts[4], parts[5])
+                results[cid] = RunResult(
+                    kind="OK_GRAD", shape=shape_a, vals=vals_a, shape_b=shape_b, vals_b=vals_b
+                )
+            else:
+                shape_b, vals_b = parse_tensor_fields(parts[4], parts[5])
+                shape_c, vals_c = parse_tensor_fields(parts[6], parts[7])
+                results[cid] = RunResult(
+                    kind="OK_GRAD",
+                    shape=shape_a,
+                    vals=vals_a,
+                    shape_b=shape_b,
+                    vals_b=vals_b,
+                    shape_c=shape_c,
+                    vals_c=vals_c,
+                )
         elif status == "OK_IDX":
             if len(parts) != 4:
                 raise ValueError(f"{path}:{lineno}: expected 4 fields for OK_IDX, got {len(parts)}: {raw!r}")
@@ -331,6 +417,11 @@ def run_blood_runner(runner_bin: Path, cases_path: Path, out_path: Path) -> dict
 # ---------------------------------------------------------------------------
 # Adversarial test suite generation (all 26 ops x {f32, f64})
 # ---------------------------------------------------------------------------
+
+
+def emb_table(v: int, d: int) -> list[float]:
+    # Exact binary fractions, so the table is identical in f32 and f64.
+    return [0.125 * (((i * 7 + 3) % 13) - 6) for i in range(v * d)]
 
 
 def build_test_suite(
@@ -562,9 +653,9 @@ def build_test_suite(
         add("argmax_axis", dt, "err_axis_oob_5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
 
         # -------------------------------------------------------------------
-        # 7. Pointwise activations: relu, sigmoid, tanh, silu
+        # 7. Pointwise activations: relu, sigmoid, tanh, silu, gelu, gelu_tanh
         # -------------------------------------------------------------------
-        for op in ("relu", "sigmoid", "tanh", "silu"):
+        for op in ("relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh"):
             add(op, dt, "normal_2x3", [2, 3], [-3.0, -1.0, -0.25, 0.0, 0.5, 2.5])
             add(op, dt, "simd_tail_9", [9], simd_plus_tail_mix)
             add(op, dt, "scalar_pos", [], [1.5])
@@ -602,6 +693,17 @@ def build_test_suite(
             add(op, dt, "ieee_nan", [3], [NAN, 1.0, 2.0], param="0")
             add(op, dt, "err_axis_oob_5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
 
+        # -------------------------------------------------------------------
+        # 8b. Triangular / masking: triu, tril, masked_fill
+        for op in ("triu", "tril"):
+            add(op, dt, "2x3_k0", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="0")
+            add(op, dt, "2x3_k1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="1")
+            add(op, dt, "2x3_km1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="-1")
+            add(op, dt, "2x3_k5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
+            add(op, dt, "3x3_k0_negzero", [3, 3], [-1.0, -0.0, 2.0, 0.0, -3.0, 4.0, NAN, INF, -INF], param="0")
+        add("masked_fill", dt, "mixed_mask", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill", dt, "all_false", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
+        add("masked_fill", dt, "nan_fill", [4], [1.0, 2.0, 3.0, 4.0], [4], [0.0, 1.0, 0.0, 1.0], param="NaN")
         # -------------------------------------------------------------------
         # 9. Matmul
         # -------------------------------------------------------------------
@@ -691,6 +793,179 @@ def build_test_suite(
             [1.0] * 18,
         )
 
+        # -------------------------------------------------------------------
+        # 10. Normalization: rmsnorm, layernorm
+        # -------------------------------------------------------------------
+        def ln_param(eps: str, bias: list[float]) -> str:
+            return f"{eps};{fmt_vals(bias)}"
+
+        norm_w4 = [1.0, 0.75, -0.5, 1.25]
+        norm_b4 = [0.25, -0.5, 0.0, 1.0]
+        norm_x2x4 = [-2.0, -0.5, 0.5, 1.5, 3.0, -1.25, 0.25, 2.5]
+        norm_w9 = [1.0 + 0.1 * ((i % 5) - 2) for i in range(9)]
+        norm_b9 = [0.25 * ((i % 4) - 1.5) for i in range(9)]
+        norm_x2x3x9 = [((i * 13 + 5) % 19 - 9) * 0.25 for i in range(2 * 3 * 9)]
+        norm_w17 = [0.5 + 0.1 * (i % 7) for i in range(17)]
+        norm_x2x17 = [((i * 17 + 3) % 23 - 11) * 0.25 for i in range(2 * 17)]
+        norm_w33 = [0.75 + 0.05 * ((i % 9) - 4) for i in range(33)]
+        norm_b33 = [0.125 * ((i % 7) - 3) for i in range(33)]
+        norm_x2x33 = [((i * 29 + 7) % 31 - 15) * 0.25 for i in range(2 * 33)]
+
+        add("rmsnorm", dt, "normal_1d", [4], [-1.5, 0.5, 2.0, -0.25], [4], norm_w4, param="1e-5")
+        add("rmsnorm", dt, "normal_2x4", [2, 4], norm_x2x4, [4], norm_w4, param="1e-5")
+        add("rmsnorm", dt, "normal_3d_2x3x9", [2, 3, 9], norm_x2x3x9, [9], norm_w9, param="1e-6")
+        add("rmsnorm", dt, "simd_wide_2x17", [2, 17], norm_x2x17, [17], norm_w17, param="1e-5")
+        add("rmsnorm", dt, "all_zeros_2x4", [2, 4], [0.0] * 8, [4], norm_w4, param="1e-5")
+        add("rmsnorm", dt, "err_dim_mismatch", [2, 3], [1.0] * 6, [4], norm_w4, param="1e-5")
+        add("rmsnorm", dt, "err_scalar_0d", [], [1.0], [1], [1.0], param="1e-5")
+
+        add("layernorm", dt, "normal_1d", [4], [-1.5, 0.5, 2.0, -0.25], [4], norm_w4, param=ln_param("1e-5", norm_b4))
+        add("layernorm", dt, "normal_2x4", [2, 4], norm_x2x4, [4], norm_w4, param=ln_param("1e-5", norm_b4))
+        add("layernorm", dt, "normal_3d_2x3x9", [2, 3, 9], norm_x2x3x9, [9], norm_w9, param=ln_param("1e-6", norm_b9))
+        add("layernorm", dt, "simd_wide_2x33", [2, 33], norm_x2x33, [33], norm_w33, param=ln_param("1e-5", norm_b33))
+        add(
+            "layernorm",
+            dt,
+            "constant_row_2x4",
+            [2, 4],
+            [3.0, 3.0, 3.0, 3.0, -5.0, -5.0, -5.0, -5.0],
+            [4],
+            norm_w4,
+            param=ln_param("1e-5", norm_b4),
+        )
+        add(
+            "layernorm",
+            dt,
+            "large_mean_cancel_1x4",
+            [1, 4],
+            [1e7, 1e7, 1e7, 1e7 + 1.0],
+            [4],
+            norm_w4,
+            param=ln_param("1e-5", norm_b4),
+        )
+        add("layernorm", dt, "err_dim_mismatch", [2, 3], [1.0] * 6, [4], norm_w4, param=ln_param("1e-5", norm_b4))
+        add("layernorm", dt, "err_scalar_0d", [], [1.0], [1], [1.0], param=ln_param("1e-5", [0.0]))
+
+    # -------------------------------------------------------------------
+    # Embedding lookup: gather rows of a [V, D] table. Backward scatter-adds
+    # the upstream gradient into the table, so repeated indices must accumulate.
+    # -------------------------------------------------------------------
+    for dt in dtypes:
+        for op in ("embedding", "embedding_bwd"):
+            add(op, dt, "unique_1d", [6, 4], emb_table(6, 4), [3], [2, 0, 5])
+            add(op, dt, "duplicate_1d", [6, 4], emb_table(6, 4), [4], [1, 1, 3, 1])
+            add(op, dt, "batch_2d_unused_rows", [6, 4], emb_table(6, 4), [2, 3], [4, 1, 4, 1, 0, 1])
+            add(op, dt, "indices_3d_2x2x3", [6, 4], emb_table(6, 4), [2, 2, 3], [0, 5, 2, 2, 4, 0, 1, 3, 3, 5, 0, 2])
+            add(op, dt, "single_index", [6, 4], emb_table(6, 4), [1], [3])
+            add(op, dt, "simd_wide_d16", [5, 16], emb_table(5, 16), [4], [4, 0, 2, 4])
+            add(op, dt, "scalar_tail_d19", [5, 19], emb_table(5, 19), [3], [1, 3, 3])
+            add(op, dt, "err_index_oob", [6, 4], emb_table(6, 4), [2], [0, 6])
+
+    # -------------------------------------------------------------------
+    # Backward (S2.3.1): smooth interior, kinks, NaN/Inf, broadcasting.
+    # -------------------------------------------------------------------
+    smooth6 = [-2.0, -0.5, 0.25, 1.5, 2.0, 3.25]
+    smooth8 = [-1.5, -0.75, 0.5, 1.25, 2.0, -3.0, 0.125, 4.0]
+    pos6 = [0.25, 0.5, 1.0, 2.0, 3.0, 4.5]
+    bvals6 = [1.5, -2.0, 0.5, 3.0, -0.75, 2.0]
+    for dt in dtypes:
+        for op in ("neg_bwd", "exp_bwd", "sigmoid_bwd", "tanh_bwd", "silu_bwd", "gelu_bwd", "gelu_tanh_bwd"):
+            add(op, dt, "smooth_2x3", [2, 3], smooth6)
+            add(op, dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+            add(op, dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("neg_bwd", dt, "scalar_0d", [], [-4.5])
+        add("abs_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("abs_bwd", dt, "kink_zero", [4], [0.0, -0.0, 1.0, -2.0])
+        add("abs_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("sqrt_bwd", dt, "pos_2x3", [2, 3], pos6)
+        add("sqrt_bwd", dt, "kink_zero", [2], [0.0, 4.0])
+        add("log_bwd", dt, "pos_2x3", [2, 3], pos6)
+        add("log_bwd", dt, "nan_inf_zero", [4], [NAN, INF, 0.0, 2.0])
+        add("relu_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("relu_bwd", dt, "kink_zero", [4], [0.0, -0.0, 1.0, -1.0])
+        add("relu_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 1.0])
+        add("tanh_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 0.0])
+        add("silu_bwd", dt, "scalar_0d", [], [-4.5])
+        add("gelu_bwd", dt, "scalar_0d", [], [-4.5])
+        add("gelu_tanh_bwd", dt, "scalar_0d", [], [-4.5])
+
+        for op in ("add_bwd", "sub_bwd", "mul_bwd", "div_bwd"):
+            add(op, dt, "same_2x3", [2, 3], smooth6, [2, 3], bvals6)
+            add(op, dt, "bcast_2x3_3", [2, 3], smooth6, [3], [1.5, -2.0, 0.5])
+            add(op, dt, "bcast_2x3_21", [2, 3], smooth6, [2, 1], [1.5, -2.0])
+            add(op, dt, "bcast_3d_2x2x2_2x1x2", [2, 2, 2], smooth8, [2, 1, 2], [0.5, -1.0, 2.0, 3.0])
+            add(op, dt, "nan_inf_lhs", [3], [NAN, INF, -2.0], [3], [1.0, 2.0, -0.5])
+        add("div_bwd", dt, "zero_denominator", [3], [1.0, -2.0, 3.0], [3], [0.0, 2.0, -0.0])
+        add("mul_bwd", dt, "zero_operand", [3], [0.0, -0.0, 2.0], [3], [NAN, 3.0, INF])
+
+        add("masked_fill_bwd", dt, "mixed_mask", [2, 3], smooth6, [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill_bwd", dt, "all_false", [2, 3], smooth6, [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
+        add("add_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="2.5")
+        add("add_scalar_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges, param="Inf")
+        add("mul_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="-3.25")
+        add("mul_scalar_bwd", dt, "scalar_zero", [4], [-2.0, 0.0, INF, NAN], param="0.0")
+
+        add("sum_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("sum_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("mean_bwd", dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+        add("mean_bwd", dt, "scalar_0d", [], [-4.5])
+        add("max_bwd", dt, "tie_1d", [4], [1.0, 3.0, 3.0, 2.0])
+        add("max_bwd", dt, "nan_1d", [3], [1.0, NAN, 2.0])
+        add("max_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        for op in ("sum_axis_bwd", "mean_axis_bwd"):
+            add(op, dt, "2x3_ax0_kd0", [2, 3], smooth6, param="0,0")
+            add(op, dt, "2x3_ax1_kd1", [2, 3], smooth6, param="1,1")
+            add(op, dt, "3d_ax1_kd0", [2, 2, 2], smooth8, param="1,0")
+        add("max_axis_bwd", dt, "tie_ax1_kd0", [2, 3], [1.0, 3.0, 3.0, 2.0, 2.0, 0.0], param="1,0")
+        add("max_axis_bwd", dt, "tie_ax0_kd1", [2, 2], [1.0, 2.0, 1.0, 0.0], param="0,1")
+        add("max_axis_bwd", dt, "nan_ax1", [2, 2], [1.0, NAN, 2.0, 0.0], param="1,0")
+
+        add("relu_bwd", dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+        for op in ("softmax_bwd", "log_softmax_bwd"):
+            add(op, dt, "normal_2x3_ax0", [2, 3], smooth6, param="0")
+            add(op, dt, "normal_2x3_ax1", [2, 3], smooth6, param="1")
+            add(op, dt, "normal_3d_ax2", [2, 2, 2], smooth8, param="2")
+            add(op, dt, "stability_large_pos", [3], [1000.0, 1001.0, 999.0], param="0")
+            add(op, dt, "nan_1d", [3], [1.0, NAN, 2.0], param="0")
+
+        add("matmul_bwd", dt, "2x3_3x2", [2, 3], smooth6, [3, 2], bvals6)
+        add("matmul_bwd", dt, "batched_2x2x2_2x2x2", [2, 2, 2], smooth8, [2, 2, 2], [0.5, -1.0, 2.0, 3.0, 1.5, -0.25, 0.75, 2.5])
+        add("matmul_bwd", dt, "nan_lhs", [2, 2], [NAN, 1.0, 2.0, -1.0], [2, 2], [1.0, 0.5, -2.0, 3.0])
+
+        def ln_bwd_param(eps: str, bias: list[float]) -> str:
+            return f"{eps};{fmt_vals(bias)}"
+
+        bwd_w4 = [1.0, 0.75, -0.5, 1.25]
+        bwd_b4 = [0.25, -0.5, 0.0, 1.0]
+        bwd_x2x4 = [-2.0, -0.5, 0.5, 1.5, 3.0, -1.25, 0.25, 2.5]
+        bwd_w9 = [1.0 + 0.1 * ((i % 5) - 2) for i in range(9)]
+        bwd_b9 = [0.25 * ((i % 4) - 1.5) for i in range(9)]
+        bwd_x2x2x9 = [((i * 13 + 5) % 19 - 9) * 0.25 for i in range(2 * 2 * 9)]
+        bwd_w17 = [0.5 + 0.1 * (i % 7) for i in range(17)]
+        bwd_x2x17 = [((i * 17 + 3) % 23 - 11) * 0.25 for i in range(2 * 17)]
+        bwd_w33 = [0.75 + 0.05 * ((i % 9) - 4) for i in range(33)]
+        bwd_b33 = [0.125 * ((i % 7) - 3) for i in range(33)]
+        bwd_x2x33 = [((i * 29 + 7) % 31 - 15) * 0.25 for i in range(2 * 33)]
+
+        add("rmsnorm_bwd", dt, "smooth_2x4", [2, 4], bwd_x2x4, [4], bwd_w4, param="1e-5")
+        add("rmsnorm_bwd", dt, "smooth_3d_2x2x9", [2, 2, 9], bwd_x2x2x9, [9], bwd_w9, param="1e-5")
+        add("rmsnorm_bwd", dt, "simd_wide_2x17", [2, 17], bwd_x2x17, [17], bwd_w17, param="1e-6")
+        add("rmsnorm_bwd", dt, "all_zeros_2x4", [2, 4], [0.0] * 8, [4], bwd_w4, param="1e-5")
+
+        add("layernorm_bwd", dt, "smooth_2x4", [2, 4], bwd_x2x4, [4], bwd_w4, param=ln_bwd_param("1e-5", bwd_b4))
+        add("layernorm_bwd", dt, "smooth_3d_2x2x9", [2, 2, 9], bwd_x2x2x9, [9], bwd_w9, param=ln_bwd_param("1e-5", bwd_b9))
+        add("layernorm_bwd", dt, "simd_wide_2x33", [2, 33], bwd_x2x33, [33], bwd_w33, param=ln_bwd_param("1e-6", bwd_b33))
+        add(
+            "layernorm_bwd",
+            dt,
+            "constant_row_2x4",
+            [2, 4],
+            [3.0, 3.0, 3.0, 3.0, -5.0, -5.0, -5.0, -5.0],
+            [4],
+            bwd_w4,
+            param=ln_bwd_param("1e-5", bwd_b4),
+        )
+
     return cases
 
 
@@ -711,13 +986,60 @@ def parse_axis_keepdim(param: str) -> tuple[int, bool]:
     return int(axis_s), bool(int(kd_s))
 
 
+def pytorch_backward_result(out: torch.Tensor, inputs: list[torch.Tensor]) -> RunResult:
+    if out.numel() == 1:
+        loss = out.reshape(())
+    else:
+        w_vals = [((i % 7) + 1) * 0.5 for i in range(out.numel())]
+        w = torch.tensor(w_vals, dtype=out.dtype).reshape(out.shape)
+        loss = (out * w).sum()
+    grads = torch.autograd.grad(loss, inputs)
+    g_a = grads[0]
+    res = RunResult(
+        kind="OK_GRAD",
+        shape=list(g_a.shape),
+        vals=[float(x) for x in g_a.reshape(-1).tolist()],
+    )
+    if len(grads) >= 2:
+        g_b = grads[1]
+        g_c = grads[2] if len(grads) >= 3 else None
+        res = RunResult(
+            kind="OK_GRAD",
+            shape=res.shape,
+            vals=res.vals,
+            shape_b=list(g_b.shape),
+            vals_b=[float(x) for x in g_b.reshape(-1).tolist()],
+            shape_c=list(g_c.shape) if g_c is not None else None,
+            vals_c=[float(x) for x in g_c.reshape(-1).tolist()] if g_c is not None else None,
+        )
+    return res
+
+
+def run_embedding_pytorch(c: TestCase, dt: torch.dtype) -> RunResult:
+    weight = make_torch_tensor(c.shape_a, c.vals_a, dt)
+    indices = torch.tensor([int(v) for v in (c.vals_b or [])], dtype=torch.long).reshape(c.shape_b or [])
+    if c.op.endswith("_bwd"):
+        weight.requires_grad_(True)
+        out = F.embedding(indices, weight)
+        return pytorch_backward_result(out, [weight])
+    out = F.embedding(indices, weight)
+    return RunResult(kind="OK", shape=list(out.shape), vals=[float(x) for x in out.reshape(-1).tolist()])
+
+
 def run_pytorch_case(c: TestCase) -> RunResult:
     dt = torch.float32 if c.dtype == "f32" else torch.float64
+    is_bwd = c.op.endswith("_bwd")
     try:
+        if c.op.startswith("embedding"):
+            return run_embedding_pytorch(c, dt)
         a = make_torch_tensor(c.shape_a, c.vals_a, dt)
         b = make_torch_tensor(c.shape_b, c.vals_b, dt) if c.shape_b is not None and c.vals_b is not None else None
+        if is_bwd:
+            a.requires_grad_(True)
+            if b is not None and c.op != "masked_fill_bwd":
+                b.requires_grad_(True)
 
-        op = c.op
+        op = c.op[:-4] if is_bwd else c.op
         if op == "neg":
             out = torch.neg(a)
         elif op == "abs":
@@ -777,18 +1099,52 @@ def run_pytorch_case(c: TestCase) -> RunResult:
             out = torch.tanh(a)
         elif op == "silu":
             out = F.silu(a)
+        elif op == "gelu":
+            out = F.gelu(a, approximate="none")
+        elif op == "gelu_tanh":
+            out = F.gelu(a, approximate="tanh")
         elif op == "softmax":
             axis = int(c.param)
             out = torch.softmax(a, dim=axis)
         elif op == "log_softmax":
             axis = int(c.param)
             out = F.log_softmax(a, dim=axis)
+        elif op == "triu":
+            out = torch.triu(a, diagonal=int(c.param))
+        elif op == "tril":
+            out = torch.tril(a, diagonal=int(c.param))
+        elif op == "masked_fill":
+            assert b is not None
+            out = a.masked_fill(b.bool(), parse_float_token(c.param))
+            if is_bwd:
+                return pytorch_backward_result(out, [a])
         elif op == "matmul":
             assert b is not None
             out = torch.matmul(a, b)
+        elif op == "rmsnorm":
+            assert b is not None
+            eps = parse_float_token(c.param)
+            if a.ndim == 0:
+                raise ValueError("rmsnorm requires rank >= 1")
+            out = F.rms_norm(a, (b.shape[0],), weight=b, eps=eps)
+        elif op == "layernorm":
+            assert b is not None
+            eps_s, bias_s = c.param.split(";", 1)
+            eps = parse_float_token(eps_s)
+            bias_vals = [] if bias_s == "EMPTY" else [parse_float_token(x) for x in bias_s.split(",")]
+            c_t = make_torch_tensor(list(b.shape), bias_vals, dt)
+            if is_bwd:
+                c_t.requires_grad_(True)
+            if a.ndim == 0:
+                raise ValueError("layernorm requires rank >= 1")
+            out = F.layer_norm(a, (b.shape[0],), weight=b, bias=c_t, eps=eps)
+            if is_bwd:
+                return pytorch_backward_result(out, [a, b, c_t])
         else:
             raise ValueError(f"Unsupported op: {op}")
 
+        if is_bwd:
+            return pytorch_backward_result(out, [a] if b is None else [a, b])
         shape = list(out.shape)
         vals = [float(x) for x in out.reshape(-1).tolist()]
         return RunResult(kind="OK", shape=shape, vals=vals)
@@ -820,6 +1176,36 @@ def compare_results(c: TestCase, blood: RunResult, pt: RunResult) -> tuple[bool,
 
     if blood.kind != pt.kind:
         return False, f"status mismatch: blood={blood.kind} ({blood.error or 'ok'}) vs pytorch={pt.kind} ({pt.error or 'ok'})"
+
+    if blood.kind == "OK_GRAD":
+        ok, reason = compare_results(
+            c,
+            RunResult(kind="OK", shape=blood.shape, vals=blood.vals),
+            RunResult(kind="OK", shape=pt.shape, vals=pt.vals),
+        )
+        if not ok:
+            return False, f"grad_a: {reason}"
+        if (blood.shape_b is None) != (pt.shape_b is None):
+            return False, "grad_b presence mismatch"
+        if blood.shape_b is not None:
+            ok, reason = compare_results(
+                c,
+                RunResult(kind="OK", shape=blood.shape_b, vals=blood.vals_b),
+                RunResult(kind="OK", shape=pt.shape_b, vals=pt.vals_b),
+            )
+            if not ok:
+                return False, f"grad_b: {reason}"
+        if (blood.shape_c is None) != (pt.shape_c is None):
+            return False, "grad_c presence mismatch"
+        if blood.shape_c is not None:
+            ok, reason = compare_results(
+                c,
+                RunResult(kind="OK", shape=blood.shape_c, vals=blood.vals_c),
+                RunResult(kind="OK", shape=pt.shape_c, vals=pt.vals_c),
+            )
+            if not ok:
+                return False, f"grad_c: {reason}"
+        return True, ""
 
     if blood.kind == "OK_IDX":
         assert blood.indices is not None and pt.indices is not None

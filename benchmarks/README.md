@@ -35,6 +35,10 @@ benchmarks/.venv/bin/python benchmarks/mnist/run.py 5
 
 # Neural-shader coordinate MLP training benchmark
 benchmarks/.venv/bin/python benchmarks/neural_shaders/run.py --verify-only
+
+# Transformer op baselines (BloodSpark 1T vs NumPy 1T, PyTorch 1T, PyTorch 16T)
+(cd benchmarks/blood && BLOOD_CPU=native blood build --opt 3 --lto full bloodspark_bench.transformer_ops.main -o /tmp/bs_transformer_ops && /tmp/bs_transformer_ops)
+benchmarks/.venv/bin/python benchmarks/python/transformer_ops.py
 ```
 
 ---
@@ -136,3 +140,23 @@ Bold marks the fastest single-threaded (`1T`) engine in each row. `vs C` and `vs
 | [`mlp_train_b64_h128`](./blood/mlp_step.blood) | `64x128->128->32` | **176.87 µs** | 577.69 µs | 566.17 µs | 232.09 µs | 433.22 µs | **3.27x** | **2.45x** | `2.7e-10` |
 
 <!-- MICRO_BENCHMARKS_END -->
+
+---
+
+## Transformer Op Benchmarks (`v0.2`)
+
+Source: [`blood/transformer_ops.blood`](./blood/transformer_ops.blood) · [`python/transformer_ops.py`](./python/transformer_ops.py) (`torch 2.16.0+cpu`, `x86_64` Linux `16` vCPUs, strict IEEE-754, median of `11` samples; `1T` and `16T` run in isolated subprocesses with pinned `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`). Remaining BloodSpark rows are populated as each `v0.2` op lands.
+
+| Op | Shape | BloodSpark (`1T`) | NumPy (`1T`) | PyTorch (`1T`) | PyTorch (`16T`) | Blood vs PT (`1T`) | Max Diff (`BS` vs `PT`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [`layernorm_64x64x128`](./blood/transformer_ops.blood) | `64x64x128 f32` | **311.52 µs** | 2,302.76 µs | 360.87 µs | 170.71 µs | **1.16x** | `4.3e-08` |
+| [`rmsnorm_64x64x128`](./blood/transformer_ops.blood) | `64x64x128 f32` | **415.15 µs** | 1,022.70 µs | 631.46 µs | 193.11 µs | **1.52x** | `8.7e-10` |
+| [`layernorm_512x512`](./blood/transformer_ops.blood) | `512x512 f32` | 121.02 µs | 939.23 µs | **114.83 µs** | 45.77 µs | 0.95x | `3.7e-08` |
+| [`rmsnorm_512x512`](./blood/transformer_ops.blood) | `512x512 f32` | **135.58 µs** | 336.60 µs | 208.93 µs | 209.18 µs | **1.54x** | `<1e-10` |
+| [`gelu_exact_262k`](./blood/transformer_ops.blood) | `512x512 f32` | **182.32 µs** | — | 273.93 µs | 2,579.62 µs | **1.50x** | `5.7e-08` |
+| [`gelu_tanh_262k`](./blood/transformer_ops.blood) | `512x512 f32` | **198.24 µs** | 1,280.04 µs | 909.52 µs | 606.32 µs | **4.59x** | `3.3e-09` |
+| [`embedding_b64_t64_d128`](./blood/transformer_ops.blood) | `V=256, 64x64 -> 128 f32` | **134.58 µs** | 184.24 µs | 157.07 µs | 54.82 µs | **1.17x** | `0.0e+00` |
+| [`masked_fill_b8_h4_t64`](./blood/transformer_ops.blood) | `8x4x64x64 f32, [1,1,64,64] mask` | **26.77 µs** | 103.53 µs | 125.86 µs | 226.13 µs | **4.70x** | `<1e-15` |
+| `sdpa_composable_16x4x64x32` | `16x4x64x32 f32` | — | 2,042.61 µs | **1,051.12 µs** | 9,714.62 µs | — | — |
+| `sdpa_fused_pt_16x4x64x32` | `16x4x64x32 f32` | — | — | **1,155.19 µs** | 2,547.33 µs | — | — |
+| `tx_block_fwd_bwd_16x64x128` | `16x64x128 H=4 f32` | — | — | **28,687.83 µs** | 36,080.99 µs | — | — |

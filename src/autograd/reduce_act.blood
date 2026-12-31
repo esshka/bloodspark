@@ -10,9 +10,12 @@ namespace bloodspark.autograd.reduce_act
 // VJP design:
 //   - `vjp_mean`, `vjp_sum_axis`, `vjp_mean_axis`: zero-copy stride-0
 //     broadcasts via `broadcast_scalar_to_layout` / `layout_broadcast_to_layout`.
-//   - `vjp_max`, `vjp_max_axis`: PyTorch tie-splitting (equal share `dout / k`
-//     across `k` tied maxima).
-//   - `vjp_relu`, `vjp_sigmoid`, `vjp_tanh`, `vjp_silu`: direct 1-pass slab
+//   - `vjp_max`: PyTorch tie-splitting (equal share `dout / k` across `k` tied
+//     maxima; NaN is the max if present, so NaN elements are the winners).
+//   - `vjp_max_axis`: PyTorch index routing (all of `dout` goes to the first
+//     winner along the axis: first NaN if any, else first `== max`).
+//   - `vjp_relu`, `vjp_sigmoid`, `vjp_tanh`, `vjp_silu`, `vjp_gelu`,
+//     `vjp_gelu_tanh`: direct 1-pass slab
 //     kernels (f32 + f64) with numerically stable sigmoid in SiLU.
 //   - `vjp_softmax`, `vjp_log_softmax`: composed from tensor elemwise + axis
 //     sum primitives (reuse SIMD kernels across arbitrary axes).
@@ -175,6 +178,16 @@ pub fn var_log_softmax(
 // Internal Helpers for VJP Kernels
 // ---------------------------------------------------------------------------
 
+// PyTorch max/max_axis winner predicate: a NaN `m` is won by every NaN element;
+// otherwise only elements equal to `m` win.
+priv fn max_winner_f32(v: f32, m: f32) -> bool {
+    if m != m { v != v } else { v == m }
+}
+
+priv fn max_winner_f64(v: f64, m: f64) -> bool {
+    if m != m { v != v } else { v == m }
+}
+
 priv fn vjp_max_f32(
     mut pool: bloodspark.storage.StoragePool,
     x: bloodspark.tensor.Tensor,
@@ -197,7 +210,7 @@ priv fn vjp_max_f32(
     let count: u64 = 0
     let i: u64 = 0
     while i < n {
-        if pool.f32_slab[xb + i] == max_val {
+        if max_winner_f32(pool.f32_slab[xb + i], max_val) {
             count += 1
         }
         i += 1
@@ -205,7 +218,7 @@ priv fn vjp_max_f32(
     let share: f32 = if count > 0 { dout_val / count.to_f32() } else { 0.0 }
     let j: u64 = 0
     while j < n {
-        if pool.f32_slab[xb + j] == max_val {
+        if max_winner_f32(pool.f32_slab[xb + j], max_val) {
             pool.f32_slab[dst.base + j] = share
         } else {
             pool.f32_slab[dst.base + j] = 0.0
@@ -238,7 +251,7 @@ priv fn vjp_max_f64(
     let count: u64 = 0
     let i: u64 = 0
     while i < n {
-        if pool.f64_slab[xb + i] == max_val {
+        if max_winner_f64(pool.f64_slab[xb + i], max_val) {
             count += 1
         }
         i += 1
@@ -246,7 +259,7 @@ priv fn vjp_max_f64(
     let share: f64 = if count > 0 { dout_val / count.to_f64() } else { 0.0 }
     let j: u64 = 0
     while j < n {
-        if pool.f64_slab[xb + j] == max_val {
+        if max_winner_f64(pool.f64_slab[xb + j], max_val) {
             pool.f64_slab[dst.base + j] = share
         } else {
             pool.f64_slab[dst.base + j] = 0.0
@@ -292,20 +305,19 @@ priv fn vjp_max_axis_f32(
             let mval = pool.f32_slab[ob + o_obase + k]
             let dval = pool.f32_slab[db + o_obase + k]
             let base_ok = o_xbase + k
-            let count: u64 = 0
+            let first: u64 = axis_len
             let a: u64 = 0
             while a < axis_len {
-                if pool.f32_slab[xb + base_ok + a * inner] == mval {
-                    count += 1
+                if first == axis_len && max_winner_f32(pool.f32_slab[xb + base_ok + a * inner], mval) {
+                    first = a
                 }
                 a += 1
             }
-            let share: f32 = if count > 0 { dval / count.to_f32() } else { 0.0 }
             let a2: u64 = 0
             while a2 < axis_len {
                 let idx = base_ok + a2 * inner
-                if pool.f32_slab[xb + idx] == mval {
-                    pool.f32_slab[dst.base + idx] = share
+                if a2 == first {
+                    pool.f32_slab[dst.base + idx] = dval
                 } else {
                     pool.f32_slab[dst.base + idx] = 0.0
                 }
@@ -354,20 +366,19 @@ priv fn vjp_max_axis_f64(
             let mval = pool.f64_slab[ob + o_obase + k]
             let dval = pool.f64_slab[db + o_obase + k]
             let base_ok = o_xbase + k
-            let count: u64 = 0
+            let first: u64 = axis_len
             let a: u64 = 0
             while a < axis_len {
-                if pool.f64_slab[xb + base_ok + a * inner] == mval {
-                    count += 1
+                if first == axis_len && max_winner_f64(pool.f64_slab[xb + base_ok + a * inner], mval) {
+                    first = a
                 }
                 a += 1
             }
-            let share: f64 = if count > 0 { dval / count.to_f64() } else { 0.0 }
             let a2: u64 = 0
             while a2 < axis_len {
                 let idx = base_ok + a2 * inner
-                if pool.f64_slab[xb + idx] == mval {
-                    pool.f64_slab[dst.base + idx] = share
+                if a2 == first {
+                    pool.f64_slab[dst.base + idx] = dval
                 } else {
                     pool.f64_slab[dst.base + idx] = 0.0
                 }
@@ -399,7 +410,7 @@ priv fn vjp_relu_f32(
     let db = d_span.base + dc.layout.offset
     let i: u64 = 0
     while i < n {
-        if pool.f32_slab[xb + i] > 0.0 {
+        if !(pool.f32_slab[xb + i] <= 0.0) {
             pool.f32_slab[dst.base + i] = pool.f32_slab[db + i]
         } else {
             pool.f32_slab[dst.base + i] = 0.0
@@ -428,7 +439,7 @@ priv fn vjp_relu_f64(
     let db = d_span.base + dc.layout.offset
     let i: u64 = 0
     while i < n {
-        if pool.f64_slab[xb + i] > 0.0 {
+        if !(pool.f64_slab[xb + i] <= 0.0) {
             pool.f64_slab[dst.base + i] = pool.f64_slab[db + i]
         } else {
             pool.f64_slab[dst.base + i] = 0.0
@@ -601,6 +612,149 @@ priv fn vjp_silu_f64(
         let xv = pool.f64_slab[xb + i]
         let s = bloodspark.ops.activation.scalar_sigmoid_f64(xv)
         pool.f64_slab[dst.base + i] = pool.f64_slab[db + i] * s * (1.0 + xv * (1.0 - s))
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
+// ---------------------------------------------------------------------------
+// GELU kernels (exact erf + tanh approximation), f32 + f64
+//
+// Non-finite inputs: `x * pdf(x)` is `Inf * 0 = NaN` at x = +/-Inf, so the
+// Gaussian term is dropped when x is not finite (cdf alone gives the limit:
+// +Inf -> 1, -Inf -> 0, NaN -> NaN). The tanh form drops its term whenever
+// sech^2 == 0, which covers +/-Inf and finite inputs where tanh saturates.
+// ---------------------------------------------------------------------------
+
+priv fn vjp_gelu_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f32(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f32(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f32_slab[xb + i]
+        let pdf_term: f32 = 0.0
+        if std.f32.is_finite(xv) {
+            // x * phi(x), phi(x) = exp(-x^2 / 2) / sqrt(2 pi)
+            pdf_term = xv * 0.3989422804014327 * std.f32.exp(-0.5 * xv * xv)
+        }
+        let cdf = 0.5 * (1.0 + bloodspark.ops.activation.erf_f32(xv * 0.7071067811865476))
+        pool.f32_slab[dst.base + i] = pool.f32_slab[db + i] * (cdf + pdf_term)
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn vjp_gelu_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f64(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f64(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f64_slab[xb + i]
+        let pdf_term: f64 = 0.0
+        if std.f64.is_finite(xv) {
+            // x * phi(x), phi(x) = exp(-x^2 / 2) / sqrt(2 pi)
+            pdf_term = xv * 0.3989422804014327 * std.f64.exp(-0.5 * xv * xv)
+        }
+        let cdf = 0.5 * (1.0 + bloodspark.ops.activation.erf_f64(xv * 0.7071067811865476))
+        pool.f64_slab[dst.base + i] = pool.f64_slab[db + i] * (cdf + pdf_term)
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
+priv fn vjp_gelu_tanh_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f32(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f32(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f32_slab[xb + i]
+        let x2 = xv * xv
+        // u = sqrt(2/pi) * (x + 0.044715 x^3), t = tanh(u)
+        let t = std.f32.tanh(0.7978845608028654 * (xv + 0.044715 * xv * x2))
+        let sech2 = 1.0 - t * t
+        let du = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * x2)
+        let term: f32 = 0.0
+        if sech2 > 0.0 {
+            term = 0.5 * xv * sech2 * du
+        }
+        pool.f32_slab[dst.base + i] = pool.f32_slab[db + i] * (0.5 * (1.0 + t) + term)
+        i += 1
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn vjp_gelu_tanh_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let n = xc.layout.numel
+    let x_span = bloodspark.storage.pool_resolve_f64(pool, xc.id)?
+    let d_span = bloodspark.storage.pool_resolve_f64(pool, dc.id)?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let xb = x_span.base + xc.layout.offset
+    let db = d_span.base + dc.layout.offset
+    let i: u64 = 0
+    while i < n {
+        let xv = pool.f64_slab[xb + i]
+        let x2 = xv * xv
+        // u = sqrt(2/pi) * (x + 0.044715 x^3), t = tanh(u)
+        let t = std.f64.tanh(0.7978845608028654 * (xv + 0.044715 * xv * x2))
+        let sech2 = 1.0 - t * t
+        let du = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * x2)
+        let term: f64 = 0.0
+        if sech2 > 0.0 {
+            term = 0.5 * xv * sech2 * du
+        }
+        pool.f64_slab[dst.base + i] = pool.f64_slab[db + i] * (0.5 * (1.0 + t) + term)
         i += 1
     }
     let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
@@ -785,6 +939,34 @@ pub fn vjp_silu(
     match dout.dtype {
         .F32 => vjp_silu_f32(mut pool, x, dout)?,
         .F64 => vjp_silu_f64(mut pool, x, dout)?,
+    }
+}
+
+pub fn vjp_gelu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    match dout.dtype {
+        .F32 => vjp_gelu_f32(mut pool, x, dout)?,
+        .F64 => vjp_gelu_f64(mut pool, x, dout)?,
+    }
+}
+
+pub fn vjp_gelu_tanh(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    match dout.dtype {
+        .F32 => vjp_gelu_tanh_f32(mut pool, x, dout)?,
+        .F64 => vjp_gelu_tanh_f64(mut pool, x, dout)?,
     }
 }
 
