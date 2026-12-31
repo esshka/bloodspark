@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml"><img src="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.23-9e1b32" alt="Blood 0.0.23" /></a>
+  <a href="https://bloodpkg.org/pkg/gl00mt1t4n/bloodspark/"><img src="https://bloodpkg.org/badge/gl00mt1t4n/bloodspark.svg" alt="BloodPkg" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
@@ -74,7 +75,7 @@ This is one workload, and BloodSpark is not fastest everywhere — see [`benchma
 
 | | |
 | :--- | :--- |
-| **Works today (`v0.1.2`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints |
+| **Works today (`v0.1.2`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints | <!-- x-release-please-version -->
 | **In progress (`v0.2` Attention & Transformers)** | `RMSNorm` & `LayerNorm` landed on `main`; next: `GELU`, `Embedding`, causal masking, `MultiHeadAttention`, `TransformerBlock`, ViT & Tiny GPT examples, multi-core CPU dispatch, `safetensors` |
 | **Not supported yet** | `Conv2d` / CNN layers, GPU backends, low-precision & integer tensors (`f16`, `bf16`, `int64`, `bool`) |
 
